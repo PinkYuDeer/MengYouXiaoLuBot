@@ -1,5 +1,6 @@
 param(
-    [string]$Room = '48872334474@chatroom',
+    # A room ID, or a short name from config/群组简称表.csv such as 2 or 4.
+    [string]$Room = '2',
     [string]$Date = '',
     [string]$Start = '',
     [string]$End = '',
@@ -18,22 +19,20 @@ if (($Start -and -not $End) -or ($End -and -not $Start)) {
 if ($Date -and ($Start -or $End)) {
     throw '-Date cannot be combined with -Start/-End.'
 }
-if (-not $Output) {
-    $label = if ($Date) { $Date } elseif ($Start) { 'custom-range' } else { 'all-history' }
-    $Output = Join-Path $projectRoot "outputs\points\points-$label.xlsx"
+$periodLabel = if ($Date) { $Date } elseif ($Start) { 'custom-range' } else { 'all-history' }
+function Resolve-OutputPath([string]$Candidate) {
+    $rooted = if ([IO.Path]::IsPathRooted($Candidate)) { $Candidate } else { Join-Path $projectRoot $Candidate }
+    return [IO.Path]::GetFullPath($rooted)
 }
-$outputCandidate = if ([IO.Path]::IsPathRooted($Output)) {
-    $Output
-} else {
-    Join-Path $projectRoot $Output
-}
-$outputPath = [IO.Path]::GetFullPath($outputCandidate)
+# Without an explicit -Output the file name is only known after the analysis
+# reports which group the room belongs to.
+$outputPath = if ($Output) { Resolve-OutputPath $Output } else { '' }
 $temporaryBase = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $temporaryRoot = Join-Path $temporaryBase ("wechat-points-excel-" + [guid]::NewGuid().ToString('N'))
 Write-Host "Wechat points export"
 Write-Host "  Room:  $Room"
 Write-Host "  Mode:  $(if ($Trust) { 'Trust' } else { 'Strict' })"
-Write-Host "  Output: $outputPath"
+Write-Host "  Output: $(if ($outputPath) { $outputPath } else { "outputs\points\points-<群>-$periodLabel.xlsx" })"
 Write-Progress -Activity 'Wechat points export' -Status 'Preparing runtime' -PercentComplete 2
 $null = New-Item -ItemType Directory -Path $temporaryRoot
 
@@ -64,6 +63,11 @@ try {
 
         Write-Host '[2/3] Building and verifying workbook...'
         Write-Progress -Activity 'Wechat points export' -Status 'Building workbook' -PercentComplete 65
+        if (-not $Output) {
+            $analysis = Get-Content -LiteralPath $analysisPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $roomLabel = if ($analysis.room_label) { $analysis.room_label } else { $analysis.room_username }
+            $outputPath = Resolve-OutputPath ("outputs\points\points-{0}-{1}.xlsx" -f $roomLabel, $periodLabel)
+        }
         $null = New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($outputPath)) -Force
         & $NodePath $temporaryBuilder $analysisPath $outputPath $previewPath
         if ($LASTEXITCODE -ne 0) {

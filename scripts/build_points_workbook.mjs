@@ -235,7 +235,7 @@ const scoreHeaders = Array.from(
   (_, index) => `登分消息${String(index + 1).padStart(2, "0")}`,
 );
 const carHeaders = [
-  "车次ID", "日期", "时间", "积分状态", "队长ID", "接龙时长", "最终登记消息",
+  "车次ID", "日期", "时间", "积分状态", "队长ID", "队长战网ID", "接龙时长", "最终登记消息",
   ...relayHeaders, ...scoreHeaders,
 ];
 const carRows = result.car_table.map((row) => [
@@ -244,6 +244,7 @@ const carRows = result.car_table.map((row) => [
   asDate(row.sent_at),
   row.scoring_status,
   row.captain_id,
+  row.captain_battle_id ?? "",
   row.relay_duration_seconds === null ? null : row.relay_duration_seconds / 86400,
   formatMessage(row.final_message),
   ...Array.from({ length: maxRelayMessages }, (_, index) => formatMessage(row.relay_messages?.[index])),
@@ -253,20 +254,20 @@ const carLastColumn = columnName(carHeaders.length - 1);
 const carSheet = writeTabularSheet({
   name: "车次表",
   title: "车次与相关消息（一车一行）",
-  subtitle: "最终登记消息位于基本信息后；该车全部接龙消息和全部登分过程消息按发送时间依次展开，每格为消息ID、发送人、消息内容。",
+  subtitle: "队长ID为模板中的写法，队长战网ID为正式战网ID；最终登记消息位于基本信息后；该车全部接龙消息和全部登分过程消息按发送时间依次展开，每格为消息ID、发送人、消息内容。",
   headers: carHeaders,
   rows: carRows,
-  widths: [24, 13, 11, 14, 30, 12, 52, ...relayHeaders.map(() => 52), ...scoreHeaders.map(() => 52)],
+  widths: [24, 13, 11, 14, 24, 26, 12, 52, ...relayHeaders.map(() => 52), ...scoreHeaders.map(() => 52)],
   tableName: "CarMessagesTable",
 });
 if (carRows.length) {
   const lastRow = 4 + carRows.length;
   carSheet.getRange(`B5:B${lastRow}`).format.numberFormat = "yyyy-mm-dd";
   carSheet.getRange(`C5:C${lastRow}`).format.numberFormat = "hh:mm:ss";
-  carSheet.getRange(`F5:F${lastRow}`).format.numberFormat = "[h]:mm:ss";
-  carSheet.getRange(`G5:${carLastColumn}${lastRow}`).format.wrapText = true;
+  carSheet.getRange(`G5:G${lastRow}`).format.numberFormat = "[h]:mm:ss";
+  carSheet.getRange(`H5:${carLastColumn}${lastRow}`).format.wrapText = true;
   carSheet.getRange(`A5:${carLastColumn}${lastRow}`).format.rowHeight = 165;
-  carSheet.freezePanes.freezeColumns(6);
+  carSheet.freezePanes.freezeColumns(7);
   result.car_table.forEach((row, index) => {
     const targetRow = 5 + index;
     const fill = row.scoring_status === "已记分" ? COLORS.green : COLORS.yellow;
@@ -276,7 +277,7 @@ if (carRows.length) {
       font: { color: font },
       borders: { bottom: { style: "thin", color: COLORS.line } },
     };
-    carSheet.getRange(`A${targetRow}:F${targetRow}`).format.font = { color: font, bold: true };
+    carSheet.getRange(`A${targetRow}:G${targetRow}`).format.font = { color: font, bold: true };
   });
 }
 
@@ -422,9 +423,41 @@ const aliasSheet = writeTabularSheet({
 });
 aliasSheet.freezePanes.freezeColumns(1);
 
+const roomRows = (result.room_table ?? []).map((row) => [
+  row.display_name,
+  row.short_name,
+  row.room_username,
+  row.is_current ? "本次统计" : "",
+]);
+const roomSheet = writeTabularSheet({
+  name: "群组简称表",
+  title: "群名、简称与群ID对照",
+  subtitle: "命令行可用简称代替群ID，例如 2 表示 2 群；只需保证简称与群ID对应，群名会在每次统计时按当前群资料自动更新。完整持久化配置位于 config/群组简称表.csv。",
+  headers: ["群名", "简称", "房间ID", "备注"],
+  rows: roomRows,
+  widths: [40, 12, 32, 14],
+  tableName: "RoomShortNamesTable",
+});
+roomSheet.freezePanes.freezeColumns(1);
+if (roomRows.length) {
+  result.room_table.forEach((row, index) => {
+    if (!row.is_current) return;
+    const targetRow = 5 + index;
+    roomSheet.getRange(`A${targetRow}:D${targetRow}`).format = {
+      fill: COLORS.tealLight,
+      font: { bold: true, color: COLORS.text },
+      borders: { bottom: { style: "thin", color: COLORS.line } },
+    };
+  });
+}
+
 overview.showGridLines = false;
 overview.getRange("A1:H1").merge();
-overview.getRange("A1").values = [["炉石萌友小酒馆积分统计"]];
+overview.getRange("A1").values = [[
+  result.room_display_name
+    ? `${result.room_display_name} 积分统计`
+    : "炉石萌友小酒馆积分统计",
+]];
 overview.getRange("A1:H1").format = {
   fill: COLORS.navy,
   font: { bold: true, color: COLORS.white, size: 18 },
@@ -512,6 +545,7 @@ const previewSheets = [
   "概览", "全部消息", "车次表", "名次表", "积分表", "待确认",
   ...(result.trust_context ? ["自动确认"] : []),
   "使用到的别名记录",
+  "群组简称表",
 ];
 for (const [sheetIndex, sheetName] of previewSheets.entries()) {
   console.error(`[Workbook ${sheetIndex + 1}/${previewSheets.length}] Rendering ${sheetName}...`);

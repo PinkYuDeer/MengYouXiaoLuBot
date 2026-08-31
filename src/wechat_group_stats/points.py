@@ -18,8 +18,14 @@ from zoneinfo import ZoneInfo
 
 TARGET_MENTION = "隐蔽之裤#566925"
 MENTION_RE = re.compile(r"@\s*隐蔽之裤\s*[#＃]\s*566925")
+# Any "@somebody" token. WeChat terminates a mention with U+2005, which NFKC
+# folds to a plain space, so a whitespace boundary is enough after normalizing.
+MENTION_TOKEN_RE = re.compile(r"[@＠][^\s]*")
 WEEKEND_HEADER = "积分叠加日模板"
 WEEKDAY_HEADER = "八排内战车队"
+# How fast a relay roster loses relevance for a car scored later on.
+RELAY_TIME_SCALE_SECONDS = 1800.0
+RELAY_MAXIMUM_TIME_PENALTY = 2.0
 RANK_NAMES = {
     "一": 1,
     "二": 2,
@@ -35,6 +41,18 @@ RANK_NAMES = {
 def normalize(value: str) -> str:
     value = unicodedata.normalize("NFKC", value or "").casefold()
     return "".join(character for character in value if not character.isspace())
+
+
+def strip_mentions(value: str) -> str:
+    """Drop "@somebody" tokens so a template header keeps only its own text.
+
+    A captain who also @-mentions the bot turns "队长请多多奶我" into
+    "队长请多多奶我@隐蔽之裤#566925", which otherwise corrupts the captain name,
+    invents a car number out of the mention digits, and makes the header key of
+    the final template differ from every earlier revision of the same car.
+    """
+    cleaned = MENTION_RE.sub(" ", unicodedata.normalize("NFKC", value or ""))
+    return MENTION_TOKEN_RE.sub(" ", cleaned)
 
 
 def normalize_identifier(value: str) -> str:
@@ -80,6 +98,20 @@ class AliasTable:
             for row in self.rows
             if row.room_nickname_id and row.battle_id
         }
+
+
+def _room_nickname_keys(room_nickname: str) -> tuple[str, ...]:
+    """Lookup keys for a 群昵称ID, most complete first.
+
+    The column holds the complete room nickname; the shorter forms keep tables
+    written before that rule was introduced working.
+    """
+    keys = (
+        normalize_identifier(room_nickname),
+        normalize_identifier(extract_battle_id(room_nickname)),
+        normalize_identifier(room_id(room_nickname)),
+    )
+    return tuple(dict.fromkeys(key for key in keys if key))
 
 
 def _coerce_alias_table(aliases: AliasTable | dict[str, str] | None) -> AliasTable:
@@ -154,8 +186,15 @@ class MemberIndex:
         }
         preferred_battle_ids: dict[str, str] = {}
         for member in self.members:
-            target = room_aliases.get(normalize_identifier(room_id(member.room_nickname)))
-            battle_id = extract_battle_id(target or "")
+            target = next(
+                (
+                    room_aliases[key]
+                    for key in _room_nickname_keys(member.room_nickname)
+                    if key in room_aliases
+                ),
+                "",
+            )
+            battle_id = extract_battle_id(target)
             if battle_id:
                 preferred_battle_ids[member.username] = battle_id
         if preferred_battle_ids:
@@ -183,7 +222,7 @@ class MemberIndex:
                 if not alias_row.room_nickname_id:
                     alias_row = replace(
                         alias_row,
-                        room_nickname_id=room_id(member.room_nickname),
+                        room_nickname_id=member.room_nickname,
                     )
             enriched_rows.append(alias_row)
         self.alias_table = AliasTable(tuple(enriched_rows))
@@ -328,14 +367,27 @@ class MemberIndex:
         return room_id_matches[0] if len(room_id_matches) == 1 else None
 
     def _resolve_room_nickname_id(self, target: str) -> Member | None:
+        """Resolve the 群昵称ID column, which holds a complete room nickname.
+
+        Older tables stored only the part before "#", so a unique prefix match
+        is still accepted as a fallback.
+        """
         normalized_target = normalize_identifier(target)
-        matches = [
-            member
-            for member in self.members
-            if normalized_target
-            and normalize_identifier(room_id(member.room_nickname)) == normalized_target
-        ]
-        return matches[0] if len(matches) == 1 else None
+        if not normalized_target:
+            return None
+        for candidate in (
+            lambda member: normalize_identifier(member.room_nickname),
+            lambda member: normalize_identifier(extract_battle_id(member.room_nickname)),
+            lambda member: normalize_identifier(room_id(member.room_nickname)),
+        ):
+            matches = [
+                member for member in self.members if candidate(member) == normalized_target
+            ]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                return None
+        return None
 
     @staticmethod
     def _score_member(key: str, member: Member) -> tuple[float, str]:
@@ -439,25 +491,26 @@ class ParseError(ValueError):
         self.details = details or []
 
 
+def read_csv_text(path: Path) -> str:
+    """Decode a CSV that Excel may have saved as UTF-16 or GBK."""
+    payload = path.read_bytes()
+    encodings = ("utf-16",) if payload.startswith((b"\xff\xfe", b"\xfe\xff")) else (
+        "utf-8-sig",
+        "gb18030",
+    )
+    for encoding in encodings:
+        try:
+            return payload.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"无法识别 CSV 编码，请另存为 UTF-8 CSV: {path}")
+
+
 def load_aliases(path: Path | None) -> AliasTable:
     if not path or not path.is_file():
         return AliasTable()
     if path.suffix.casefold() == ".csv":
-        payload = path.read_bytes()
-        encodings = ("utf-16",) if payload.startswith((b"\xff\xfe", b"\xfe\xff")) else (
-            "utf-8-sig",
-            "gb18030",
-        )
-        text = ""
-        for encoding in encodings:
-            try:
-                text = payload.decode(encoding)
-                break
-            except UnicodeDecodeError:
-                continue
-        else:
-            raise ValueError(f"无法识别别名表编码，请另存为 UTF-8 CSV: {path}")
-
+        text = read_csv_text(path)
         reader = csv.DictReader(io.StringIO(text, newline=""))
         fieldnames = [str(name or "").strip() for name in (reader.fieldnames or [])]
         old_two_column_format = (
@@ -552,8 +605,9 @@ def save_alias(path: Path, input_id: str, room_nickname: str) -> AliasTable:
         raise ValueError("模板ID和群昵称都不能为空")
     aliases = load_aliases(path)
     battle_id = extract_battle_id(room_nickname) or room_nickname
-    room_nickname_id = room_id(room_nickname)
-    replacement = AliasRow(input_id, room_nickname_id, battle_id)
+    # 群昵称ID keeps the complete room nickname, including any suffix after the
+    # BattleTag, so it identifies exactly one member.
+    replacement = AliasRow(input_id, room_nickname, battle_id)
     rows = [
         row
         for row in aliases.rows
@@ -799,9 +853,10 @@ def _template_header(source: str) -> tuple[str, str, str] | None:
         captain_part = header.split("队长", 1)[1] if "队长" in header else ""
         car_match = re.match(r"^(.*?)(\d{3})$", normalize(captain_part))
         if car_match:
-            return car_match.groups()
+            return normalize_identifier(car_match.group(1)), car_match.group(2)
         return normalize_identifier(captain_part), ""
 
+    source = strip_mentions(source)
     lines = [line.strip() for line in source.splitlines() if line.strip()]
     for index, line in enumerate(lines):
         if WEEKEND_HEADER in line:
@@ -835,7 +890,7 @@ def _parse_template_revisions(
                 sender_room_nickname=str(row["sender_room_nickname"] or ""),
                 created_at=int(row["created_at"]),
                 source=source,
-                normalized_source=normalize_identifier(MENTION_RE.sub("", source)),
+                normalized_source=normalize_identifier(strip_mentions(source)),
                 header_key=header_key,
                 captain_id=captain_id,
                 car_number=car_number,
@@ -956,81 +1011,108 @@ def _partition_revision_chains(
     return chains
 
 
-def _best_relay_for_record(
-    record: ScoreRecord,
-    relays: list[RelaySnapshot],
-) -> RelaySnapshot | None:
-    record_header = _template_header(record.source_text)
-    car_number = record_header[2] if record_header else ""
-    reference_time = record.car_timestamp or record.created_at
-    best: tuple[float, RelaySnapshot] | None = None
+def _build_relay_chains(relays: Iterable[RelaySnapshot]) -> list[list[RelaySnapshot]]:
+    """Group relay snapshots into one chain per roster registration."""
+    by_label: dict[str, list[RelaySnapshot]] = {}
     for relay in relays:
-        if not (reference_time - 7200 <= relay.created_at <= reference_time):
-            continue
-        if car_number and relay.label.isdigit() and relay.label != car_number:
-            continue
-        overlap = 0.0
-        for entry in record.entries:
-            entry_scores = [_identifier_similarity(entry.input_id, relay_name) for relay_name in relay.entries]
-            if entry.member and entry.member.username in relay.member_usernames:
-                overlap += 1.0
-            elif max(entry_scores, default=0.0) >= 0.72:
-                overlap += 0.8
-        if overlap < 3:
-            continue
-        captain_bonus = _identifier_similarity(record_header[1], relay.captain_id) if record_header else 0.0
-        completeness = min(len(relay.entries), 8) / 8
-        # A relay from the immediately preceding/following minutes is much more
-        # likely to belong to this car than an older roster with similar names.
-        time_penalty = abs(reference_time - relay.created_at) / 300
-        score = overlap + captain_bonus + completeness - time_penalty
-        if not best or score > best[0]:
-            best = (score, relay)
-    return best[1] if best else None
-
-
-def _related_relays_for_record(
-    record: ScoreRecord,
-    relays: list[RelaySnapshot],
-) -> list[RelaySnapshot]:
-    best_relay = _best_relay_for_record(record, relays)
-    if not best_relay:
-        return []
-    label_relays = sorted(
-        (relay for relay in relays if relay.label == best_relay.label),
-        key=lambda item: (item.created_at, item.message_key),
-    )
+        by_label.setdefault(relay.label, []).append(relay)
     chains: list[list[RelaySnapshot]] = []
-    current: list[RelaySnapshot] = []
-    maximum_entries = 0
-    for relay in label_relays:
-        gap = relay.created_at - current[-1].created_at if current else 0
-        starts_new_chain = bool(current) and (
-            gap > 600 or (len(relay.entries) <= 2 and maximum_entries >= 5)
-        )
-        if starts_new_chain:
+    for label_relays in by_label.values():
+        label_relays.sort(key=lambda item: (item.created_at, item.message_key))
+        current: list[RelaySnapshot] = []
+        maximum_entries = 0
+        for relay in label_relays:
+            gap = relay.created_at - current[-1].created_at if current else 0
+            starts_new_chain = bool(current) and (
+                gap > 600
+                or (len(relay.entries) <= 2 and maximum_entries >= 5)
+                # A completed 8-player roster followed by another full list is the
+                # next car, not an edit of the same 接龙.
+                or (maximum_entries >= 8 and len(relay.entries) >= 8)
+            )
+            if starts_new_chain:
+                chains.append(current)
+                current = []
+                maximum_entries = 0
+            current.append(relay)
+            maximum_entries = max(maximum_entries, len(relay.entries))
+        if current:
             chains.append(current)
-            current = []
-            maximum_entries = 0
-        current.append(relay)
-        maximum_entries = max(maximum_entries, len(relay.entries))
-    if current:
-        chains.append(current)
-    for chain in chains:
-        if any(item.message_key == best_relay.message_key for item in chain):
-            return chain
-    return [best_relay]
+    return sorted(chains, key=lambda chain: (chain[0].created_at, chain[0].message_key))
 
 
-def _relay_completion_timestamp(
+def _chain_roster(chain: list[RelaySnapshot]) -> RelaySnapshot:
+    """The most complete snapshot of a chain carries the final roster."""
+    return max(chain, key=lambda relay: (len(relay.entries), relay.created_at))
+
+
+def _score_relay_chain(
     record: ScoreRecord,
-    relays: list[RelaySnapshot],
-) -> int | None:
-    completed = [
-        relay.created_at
-        for relay in _related_relays_for_record(record, relays)
-        if len(relay.entries) >= 8
-    ]
+    chain: list[RelaySnapshot],
+    captain_id: str,
+    car_number: str,
+) -> float | None:
+    roster = _chain_roster(chain)
+    if not (record.created_at - 7200 <= chain[0].created_at <= record.created_at):
+        return None
+    if car_number and roster.label.isdigit() and roster.label != car_number:
+        return None
+    overlap = 0.0
+    for entry in record.entries:
+        entry_scores = [
+            _identifier_similarity(entry.input_id, relay_name) for relay_name in roster.entries
+        ]
+        if entry.member and entry.member.username in roster.member_usernames:
+            overlap += 1.0
+        elif max(entry_scores, default=0.0) >= 0.72:
+            overlap += 0.8
+    if overlap < 3:
+        return None
+    captain_bonus = _identifier_similarity(captain_id, roster.captain_id)
+    completeness = min(len(roster.entries), 8) / 8
+    # A roster is registered before the game starts, so a car that runs long
+    # legitimately scores an hour after its relay. The age penalty is therefore
+    # bounded: it breaks ties between similar rosters but must never let a
+    # nearby unrelated relay outrank the roster this car was actually built on.
+    gap = max(0, record.created_at - chain[-1].created_at)
+    time_penalty = min(gap / RELAY_TIME_SCALE_SECONDS, RELAY_MAXIMUM_TIME_PENALTY)
+    return overlap + captain_bonus + completeness - time_penalty
+
+
+def _assign_relay_chains(
+    records: Iterable[ScoreRecord],
+    relays: Iterable[RelaySnapshot],
+) -> dict[str, list[RelaySnapshot]]:
+    """Assign each car the relay chain it was built on, best match first.
+
+    A chain belongs to at most one car. Consecutive games often reuse seven of
+    the same eight players; sharing that roster made 车次表 show an identical
+    接龙 for both cars, and hid the later car's own registration.
+    """
+    chains = _build_relay_chains(relays)
+    record_list = list(records)
+    scored: list[tuple[float, str, int]] = []
+    for record in record_list:
+        header = _template_header(record.source_text)
+        captain_id = header[1] if header else ""
+        car_number = header[2] if header else ""
+        for index, chain in enumerate(chains):
+            score = _score_relay_chain(record, chain, captain_id, car_number)
+            if score is not None:
+                scored.append((score, record.message_key, index))
+    scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+    assignment: dict[str, list[RelaySnapshot]] = {}
+    owners: dict[int, str] = {}
+    for _, message_key, index in scored:
+        if message_key in assignment or index in owners:
+            continue
+        assignment[message_key] = chains[index]
+        owners[index] = message_key
+    return assignment
+
+
+def _relay_completion_timestamp(chain: list[RelaySnapshot]) -> int | None:
+    completed = [relay.created_at for relay in chain if len(relay.entries) >= 8]
     return min(completed) if completed else None
 
 
@@ -1132,9 +1214,11 @@ def enhance_records_with_context(
     relays = _parse_relay_snapshots(rows, member_index)
     enhanced: list[ScoreRecord] = []
     record_list = list(records)
+    relay_chains = _assign_relay_chains(record_list, relays)
     for record_index, record in enumerate(record_list, start=1):
         chain = _related_revision_chain(record, revisions)
-        relay = _best_relay_for_record(record, relays)
+        relay_chain = relay_chains.get(record.message_key)
+        relay = _chain_roster(relay_chain) if relay_chain else None
         entries: list[ScoreEntry] = []
         for entry in record.entries:
             if entry.is_confirmed:
@@ -1313,15 +1397,16 @@ def analyze_points(
         f"Linking {len(relay_snapshots)} relay snapshots and {len(revision_snapshots)} score revisions",
     )
     revision_chains = _partition_revision_chains(structurally_valid, revision_snapshots)
+    relay_chains = _assign_relay_chains(structurally_valid, relay_snapshots)
     for record in structurally_valid:
         revision_chain = revision_chains.get(record.message_key, [])
         first_score_timestamp = (
             revision_chain[0].created_at if revision_chain else record.created_at
         )
-        record.car_timestamp = first_score_timestamp
+        relay_chain = relay_chains.get(record.message_key, [])
         record.car_timestamp = (
-            _relay_completion_timestamp(record, relay_snapshots) or first_score_timestamp
-        )
+            _relay_completion_timestamp(relay_chain) if relay_chain else None
+        ) or first_score_timestamp
     structurally_valid.sort(
         key=lambda record: (record.car_timestamp, record.created_at, record.message_key)
     )
@@ -1653,6 +1738,28 @@ def _used_alias_rows(
     ]
 
 
+def _captain_battle_id(
+    captain_id: str,
+    relay_chain: list[RelaySnapshot],
+    member_index: MemberIndex,
+) -> str:
+    """Resolve the shorthand a template writes after 队长 to a formal BattleTag."""
+    if not captain_id:
+        return ""
+    match = member_index.resolve(captain_id)
+    if match.member and match.member.battle_id:
+        return match.member.battle_id
+    if relay_chain:
+        # The first relay entry is the captain and is usually written in full.
+        roster_captain = _chain_roster(relay_chain).captain_id
+        if _identifier_similarity(captain_id, roster_captain) >= 0.72:
+            relay_match = member_index.resolve(roster_captain)
+            if relay_match.member and relay_match.member.battle_id:
+                return relay_match.member.battle_id
+            return extract_battle_id(roster_captain)
+    return ""
+
+
 def _build_car_table_payloads(
     records: Iterable[ScoreRecord],
     rows: Iterable[sqlite3.Row | dict[str, Any]],
@@ -1662,16 +1769,18 @@ def _build_car_table_payloads(
     valid_keys: set[str],
 ) -> list[dict[str, Any]]:
     source_rows = list(rows)
+    record_list = list(records)
     rows_by_key = {str(row["message_key"]): row for row in source_rows}
     revisions = _parse_template_revisions(source_rows)
-    revision_chains = _partition_revision_chains(records, revisions)
+    revision_chains = _partition_revision_chains(record_list, revisions)
     relays = _parse_relay_snapshots(source_rows, member_index)
+    relay_chains = _assign_relay_chains(record_list, relays)
     payloads: list[dict[str, Any]] = []
-    for record in records:
+    for record in record_list:
         related_revisions = revision_chains.get(record.message_key, [])
         revision_keys = {item.message_key for item in related_revisions}
         revision_keys.add(record.message_key)
-        related_relays = _related_relays_for_record(record, relays)
+        related_relays = relay_chains.get(record.message_key, [])
 
         relay_rows = sorted(
             (rows_by_key[item.message_key] for item in related_relays if item.message_key in rows_by_key),
@@ -1683,6 +1792,7 @@ def _build_car_table_payloads(
         )
         final_row = rows_by_key.get(record.message_key)
         header = _template_header(record.source_text)
+        captain_id = header[1] if header else ""
 
         def message_payload(row: sqlite3.Row | dict[str, Any] | None) -> dict[str, Any] | None:
             if row is None:
@@ -1710,7 +1820,12 @@ def _build_car_table_payloads(
                 "time": _format_time(record.car_timestamp or record.created_at, timezone, "%H:%M:%S"),
                 "sent_at": _format_time(record.car_timestamp or record.created_at, timezone),
                 "scoring_status": "已记分" if record.message_key in valid_keys else "待确认",
-                "captain_id": header[1] if header else "",
+                "captain_id": captain_id,
+                "captain_battle_id": _captain_battle_id(
+                    captain_id,
+                    related_relays,
+                    member_index,
+                ),
                 "relay_duration_seconds": relay_duration_seconds,
                 "final_message": message_payload(final_row),
                 "relay_messages": [message_payload(row) for row in relay_rows],
@@ -1839,6 +1954,7 @@ def export_csv_tables(result: dict[str, Any], output_dir: Path) -> list[Path]:
         "时间",
         "积分状态",
         "队长ID",
+        "队长战网ID",
         "接龙时长秒",
         "最终登记消息",
         *(f"接龙消息{index:02d}" for index in range(1, max_relay_messages + 1)),
@@ -1852,6 +1968,7 @@ def export_csv_tables(result: dict[str, Any], output_dir: Path) -> list[Path]:
             "时间": row["time"],
             "积分状态": row["scoring_status"],
             "队长ID": row["captain_id"],
+            "队长战网ID": row.get("captain_battle_id", ""),
             "接龙时长秒": row["relay_duration_seconds"],
             "最终登记消息": _message_summary(row["final_message"]),
         }

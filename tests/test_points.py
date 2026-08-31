@@ -14,6 +14,7 @@ from wechat_group_stats.points import (
     ScoreEntry,
     ScoreRecord,
     _build_matrix,
+    _template_header,
     analyze_points,
     deduplicate_records,
     load_aliases,
@@ -40,6 +41,15 @@ MEMBERS = [
     member(7, "我的信仰"),
     member(8, "睡之魔神"),
 ]
+
+
+def weekend_score_lines(names: list[str] | None = None) -> str:
+    names = names or [item.room_nickname.split("#", 1)[0] for item in MEMBERS]
+    scores = [4, 1, 3, 6, 7, 8, 5, 2]
+    return "\n".join(
+        f"{names[index]}{scores[index]} {names[index + 1]}{scores[index + 1]}"
+        for index in range(0, 8, 2)
+    )
 
 
 def row(message_key: str, content: str, created_at: int = 1000) -> dict[str, object]:
@@ -112,6 +122,19 @@ class PointTemplateTest(unittest.TestCase):
         record = parse_score_message(row("weekday-car", content), self.index)
         self.assertEqual(record.car_number, "331")
 
+    def test_captain_mention_is_stripped_and_not_treated_as_car_number(self):
+        content = (
+            f"积分叠加日模板队长请多多奶我@隐蔽之裤#566925\n"
+            f"{weekend_score_lines()}\n"
+        )
+        header = _template_header(content)
+        self.assertIsNotNone(header)
+        self.assertEqual(header[1], "请多多奶我")
+        self.assertEqual(header[2], "")
+        record = parse_score_message(row("captain-mention", content), self.index)
+        self.assertEqual(record.template_type, "weekend_overlay")
+        self.assertEqual(record.car_number, "")
+
     def test_duplicate_roster_within_ten_minutes_keeps_latest(self):
         content = (
             "积分叠加日模板\n"
@@ -140,7 +163,7 @@ class PointTemplateTest(unittest.TestCase):
             save_alias(path, "wps52", "wpx52#5003")
             aliases = load_aliases(path)
             self.assertEqual(aliases.template_aliases, {"wps52": "wpx52#5003"})
-            self.assertEqual(aliases.room_aliases, {"wpx52": "wpx52#5003"})
+            self.assertEqual(aliases.room_aliases, {"wpx52#5003": "wpx52#5003"})
             match = MemberIndex(MEMBERS, aliases).resolve("wps52")
             self.assertEqual(match.method, "confirmed_alias")
             self.assertEqual(match.confidence, 1.0)
@@ -168,7 +191,10 @@ class PointTemplateTest(unittest.TestCase):
         self.assertEqual(match.member.display_name, "萌萌酱#51887")
         self.assertEqual(match.method, "confirmed_alias")
         self.assertEqual(match.confidence, 1.0)
-        self.assertEqual(index.alias_table.rows[0].room_nickname_id, "萌萌酱")
+        self.assertEqual(
+            index.alias_table.rows[0].room_nickname_id,
+            "萌萌酱#51887（群主小号）",
+        )
 
     def test_room_nickname_id_merges_small_account_points_into_battle_id(self):
         members = [
@@ -480,6 +506,97 @@ class PointAnalysisTest(unittest.TestCase):
             if item["input_id"] == "陌生战网ID"
         )
         self.assertEqual(automatic["match_method"], "context_name_introducer")
+
+    def test_captain_mention_keeps_score_revisions_and_formal_battle_id(self):
+        captain = Member("wxid_milk", "请多多奶我#51111（备注）", "", "", "", True)
+        self.connection.execute(
+            "insert into group_members values (?, ?, ?, ?, ?, ?, ?)",
+            (ROOM, captain.username, captain.room_nickname, "", "", "", 1),
+        )
+        names = ["请多多奶我", *[item.room_nickname.split("#", 1)[0] for item in MEMBERS[1:]]]
+        body = weekend_score_lines(names)
+        partial = f"积分叠加日模板队长请多多奶我\n{body}"
+        final = f"积分叠加日模板队长请多多奶我@隐蔽之裤#566925\n{body}"
+        rows = [
+            (ROOM, "partial", "wxid_milk", captain.room_nickname, 900, 1, partial, partial, 1, 1, ""),
+            (ROOM, "final", "wxid_milk", captain.room_nickname, 1000, 2, final, final, 1, 1, ""),
+        ]
+        self.connection.executemany("insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        result = analyze_points(
+            self.connection,
+            ROOM,
+            0,
+            2000,
+            timezone=ZoneInfo("Asia/Shanghai"),
+        )
+        self.assertEqual(result["car_count"], 1)
+        car = result["car_table"][0]
+        self.assertEqual(car["captain_id"], "请多多奶我")
+        self.assertEqual(car["captain_battle_id"], "请多多奶我#51111")
+        self.assertEqual(
+            [message["message_key"] for message in car["score_messages"]],
+            ["partial"],
+        )
+
+    def test_consecutive_cars_keep_separate_relay_and_score_processes(self):
+        extra = member(9, "额外选手")
+        self.connection.execute(
+            "insert into group_members values (?, ?, ?, ?, ?, ?, ?)",
+            (ROOM, extra.username, extra.room_nickname, extra.global_nickname, "", "", 1),
+        )
+        names_a = [item.room_nickname.split("#", 1)[0] for item in MEMBERS]
+        names_b = [*names_a[:7], "额外选手"]
+
+        def relay_text(names: list[str], count: int) -> str:
+            return "#接龙\n" + "\n".join(
+                f"{index}. {name}" for index, name in enumerate(names[:count], start=1)
+            )
+
+        body_a = weekend_score_lines(names_a)
+        body_b = weekend_score_lines(names_b)
+        draft_a = f"积分叠加日模板队长新无印\n{body_a}"
+        final_a = f"{draft_a}\n@隐蔽之裤#566925"
+        draft_b = f"积分叠加日模板队长额外选手\n{body_b}"
+        final_b = f"积分叠加日模板队长额外选手@隐蔽之裤#566925\n{body_b}"
+        rows = [
+            (ROOM, "relay-a-7", "wxid_1", "新无印#5001", 100, 1, relay_text(names_a, 7), relay_text(names_a, 7), 1, 1, ""),
+            (ROOM, "relay-a-8", "wxid_8", "睡之魔神#5008", 150, 2, relay_text(names_a, 8), relay_text(names_a, 8), 1, 1, ""),
+            (ROOM, "draft-a", "wxid_1", "新无印#5001", 200, 3, draft_a, draft_a, 1, 1, ""),
+            (ROOM, "final-a", "wxid_1", "新无印#5001", 250, 4, final_a, final_a, 1, 1, ""),
+            (ROOM, "relay-b-8", "wxid_9", "额外选手#5009", 300, 5, relay_text(names_b, 8), relay_text(names_b, 8), 1, 1, ""),
+            (ROOM, "draft-b", "wxid_9", "额外选手#5009", 400, 6, draft_b, draft_b, 1, 1, ""),
+            (ROOM, "final-b", "wxid_9", "额外选手#5009", 450, 7, final_b, final_b, 1, 1, ""),
+        ]
+        self.connection.executemany("insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        result = analyze_points(
+            self.connection,
+            ROOM,
+            0,
+            2000,
+            timezone=ZoneInfo("Asia/Shanghai"),
+        )
+        self.assertEqual(result["car_count"], 2)
+        first, second = result["car_table"]
+        self.assertEqual(
+            [message["message_key"] for message in first["relay_messages"]],
+            ["relay-a-7", "relay-a-8"],
+        )
+        self.assertEqual(
+            [message["message_key"] for message in second["relay_messages"]],
+            ["relay-b-8"],
+        )
+        self.assertEqual(
+            [message["message_key"] for message in first["score_messages"]],
+            ["draft-a"],
+        )
+        self.assertEqual(
+            [message["message_key"] for message in second["score_messages"]],
+            ["draft-b"],
+        )
+        self.assertEqual(first["captain_id"], "新无印")
+        self.assertEqual(first["captain_battle_id"], "新无印#5001")
+        self.assertEqual(second["captain_id"], "额外选手")
+        self.assertEqual(second["captain_battle_id"], "额外选手#5009")
 
 
 if __name__ == "__main__":

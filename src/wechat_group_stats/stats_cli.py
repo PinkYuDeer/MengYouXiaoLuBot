@@ -17,11 +17,13 @@ from .points import (
     save_alias,
     write_aliases,
 )
+from .rooms import RoomRow, find_room, resolve_room, sync_room_table
 
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB = ROOT / "data" / "wechat-ai" / "group_stats" / "group_stats.db"
 DEFAULT_POINT_ALIASES = ROOT / "config" / "积分别名表.csv"
+DEFAULT_ROOM_TABLE = ROOT / "config" / "群组简称表.csv"
 
 for stream in (sys.stdout, sys.stderr):
     reconfigure = getattr(stream, "reconfigure", None)
@@ -46,12 +48,18 @@ def output(payload: Any) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
-def status(connection: sqlite3.Connection, database_path: Path) -> dict[str, Any]:
+def status(
+    connection: sqlite3.Connection,
+    database_path: Path,
+    room_table: tuple[RoomRow, ...] = (),
+) -> dict[str, Any]:
     groups = [dict(row) for row in connection.execute(
         "select room_username, display_name, owner_username, room_capacity, member_count, synced_at "
         "from groups order by display_name"
     )]
     for group in groups:
+        room_row = find_room(room_table, group["room_username"])
+        group["short_name"] = room_row.short_name if room_row else ""
         room = group["room_username"]
         group["active_members"] = scalar(
             connection,
@@ -162,30 +170,39 @@ def recalls(connection: sqlite3.Connection, room: str, limit: int) -> dict[str, 
     return {"room_username": room, "count": len(rows), "recalls": rows}
 
 
+ROOM_HELP = "群 ID 或群简称，例如 49288330907@chatroom、2、2群"
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description="Query the realtime WeChat statistics database.")
     root.add_argument("--database", type=Path, default=DEFAULT_DB)
+    root.add_argument(
+        "--rooms",
+        type=Path,
+        default=DEFAULT_ROOM_TABLE,
+        help="群名、简称与房间 ID 的对照表，群名会自动更新。",
+    )
     commands = root.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
 
     member_command = commands.add_parser("members")
-    member_command.add_argument("room")
+    member_command.add_argument("room", help=ROOM_HELP)
     member_command.add_argument("--limit", type=int, default=20)
 
     summary_command = commands.add_parser("summary")
-    summary_command.add_argument("room")
+    summary_command.add_argument("room", help=ROOM_HELP)
     summary_command.add_argument("--since", type=int, default=0, help="Unix timestamp, inclusive")
     summary_command.add_argument("--limit", type=int, default=50)
 
     recall_command = commands.add_parser("recalls")
-    recall_command.add_argument("room")
+    recall_command.add_argument("room", help=ROOM_HELP)
     recall_command.add_argument("--limit", type=int, default=20)
 
     confirm_command = commands.add_parser(
         "confirm",
         help="Confirm a template ID as an exact group member alias.",
     )
-    confirm_command.add_argument("room")
+    confirm_command.add_argument("room", help=ROOM_HELP)
     confirm_command.add_argument("input_id", help="模板中的玩家 ID")
     confirm_command.add_argument("room_nickname", help="准确的完整群昵称")
     confirm_command.add_argument("--aliases", type=Path, default=DEFAULT_POINT_ALIASES)
@@ -194,7 +211,7 @@ def parser() -> argparse.ArgumentParser:
         "points",
         help="Parse valid point templates and build rank/point tables.",
     )
-    points_command.add_argument("room")
+    points_command.add_argument("room", help=ROOM_HELP)
     points_command.add_argument("--date", help="Asia/Shanghai date, for example 2026-08-30")
     points_command.add_argument("--start", help="Inclusive local datetime or Unix timestamp")
     points_command.add_argument("--end", help="Exclusive local datetime or Unix timestamp")
@@ -227,8 +244,16 @@ def main() -> None:
     args = parser().parse_args()
     connection = connect(args.database)
     try:
+        room_table: tuple[RoomRow, ...] = ()
+        if getattr(args, "room", None) is not None:
+            try:
+                args.room, room_table = resolve_room(connection, args.rooms, args.room)
+            except (OSError, ValueError) as error:
+                raise SystemExit(str(error)) from error
+        room_row = find_room(room_table, getattr(args, "room", ""))
+
         if args.command == "status":
-            payload = status(connection, args.database)
+            payload = status(connection, args.database, sync_room_table(connection, args.rooms))
         elif args.command == "members":
             payload = members(connection, args.room, max(1, args.limit))
         elif args.command == "summary":
@@ -304,6 +329,18 @@ def main() -> None:
                     if args.progress and not progress_state["complete"]:
                         sys.stderr.write("\n")
                         sys.stderr.flush()
+                result["room_short_name"] = room_row.short_name if room_row else ""
+                result["room_label"] = room_row.label if room_row else ""
+                result["room_display_name"] = room_row.display_name if room_row else ""
+                result["room_table"] = [
+                    {
+                        "display_name": row.display_name,
+                        "short_name": row.short_name,
+                        "room_username": row.room_username,
+                        "is_current": row.room_username == args.room,
+                    }
+                    for row in room_table
+                ]
                 if args.output_dir:
                     result["written_files"] = [
                         str(path.resolve()) for path in export_csv_tables(result, args.output_dir)
