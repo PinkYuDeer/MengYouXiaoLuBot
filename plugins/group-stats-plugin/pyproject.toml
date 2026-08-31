@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wechat-group-stats-plugin"
+version = "0.2.0"
+description = "Realtime room-nickname-aware message collector for WeChat-AI"
+requires-python = ">=3.12,<4"
+dependencies = []
+
+[project.entry-points."wechat_ai.plugins"]
+group-stats-collector = "wechat_group_stats_plugin.plugin:GroupStatsCollectorPlugin"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

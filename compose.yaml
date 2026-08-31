@@ -1,0 +1,42 @@
+name: wechat-group-stats
+
+services:
+  wechat-ai:
+    build:
+      context: .
+      dockerfile: docker/wechat-ai.Dockerfile
+    image: wechat-group-stats-wechat-ai:local
+    container_name: wechat-ai
+    hostname: wechat-ai
+    privileged: true
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-100}
+      TZ: ${TZ:-Asia/Shanghai}
+      LANG: zh_CN.UTF-8
+      LANGUAGE: zh_CN:zh
+      LC_ALL: zh_CN.UTF-8
+      TITLE: WeChat-AI
+      AUTO_START_WECHAT: ${AUTO_START_WECHAT:-true}
+      BOT_ENABLED: ${BOT_ENABLED:-true}
+      BOT_CONFIG_PATH: /config/config.yaml
+      MCP_PORT: 8000
+      WECHAT_AI_DASHBOARD_USERNAME: ${WECHAT_AI_DASHBOARD_USERNAME}
+      WECHAT_AI_DASHBOARD_PASSWORD: ${WECHAT_AI_DASHBOARD_PASSWORD}
+      WECHAT_AI_MCP_TOKEN: ${WECHAT_AI_MCP_TOKEN}
+      WECHAT_AI_MCP_ADMIN_ENABLED: ${WECHAT_AI_MCP_ADMIN_ENABLED:-false}
+      WECHAT_AI_MCP_WRITE_ENABLED: ${WECHAT_AI_MCP_WRITE_ENABLED:-false}
+      SELKIES_MANUAL_WIDTH: 1920
+      SELKIES_MANUAL_HEIGHT: 1916
+      QT_AUTO_SCREEN_SCALE_FACTOR: 0
+      QT_SCALE_FACTOR: 1
+      QT_FONT_DPI: 96
+    volumes:
+      - ./data/wechat-ai:/config
+      - ./plugins:/plugins:ro
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-3100}:3000"
+      - "127.0.0.1:${HTTPS_PORT:-3101}:3001"
+      - "127.0.0.1:${MCP_PORT:-8100}:8000"
+    restart: unless-stopped
+    shm_size: ${SHM_SIZE:-2gb}

@@ -1,0 +1,2 @@
+"""WeChat group statistics project."""
+

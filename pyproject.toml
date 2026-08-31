@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wechat-group-stats"
+version = "0.1.0"
+description = "Local WeChat group-message collection and statistics framework"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "fastmcp==2.10.1",
+  # FastMCP 2.x is not compatible with the MCP Python SDK 2.x line.
+  "mcp>=1.8.1,<2",
+  "pydantic==2.11.7",
+  # FastMCP 2.10 imports this package but no longer receives it transitively
+  # from the newest MCP SDK dependency graph.
+  "pydantic-settings==2.10.1",
+  # Windows does not ship the IANA timezone database used by zoneinfo.
+  "tzdata",
+]
+
+[project.scripts]
+wechat-acceptance = "wechat_group_stats.cli:main"
+wechat-stats = "wechat_group_stats.stats_cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wechat_group_stats"]

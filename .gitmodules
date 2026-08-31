@@ -1,0 +1,3 @@
+[submodule "lib/wechat-ai"]
+	path = lib/wechat-ai
+	url = https://github.com/ChisBread/wechat-ai.git

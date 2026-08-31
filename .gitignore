@@ -1,0 +1,14 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# WeChat runtime data: account databases, logs, credentials, and generated keys.
+data/
+
+# Local exports from statistics jobs: generated workbooks contain real chat data.
+exports/
+outputs/
+

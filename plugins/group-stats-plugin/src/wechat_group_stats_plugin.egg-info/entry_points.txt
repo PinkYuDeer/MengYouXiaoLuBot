@@ -1,0 +1,2 @@
+[wechat_ai.plugins]
+group-stats-collector = wechat_group_stats_plugin.plugin:GroupStatsCollectorPlugin
