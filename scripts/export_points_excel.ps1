@@ -13,6 +13,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+# Windows PowerShell 5 defaults to the active code page. Force UTF-8 for
+# progress output and for the JSON written by the Python child process.
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Console]::OutputEncoding
+$env:PYTHONUTF8 = '1'
 if (($Start -and -not $End) -or ($End -and -not $Start)) {
     throw '-Start and -End must be provided together.'
 }
@@ -32,7 +37,7 @@ $temporaryRoot = Join-Path $temporaryBase ("wechat-points-excel-" + [guid]::NewG
 Write-Host "Wechat points export"
 Write-Host "  Room:  $Room"
 Write-Host "  Mode:  $(if ($Trust) { 'Trust' } else { 'Strict' })"
-Write-Host "  Output: $(if ($outputPath) { $outputPath } else { "outputs\points\points-<群>-$periodLabel.xlsx" })"
+Write-Host "  Output: $(if ($outputPath) { $outputPath } else { "outputs\points\points-<room>-$periodLabel.xlsx" })"
 Write-Progress -Activity 'Wechat points export' -Status 'Preparing runtime' -PercentComplete 2
 $null = New-Item -ItemType Directory -Path $temporaryRoot
 
@@ -56,16 +61,26 @@ try {
         if ($Trust) {
             $arguments += '--trust'
         }
-        & uv @arguments | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "Points analysis failed with exit code $LASTEXITCODE."
+        Push-Location $projectRoot
+        try {
+            & uv @arguments 2>&1 | ForEach-Object { Write-Host $_ }
+            $analysisExitCode = $LASTEXITCODE
+        }
+        finally {
+            Pop-Location
+        }
+        if ($analysisExitCode -ne 0) {
+            throw "Points analysis failed with exit code $analysisExitCode. Check the messages above for the Python/uv diagnostic."
         }
 
         Write-Host '[2/3] Building and verifying workbook...'
         Write-Progress -Activity 'Wechat points export' -Status 'Building workbook' -PercentComplete 65
         if (-not $Output) {
             $analysis = Get-Content -LiteralPath $analysisPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $roomLabel = if ($analysis.room_label) { $analysis.room_label } else { $analysis.room_username }
+            # Prefer the ASCII shorthand so filenames are stable across code
+            # pages and cannot contain emoji or Windows-invalid characters.
+            $roomLabel = if ($analysis.room_short_name) { $analysis.room_short_name } else { $analysis.room_username }
+            $roomLabel = $roomLabel -replace '[^A-Za-z0-9_.-]', '_'
             $outputPath = Resolve-OutputPath ("outputs\points\points-{0}-{1}.xlsx" -f $roomLabel, $periodLabel)
         }
         $null = New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($outputPath)) -Force
