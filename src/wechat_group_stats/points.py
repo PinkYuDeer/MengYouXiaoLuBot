@@ -8,24 +8,66 @@ import sqlite3
 import time
 import tomllib
 import unicodedata
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time as datetime_time, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
 
 TARGET_MENTION = "隐蔽之裤#566925"
-MENTION_RE = re.compile(r"@\s*隐蔽之裤\s*[#＃]\s*566925")
+ANALYSIS_SCHEMA_VERSION = 2
+INTERNAL_REVIEW_PREFIX = "【萌友积分核查】"
+MENTION_RE = re.compile(
+    r"@\s*(?:隐蔽之裤\s*[#＃]\s*566925|萌友小鹿机器人(?=$|[\s@,，。!！:：;；]))"
+)
+BOT_MENU_COMMAND_RE = re.compile(
+    r"^[^\S\r\n]*@\s*(?:萌友小鹿机器人|小鹿萌友机器人)\s+"
+    # Keep the retired ``来一车`` spelling here so an old instruction is
+    # ignored instead of being misclassified as an incomplete score report.
+    r"(?:查[询詢][积積]分|查[询詢][场場]次|查[询詢][车車]夫|查[询詢]成[员員]|"
+    r"[发發][个個][车車]|出[发發][咯囉]|[发發][车車][咯囉]|[发發][车車]|"
+    r"[开開]一[车車]|[车車][来來]|[来來]一[车車]|[帮幫]助|查[询詢]|"
+    r"[夸誇]我|[夸誇][夸誇]|哄我|[骂罵]我)"
+    r"(?:(?:[^\S\r\n]+|(?=@))[^\r\n]*\S)?[^\S\r\n]*$"
+)
+NEW_MENTION_RE = re.compile(r"@\s*萌友小鹿机器人(?=$|[\s@,，。!！:：;；])")
+OLD_MENTION_RE = re.compile(r"@\s*隐蔽之裤\s*[#＃]\s*566925")
+MENTION_CUTOVER = datetime(2026, 9, 4, tzinfo=ZoneInfo("Asia/Shanghai"))
+SCORE_CONFIRMATIONS = Path(__file__).resolve().parents[2] / "data/报分消息确认表.csv"
+CAPTAIN_CONFIRMATIONS = Path(__file__).resolve().parents[2] / "data/队长确认表.csv"
 # Any "@somebody" token. WeChat terminates a mention with U+2005, which NFKC
 # folds to a plain space, so a whitespace boundary is enough after normalizing.
 MENTION_TOKEN_RE = re.compile(r"[@＠][^\s]*")
+SCORE_ID_ANNOTATION_RE = re.compile(
+    r"\s*[（(]\s*(?:击杀|淘汰|被击杀)\s*[）)]\s*$",
+    re.IGNORECASE,
+)
+SELF_DECLARED_BATTLE_ID_RE = re.compile(
+    r"^\s*(?P<name>[^#＃\r\n]{1,64}?)\s*[#＃]\s*(?P<digits>\d{3,12})\s*$"
+)
 WEEKEND_HEADER = "积分叠加日模板"
+WEEKEND_HEADER_PREFIX = "积分叠加日"
+WEEKEND_HEADER_RE = re.compile(r"(?:积|计|记)分叠加日(?:模板)?|周末积分车")
 WEEKDAY_HEADER = "八排内战车队"
+# Some rooms identify the ordinary ranking template by group and car number,
+# for example "四群第一车！ 队长 小小彬". It has the same scoring rules as
+# 八排内战车队; the eight rank lines below remain mandatory.
+GROUP_CAR_WEEKDAY_HEADER_RE = re.compile(
+    r"^\s*[一二三四五六七八九十百0-9]+\s*群\s*第\s*"
+    r"[一二三四五六七八九十百0-9]+\s*车\s*[!！]?\s*队长(?:\s|$)",
+    re.MULTILINE,
+)
 # How fast a relay roster loses relevance for a car scored later on.
 RELAY_TIME_SCALE_SECONDS = 1800.0
 RELAY_MAXIMUM_TIME_PENALTY = 2.0
+# Participant-only resubmissions use the user-configured duplicate window
+# (normally ten minutes). A byte-for-byte equivalent result is much stronger
+# evidence, so allow a slightly wider window even when noisy chat context made
+# both submissions appear to have their own relay history.
+EXACT_RESULT_DUPLICATE_WINDOW_SECONDS = 1800
 RANK_NAMES = {
     "一": 1,
     "二": 2,
@@ -58,6 +100,12 @@ def strip_mentions(value: str) -> str:
 def normalize_identifier(value: str) -> str:
     value = normalize(value).replace("丶", "")
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value)
+
+
+def _is_unknown_placeholder_id(value: str) -> bool:
+    """Recognize the community's X marker, including common symbol variants."""
+    marker = unicodedata.normalize("NFKC", value or "").strip().casefold()
+    return marker in {"x", "×", "✕", "✖"}
 
 
 def room_id(room_nickname: str) -> str:
@@ -167,9 +215,11 @@ class MemberIndex:
         self,
         members: Iterable[Member],
         aliases: AliasTable | dict[str, str] | None = None,
+        fallback_members: Iterable[Member] = (),
     ):
         self.members = list(members)
-        self.members_by_username = {member.username: member for member in self.members}
+        self.fallback_members = list(fallback_members)
+        self._refresh_members_by_username()
         self.alias_table = _coerce_alias_table(aliases)
         self.aliases = {
             normalize_identifier(key): value
@@ -205,27 +255,46 @@ class MemberIndex:
                 )
                 for member in self.members
             ]
-            self.members_by_username = {member.username: member for member in self.members}
+            self._refresh_members_by_username()
         enriched_rows: list[AliasRow] = []
         for alias_row in self.alias_table.rows:
             battle_id = extract_battle_id(alias_row.battle_id)
             if not battle_id:
                 enriched_rows.append(alias_row)
                 continue
-            member = (
-                self._resolve_room_nickname_id(alias_row.room_nickname_id)
-                if alias_row.room_nickname_id
-                else self._resolve_override(alias_row.battle_id)
-            )
+            member = self._resolve_room_nickname_id(alias_row.room_nickname_id)
+            if not member and alias_row.template_id:
+                # The room nickname stored in the alias table may be stale.
+                # A BattleTag is the stable scoring identity, so use it to
+                # locate the current member and refresh the human-editable
+                # room nickname column below.  Rows without a template ID may
+                # intentionally bind an alternate WeChat account to a main
+                # BattleTag; they cannot safely fall back to the main account.
+                member = self._resolve_override(alias_row.battle_id)
             if member:
                 preferred_battle_ids[member.username] = battle_id
-                if not alias_row.room_nickname_id:
+                if (
+                    member.room_nickname
+                    and alias_row.room_nickname_id != member.room_nickname
+                ):
                     alias_row = replace(
                         alias_row,
                         room_nickname_id=member.room_nickname,
                     )
             enriched_rows.append(alias_row)
         self.alias_table = AliasTable(tuple(enriched_rows))
+        # Resolution below must use the refreshed rows during this run.  In
+        # particular, a stale non-empty room nickname would otherwise keep
+        # producing invalid_configured_alias until the next invocation.
+        self.aliases = {
+            normalize_identifier(key): value
+            for key, value in self.alias_table.template_aliases.items()
+        }
+        self.alias_rows = {
+            normalize_identifier(row.template_id): row
+            for row in self.alias_table.rows
+            if row.template_id
+        }
         if preferred_battle_ids:
             self.members = [
                 replace(
@@ -234,10 +303,91 @@ class MemberIndex:
                 )
                 for member in self.members
             ]
-            self.members_by_username = {member.username: member for member in self.members}
+            self._refresh_members_by_username()
+        # Identity matching is pure after construction. Full-history analysis
+        # resolves the same template IDs millions of times, so cache by the
+        # normalized input while preserving each caller's original spelling.
+        self._resolve_cache: dict[str, MatchResult] = {}
+
+    def _refresh_members_by_username(self) -> None:
+        # Cross-room rows are fallback identities only. A row from the room
+        # being analysed remains canonical when the same WeChat account is in
+        # more than one managed group.
+        self.members_by_username = {
+            member.username: member for member in self.fallback_members
+        }
+        self.members_by_username.update(
+            {member.username: member for member in self.members}
+        )
 
     def member_for_username(self, username: str) -> Member | None:
         return self.members_by_username.get(username)
+
+    def enrich_battle_ids_from_self_declarations(
+        self,
+        rows: Iterable[sqlite3.Row | Mapping[str, Any]],
+    ) -> int:
+        """Bind a suffix-less room nickname to an unambiguous self-declared BattleTag.
+
+        Some members omit ``#digits`` from their group nickname, but send their
+        complete BattleTag as a standalone message while joining a relay.  A
+        room-name match alone proves the WeChat account, not the stable scoring
+        identity.  Accept only an exact standalone declaration whose name is
+        the sender's own room/global/remark/alias name, and reject conflicting
+        declarations from the same account.
+        """
+        declarations: dict[str, set[str]] = {}
+        for row in rows:
+            try:
+                if "is_valid" in row.keys() and not bool(row["is_valid"]):
+                    continue
+                sender_username = str(row["sender_username"] or "")
+                content = unicodedata.normalize("NFKC", str(row["content"] or "")).strip()
+            except (KeyError, TypeError, AttributeError):
+                continue
+            member = self.member_for_username(sender_username)
+            if member is None or member.battle_id:
+                continue
+            match = SELF_DECLARED_BATTLE_ID_RE.fullmatch(content)
+            if not match:
+                continue
+            declared_name = normalize_identifier(match.group("name"))
+            own_names = {
+                normalize_identifier(room_id(member.room_nickname)),
+                normalize_identifier(member.global_nickname),
+                normalize_identifier(member.remark),
+                normalize_identifier(member.alias),
+            }
+            own_names.discard("")
+            if declared_name not in own_names:
+                continue
+            battle_id = extract_battle_id(content)
+            if battle_id:
+                declarations.setdefault(sender_username, set()).add(battle_id)
+
+        confirmed = {
+            username: next(iter(values))
+            for username, values in declarations.items()
+            if len(values) == 1
+        }
+        if not confirmed:
+            return 0
+
+        self.members = [
+            replace(member, preferred_battle_id=confirmed.get(member.username, ""))
+            if member.username in confirmed
+            else member
+            for member in self.members
+        ]
+        self.fallback_members = [
+            replace(member, preferred_battle_id=confirmed.get(member.username, ""))
+            if member.username in confirmed
+            else member
+            for member in self.fallback_members
+        ]
+        self._refresh_members_by_username()
+        self._resolve_cache.clear()
+        return len(confirmed)
 
     def resolve_override_target(self, target: str) -> Member | None:
         return self._resolve_override(target)
@@ -251,31 +401,49 @@ class MemberIndex:
     ) -> MemberIndex:
         rows = connection.execute(
             """
-            select member_username, room_nickname, global_nickname, remark, alias, active
+            select room_username, member_username, room_nickname, global_nickname,
+                   remark, alias, active
             from group_members
-            where room_username = ?
             """,
-            (room_username,),
         ).fetchall()
+
+        def build_member(row: sqlite3.Row) -> Member:
+            return Member(
+                username=row["member_username"],
+                room_nickname=row["room_nickname"],
+                global_nickname=row["global_nickname"],
+                remark=row["remark"],
+                alias=row["alias"],
+                active=bool(row["active"]),
+            )
+
         return cls(
-            [
-                Member(
-                    username=row["member_username"],
-                    room_nickname=row["room_nickname"],
-                    global_nickname=row["global_nickname"],
-                    remark=row["remark"],
-                    alias=row["alias"],
-                    active=bool(row["active"]),
-                )
-                for row in rows
-            ],
+            [build_member(row) for row in rows if row["room_username"] == room_username],
             aliases,
+            fallback_members=[
+                build_member(row) for row in rows if row["room_username"] != room_username
+            ],
         )
 
     def resolve(self, input_id: str) -> MatchResult:
-        key = normalize_identifier(input_id)
+        # A player ID is sometimes followed by an explicit game annotation,
+        # e.g. “岚田（击杀）”. Keep the raw input for audit output, but do not
+        # let this small, closed set of annotations become part of the ID.
+        matchable_input = SCORE_ID_ANNOTATION_RE.sub("", input_id)
+        # Check before normalize_identifier: multiplication/cross symbols are
+        # intentionally removed by identifier normalization.
+        if _is_unknown_placeholder_id(matchable_input):
+            return MatchResult(input_id, None, "unknown_placeholder", 0.0)
+        key = normalize_identifier(matchable_input)
         if not key:
             return MatchResult(input_id, None, "empty", 0.0)
+        cached = self._resolve_cache.get(key)
+        if cached is not None:
+            return replace(cached, input_id=input_id)
+
+        def remember(result: MatchResult) -> MatchResult:
+            self._resolve_cache[key] = result
+            return result
 
         alias_row = self.alias_rows.get(key)
         if alias_row:
@@ -284,15 +452,25 @@ class MemberIndex:
                 if alias_row.room_nickname_id
                 else self._resolve_override(alias_row.battle_id)
             )
+            if member is None and (battle_id := extract_battle_id(alias_row.battle_id)):
+                # A manually confirmed BattleTag is sufficient for scoring,
+                # even when this room has never seen the player's account.
+                # Keep a separate scoring-only identity: do not invent a
+                # WeChat username/nickname or add it to fuzzy member search.
+                username = f"alias:{normalize_identifier(battle_id)}"
+                member = self.members_by_username.setdefault(
+                    username,
+                    Member(username, "", "", "", "", False, battle_id),
+                )
             if member:
-                return MatchResult(input_id, member, "confirmed_alias", 1.0)
-            return MatchResult(
+                return remember(MatchResult(input_id, member, "confirmed_alias", 1.0))
+            return remember(MatchResult(
                 input_id,
                 None,
                 "invalid_configured_alias",
                 0.0,
                 (alias_row.battle_id,),
-            )
+            ))
 
         scored: dict[str, tuple[float, str, Member]] = {}
         for member in self.members:
@@ -303,8 +481,38 @@ class MemberIndex:
             if not previous or score > previous[0]:
                 scored[member.username] = (score, method, member)
 
+        # Cross-room members are a fallback, never stronger evidence than a
+        # viable candidate in the room that produced the score message.  This
+        # matters when a local nickname contains a one-character typo while a
+        # different player in another room happens to spell the template ID
+        # exactly (for example 迅捷的潜行者 vs. 迅捷之潜行者).  In Trust mode a
+        # local score of 0.75 is already acceptable, so letting a cross-room
+        # exact match replace it silently assigns points to the wrong account.
+        local_exact = {
+            username: candidate
+            for username, candidate in scored.items()
+            if candidate[1] in {"room_id_exact", "room_nickname_exact"}
+        }
+        if local_exact:
+            scored = local_exact
+        elif not any(candidate[0] >= 0.75 for candidate in scored.values()):
+            for member in self.fallback_members:
+                score, method = self._score_member(key, member)
+                if score <= 0:
+                    continue
+                previous = scored.get(member.username)
+                if not previous or score > previous[0]:
+                    scored[member.username] = (
+                        score,
+                        {
+                            "room_id_exact": "cross_room_id_exact",
+                            "room_nickname_exact": "cross_room_nickname_exact",
+                        }.get(method, f"cross_room_{method}"),
+                        member,
+                    )
+
         if not scored:
-            return MatchResult(input_id, None, "not_found", 0.0)
+            return remember(MatchResult(input_id, None, "not_found", 0.0))
 
         ordered = sorted(
             scored.values(),
@@ -314,14 +522,20 @@ class MemberIndex:
         best_score, best_method, best_member = ordered[0]
         tied = [item for item in ordered if abs(item[0] - best_score) < 0.03]
         if len(tied) > 1:
-            return MatchResult(
+            # Multiple WeChat accounts may intentionally share one BattleTag
+            # (for example a main account and an alt). They are the same
+            # scoring identity, not an ambiguous player match.
+            tied_identities = {item[2].score_identity_key for item in tied}
+            if len(tied_identities) == 1:
+                return remember(MatchResult(input_id, best_member, best_method, best_score))
+            return remember(MatchResult(
                 input_id,
                 None,
                 "ambiguous",
                 0.0,
                 tuple(item[2].display_name for item in tied[:8]),
-            )
-        return MatchResult(input_id, best_member, best_method, best_score)
+            ))
+        return remember(MatchResult(input_id, best_member, best_method, best_score))
 
     def _resolve_override(self, target: str) -> Member | None:
         normalized_target = normalize_identifier(target)
@@ -338,10 +552,9 @@ class MemberIndex:
                 normalize_identifier(member.preferred_battle_id),
             }
         ]
-        if len(exact_matches) == 1:
-            return exact_matches[0]
-        if len(exact_matches) > 1:
-            return None
+        exact_match = self._coalesce_scoring_identity(exact_matches)
+        if exact_match or exact_matches:
+            return exact_match
 
         # A room nickname may append a note after its BattleTag, for example
         # “萌萌酱#51887（群主小号）”.  A configured alias containing the full
@@ -352,10 +565,9 @@ class MemberIndex:
             if normalized_target
             and normalize_identifier(member.room_nickname).startswith(normalized_target)
         ]
-        if len(prefix_matches) == 1:
-            return prefix_matches[0]
-        if len(prefix_matches) > 1:
-            return None
+        prefix_match = self._coalesce_scoring_identity(prefix_matches)
+        if prefix_match or prefix_matches:
+            return prefix_match
 
         normalized_room_id = normalize_identifier(room_id(target))
         room_id_matches = [
@@ -364,7 +576,7 @@ class MemberIndex:
             if normalized_room_id
             and normalize_identifier(room_id(member.room_nickname)) == normalized_room_id
         ]
-        return room_id_matches[0] if len(room_id_matches) == 1 else None
+        return self._coalesce_scoring_identity(room_id_matches)
 
     def _resolve_room_nickname_id(self, target: str) -> Member | None:
         """Resolve the 群昵称ID column, which holds a complete room nickname.
@@ -383,11 +595,23 @@ class MemberIndex:
             matches = [
                 member for member in self.members if candidate(member) == normalized_target
             ]
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                return None
+            match = self._coalesce_scoring_identity(matches)
+            if match or matches:
+                return match
         return None
+
+    @staticmethod
+    def _coalesce_scoring_identity(matches: Iterable[Member]) -> Member | None:
+        """Accept duplicate WeChat accounts only when their BattleTag is identical."""
+        candidates = list(matches)
+        if not candidates:
+            return None
+        if len({member.score_identity_key for member in candidates}) != 1:
+            return None
+        return sorted(
+            candidates,
+            key=lambda member: (not member.active, member.username),
+        )[0]
 
     @staticmethod
     def _score_member(key: str, member: Member) -> tuple[float, str]:
@@ -448,16 +672,30 @@ class ScoreEntry:
 
     @property
     def is_confirmed(self) -> bool:
-        return self.member is not None and self.match_method in {
+        return (
+            self.member is not None
+            and bool(self.member.battle_id)
+            and self.match_method in {
             "room_id_exact",
             "room_nickname_exact",
+            "cross_room_id_exact",
+            "cross_room_nickname_exact",
             "confirmed_alias",
-        }
+            "context_relay_difference",
+            "context_corrected_result",
+            }
+        )
+
+    @property
+    def is_unknown_placeholder(self) -> bool:
+        return self.member is None and _is_unknown_placeholder_id(self.input_id)
 
     @property
     def identity_key(self) -> str:
         if self.member:
-            return self.member.username
+            return self.member.score_identity_key
+        if self.is_unknown_placeholder:
+            return f"unknown-rank:{self.rank}"
         return f"input:{normalize_identifier(self.input_id)}"
 
     @property
@@ -478,10 +716,75 @@ class ScoreRecord:
     column: str = ""
     car_timestamp: int = 0
     superseded_message_keys: list[str] = field(default_factory=list)
+    deduplication_reason: str = ""
+    scoring_hold_reason: str = ""
+    duplicate_of_room: str = ""
+    duplicate_of_message: str = ""
 
     @property
     def participant_signature(self) -> tuple[str, ...]:
-        return tuple(sorted(entry.identity_key for entry in self.entries))
+        return tuple(
+            sorted(
+                entry.identity_key
+                for entry in self.entries
+                if not entry.is_unknown_placeholder
+            )
+        )
+
+    @property
+    def title_signature(self) -> str:
+        """Stable title/car discriminator used by every duplicate pass."""
+        return _score_title_signature(
+            self.source_text,
+            self.template_type,
+            self.car_number,
+        )
+
+    @property
+    def exact_result_signature(
+        self,
+    ) -> tuple[str, str, tuple[tuple[str, int, int], ...]]:
+        """Identify an identical submitted result, independent of entry order."""
+        return (
+            self.template_type,
+            self.title_signature,
+            tuple(
+                sorted(
+                    (entry.identity_key, entry.rank, entry.points)
+                    for entry in self.entries
+                )
+            ),
+        )
+
+
+def _score_title_signature(
+    source: str,
+    template_type: str,
+    car_number: str = "",
+) -> str:
+    """Return the logical game title without captain identity or formatting.
+
+    Participant-only duplicate detection is useful for a corrected score
+    submission, but consecutive games can deliberately reuse the same eight
+    players.  Explicit round labels such as ``第一局`` / ``第二局`` and parsed
+    car ordinals therefore form part of the duplicate identity.
+    """
+    lines = [
+        line.strip()
+        for line in strip_mentions(source).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if line.strip()
+    ]
+    title = lines[0] if lines else ""
+    if re.match(r"^第\s*[一二三四五六七八1-8]\s*名", title):
+        title = ""
+    # Captain spelling corrections should still replace the earlier message;
+    # only the title before the captain clause distinguishes logical games.
+    title = re.split(r"\s*队长\s*[:：]?\s*", title, maxsplit=1)[0]
+    title_key = normalize_identifier(title)
+    car_key = normalize_identifier(car_number)
+    if car_key and car_key not in title_key:
+        title_key = f"{title_key}|car:{car_key}" if title_key else f"car:{car_key}"
+    return title_key or normalize_identifier(template_type)
 
 
 class ParseError(ValueError):
@@ -558,6 +861,58 @@ def load_aliases(path: Path | None) -> AliasTable:
     )
 
 
+def load_score_confirmations(path: Path) -> set[tuple[str, str]]:
+    """Explicit per-message release, independent of player aliases/Trust."""
+    if not path.is_file():
+        return set()
+    reader = csv.DictReader(io.StringIO(read_csv_text(path)))
+    if not {"群ID", "消息ID", "确认"}.issubset(reader.fieldnames or []):
+        raise ValueError("报分消息确认表必须包含 群ID、消息ID、确认")
+    return {
+        (str(row["群ID"] or "").strip(), str(row["消息ID"] or "").strip().removeprefix("msg-"))
+        for row in reader if str(row["确认"] or "").strip().casefold() in {"是", "通过", "确认", "true", "1"}
+        and str(row["群ID"] or "").strip() and str(row["消息ID"] or "").strip()
+    }
+
+
+def load_captain_confirmations(path: Path) -> dict[str, str]:
+    """Load exact message-to-BattleTag captain overrides.
+
+    Message IDs are globally unique WeChat server IDs, so the data table does
+    not need a room column.  Keep these corrections outside parser heuristics:
+    they are explicit operator decisions and remain auditable after a player
+    leaves a managed group.
+    """
+    if not path.is_file():
+        return {}
+    reader = csv.DictReader(io.StringIO(read_csv_text(path)))
+    if not {"消息ID", "队长战网ID"}.issubset(reader.fieldnames or []):
+        raise ValueError("队长确认表必须包含 消息ID、队长战网ID")
+    result: dict[str, str] = {}
+    for row in reader:
+        message_key = str(row.get("消息ID") or "").strip().removeprefix("msg-")
+        battle_id = extract_battle_id(str(row.get("队长战网ID") or "").strip())
+        if not message_key and not battle_id:
+            continue
+        if not message_key or not battle_id:
+            raise ValueError("队长确认表每一行都必须同时填写 消息ID、队长战网ID")
+        previous = result.get(message_key)
+        if previous and normalize_identifier(previous) != normalize_identifier(battle_id):
+            raise ValueError(f"队长确认表中消息 msg-{message_key} 存在冲突")
+        result[message_key] = battle_id
+    return result
+
+
+def mention_hold_reason(source: str, timestamp: int) -> str:
+    moment = datetime.fromtimestamp(timestamp, ZoneInfo("Asia/Shanghai"))
+    source = unicodedata.normalize("NFKC", source)
+    if moment.date() == date(2026, 9, 3) and NEW_MENTION_RE.search(source):
+        return "9月3日提前使用@萌友小鹿机器人，整车暂停计分"
+    if moment >= MENTION_CUTOVER and OLD_MENTION_RE.search(source):
+        return "9月4日零点后仍使用@隐蔽之裤#566925，整车暂停计分"
+    return ""
+
+
 def write_aliases(path: Path, aliases: AliasTable) -> AliasTable:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -626,21 +981,28 @@ def parse_score_message(
         raise ParseError("missing_required_mention")
     clean_source = MENTION_RE.sub("", unicodedata.normalize("NFKC", source))
 
-    if WEEKEND_HEADER in clean_source:
-        entries = _parse_weekend(clean_source, member_index)
-        template_type = "weekend_overlay"
-    elif WEEKDAY_HEADER in clean_source:
-        entries = _parse_weekday(clean_source, member_index)
+    # The required mention selects scoring candidates. Determine the scoring
+    # model from the eight result rows instead of requiring a fixed title:
+    # ranked 第一名..第八名 rows are direct points; otherwise try the four
+    # two-player score rows used by overlay days.
+    ranked_entries = _parse_weekday(clean_source, member_index)
+    if ranked_entries:
+        entries = ranked_entries
         template_type = "weekday_ranking"
     else:
-        raise ParseError("unknown_template")
+        entries = _parse_weekend(clean_source, member_index)
+        template_type = "weekend_overlay"
 
     header = _template_header(clean_source)
 
-    identities = [entry.identity_key for entry in entries]
+    identities = [
+        entry.identity_key for entry in entries if not entry.is_unknown_placeholder
+    ]
     if len(entries) != 8:
         raise ParseError("participant_count_not_8", [{"count": len(entries)}])
-    if len(set(identities)) != 8:
+    if not identities:
+        raise ParseError("no_known_participants")
+    if len(set(identities)) != len(identities):
         raise ParseError("duplicate_participant")
     if {entry.rank for entry in entries} != set(range(1, 9)):
         raise ParseError("ranks_not_1_to_8")
@@ -654,6 +1016,7 @@ def parse_score_message(
         source_text=source,
         entries=entries,
         car_number=header[2] if header else "",
+        scoring_hold_reason=mention_hold_reason(source, int(row["created_at"])),
     )
 
 
@@ -669,11 +1032,81 @@ def _source_text(raw_content: str, content: str) -> str:
     return "\n".join(lines).strip()
 
 
+def recognized_score_participant_count(raw_content: str, content: str) -> int:
+    """Count structurally recognizable players without resolving identities.
+
+    This is a deliberately cheap gate for bot mentions. Four or more rank
+    entries (or two overlay pair rows) are enough to treat an incomplete
+    message as a score report worth analysing; ordinary @ commands and chat
+    should never become a rejected-car anomaly.
+    """
+    source = _source_text(raw_content, content)
+    normalized = unicodedata.normalize("NFKC", source)
+    # The bot's internal review notice deliberately quotes the original
+    # message, including its bot @ mention and rank lines.  It is never an
+    # inbound score report, even if an older collector lacks the self-send
+    # marker.  Keep this guard here so realtime and full-history analysis use
+    # the same definition of a candidate.
+    if (
+        normalized.lstrip().startswith(INTERNAL_REVIEW_PREFIX)
+        or not MENTION_RE.search(normalized)
+        or BOT_MENU_COMMAND_RE.match(normalized)
+    ):
+        return 0
+    clean_source = MENTION_RE.sub("", normalized)
+    rank_re = re.compile(
+        r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]*\s*([^:：\s].*?)\s*$"
+    )
+    ranked = sum(
+        1 for line in clean_source.splitlines() if rank_re.match(line.strip())
+    )
+    if ranked:
+        return ranked
+
+    pairs = 0
+    for raw_line in clean_source.splitlines():
+        line = raw_line.strip()
+        if not line or _has_weekend_header(line) or line.startswith("队长"):
+            continue
+        digit_positions = [
+            index for index, character in enumerate(line) if character in "12345678"
+        ]
+        recognized = False
+        for offset, first_position in enumerate(digit_positions):
+            for second_position in digit_positions[offset + 1:]:
+                if line[second_position + 1:].strip():
+                    continue
+                first_name = line[:first_position].strip(" \t:：,，")
+                second_name = line[first_position + 1:second_position].strip(" \t:：,，")
+                if (
+                    first_name
+                    and second_name
+                    and not first_name[0].isdigit()
+                    and not second_name[0].isdigit()
+                ):
+                    recognized = True
+                    break
+            if recognized:
+                break
+        if recognized:
+            pairs += 1
+    return pairs * 2
+
+
+def is_scoring_candidate_text(
+    raw_content: str,
+    content: str,
+    *,
+    minimum_participants: int = 4,
+) -> bool:
+    return recognized_score_participant_count(raw_content, content) >= minimum_participants
+
+
 def _parse_weekend(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
     lines = []
     for raw_line in source.splitlines():
         line = raw_line.strip()
-        if not line or WEEKEND_HEADER in line or line.startswith("队长"):
+        if not line or _has_weekend_header(line) or line.startswith("队长"):
             continue
         lines.append(line)
 
@@ -706,7 +1139,10 @@ def _parse_weekend(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
                 )
             )
 
-    if failures:
+    # Arbitrary titles may contain digits (for example "4群第1车"). Ignore
+    # such non-score lines once four valid pairs were found, but retain useful
+    # diagnostics when the scoring body itself is incomplete.
+    if failures and len(entries) != 8:
         raise ParseError("invalid_pair_lines", failures)
     raw_points = {9 - entry.rank for entry in entries}
     if raw_points != set(range(1, 9)):
@@ -778,15 +1214,33 @@ def _parse_pair_line(
 
 
 def _parse_weekday(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
-    rank_re = re.compile(r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]\s*(.+?)\s*$")
+    # Players sometimes omit or repeat the colon ("第一名第五人格启动",
+    # "第二名::MrM"). The anchored rank label is the delimiter.  A *single*
+    # explicitly blank rank row is the community's implicit X marker: it can
+    # be filled from the complete eight-player relay later in the pipeline.
+    # Do not turn two or more blank rows into partial scoring records.
+    rank_re = re.compile(
+        r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]*\s*(.*?)\s*$"
+    )
     entries: list[ScoreEntry] = []
+    blank_ranks: list[int] = []
     for line in source.splitlines():
         match = rank_re.match(line.strip())
         if not match:
             continue
         rank_token, input_id = match.groups()
         rank = int(rank_token) if rank_token.isdigit() else RANK_NAMES[rank_token]
-        member_match = member_index.resolve(input_id)
+        # A row such as "第三名：" or "第三名：：" is an intentionally empty
+        # result. Treat it exactly as a literal X, but only after counting
+        # blanks below so two empty rows remain invalid rather than silently
+        # scoring a six-player result.
+        input_id = input_id.strip()
+        if not input_id.strip(":：").strip():
+            blank_ranks.append(rank)
+            input_id = "x"
+            member_match = MatchResult(input_id, None, "unknown_placeholder", 0.0)
+        else:
+            member_match = member_index.resolve(input_id)
         entries.append(
             ScoreEntry(
                 input_id=input_id,
@@ -809,6 +1263,8 @@ def _parse_weekday(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
                 ),
             )
         )
+    if len(blank_ranks) > 1:
+        raise ParseError("multiple_blank_rank_rows", [{"ranks": blank_ranks}])
     return entries
 
 
@@ -819,6 +1275,14 @@ def _match_payload(match: MatchResult) -> dict[str, Any]:
         "confidence": round(match.confidence, 3),
         "candidates": list(match.candidates),
     }
+
+
+def _has_weekday_header(source: str) -> bool:
+    return WEEKDAY_HEADER in source or GROUP_CAR_WEEKDAY_HEADER_RE.search(source) is not None
+
+
+def _has_weekend_header(source: str) -> bool:
+    return WEEKEND_HEADER_RE.search(unicodedata.normalize("NFKC", source)) is not None
 
 
 @dataclass(frozen=True)
@@ -849,26 +1313,75 @@ class RelaySnapshot:
 
 
 def _template_header(source: str) -> tuple[str, str, str] | None:
-    def captain_and_car(header: str) -> tuple[str, str]:
+    def captain_and_car(header: str, *, legacy_number: bool = True) -> tuple[str, str]:
         captain_part = header.split("队长", 1)[1] if "队长" in header else ""
+        captain_part = captain_part.strip().lstrip(":：").strip()
+        # An explicitly separated ordinal belongs to the car, not the name.
+        # Require whitespace so a real nickname ending in "第二车" is kept.
+        ordinal = re.fullmatch(
+            r"(.+?)\s+第\s*([一二三四五六七八九十百0-9]+)\s*车\s*[🚗!！。]*\s*",
+            captain_part,
+        )
+        if ordinal:
+            return normalize_identifier(room_id(ordinal.group(1))), ordinal.group(2)
+        # A formal BattleTag after 队长 is an identity, not a legacy car
+        # number. Keep only its name part for the captain-ID column.
+        if extract_battle_id(captain_part):
+            return normalize_identifier(room_id(captain_part)), ""
         car_match = re.match(r"^(.*?)(\d{3})$", normalize(captain_part))
-        if car_match:
+        if car_match and legacy_number:
             return normalize_identifier(car_match.group(1)), car_match.group(2)
         return normalize_identifier(captain_part), ""
 
     source = strip_mentions(source)
     lines = [line.strip() for line in source.splitlines() if line.strip()]
     for index, line in enumerate(lines):
-        if WEEKEND_HEADER in line:
+        if _has_weekend_header(line):
             header = line
             if line == WEEKEND_HEADER and index + 1 < len(lines) and lines[index + 1].startswith("队长"):
                 header = f"{line}{lines[index + 1]}"
             captain_id, car_number = captain_and_car(header)
             return normalize(header), captain_id, car_number
-        if WEEKDAY_HEADER in line:
-            captain_id, car_number = captain_and_car(line)
+        if _has_weekday_header(line):
+            if WEEKDAY_HEADER in line and "队长" not in line:
+                suffix = line.split(WEEKDAY_HEADER, 1)[1].strip().lstrip(":：").strip()
+                captain_id, car_number = captain_and_car(
+                    f"队长{suffix}", legacy_number=False
+                ) if suffix else ("", "")
+            else:
+                captain_id, car_number = captain_and_car(line)
+            return normalize(line), captain_id, car_number
+    # Modern/free-form ranking templates often use an arbitrary title followed
+    # by a plain "队长xxx" clause. WeChat users frequently omit the whitespace
+    # before 队长 (for example "下午档队长还是想玩海盗战"), so do not require a
+    # word boundary here. Scoring already accepts these templates from their
+    # eight rank rows; captain extraction must be equally permissive.
+    for line in lines:
+        captain_line = re.search(r"队长\s*[:：]?\s*(.+)$", line)
+        if not captain_line:
+            continue
+        captain_id, car_number = captain_and_car(
+            f"队长{captain_line.group(1)}", legacy_number=False
+        )
+        if captain_id:
             return normalize(line), captain_id, car_number
     return None
+
+
+def _car_captain_id(
+    source: str,
+    relay_chain: list[RelaySnapshot],
+) -> str:
+    """Resolve captain from an explicit template value, then relay player No. 1."""
+    header = _template_header(source)
+    if header and header[1]:
+        return header[1]
+    if relay_chain:
+        return room_id(_chain_roster(relay_chain).captain_id).strip()
+    # A score table can be relayed by another player.  With neither an explicit
+    # captain nor a usable relay, leave the captain pending instead of guessing
+    # from the final message sender.
+    return ""
 
 
 def _parse_template_revisions(
@@ -904,7 +1417,10 @@ def _parse_relay_snapshots(
     member_index: MemberIndex,
 ) -> list[RelaySnapshot]:
     snapshots: list[RelaySnapshot] = []
-    entry_re = re.compile(r"^\s*\d+\s*[.、]\s*(.+?)\s*$")
+    # Registrations contain exactly eight numbered seats. A label such as
+    # "9.3早起第一把" must remain context, not become a fake ninth entry whose
+    # captured text ("3早起第一把") is then mistaken for the captain.
+    entry_re = re.compile(r"^\s*([1-8])\s*[.、]\s*(.+?)\s*$")
     for row in rows:
         if not bool(row["is_valid"]):
             continue
@@ -920,7 +1436,7 @@ def _parse_relay_snapshots(
             match = entry_re.match(line)
             if match:
                 seen_entry = True
-                entries.append(match.group(1).strip())
+                entries.append(match.group(2).strip())
             elif not seen_entry and line.strip():
                 label_lines.append(line.strip())
         if not entries:
@@ -1094,9 +1610,12 @@ def _assign_relay_chains(
     scored: list[tuple[float, str, int]] = []
     for record in record_list:
         header = _template_header(record.source_text)
-        captain_id = header[1] if header else ""
-        car_number = header[2] if header else ""
+        car_number = record.car_number or (header[2] if header else "")
         for index, chain in enumerate(chains):
+            # The assignment is not known yet, so captain fallback must use
+            # the candidate chain currently being scored. This also preserves
+            # the rule that a final template without a captain uses relay No. 1.
+            captain_id = _car_captain_id(record.source_text, chain)
             score = _score_relay_chain(record, chain, captain_id, car_number)
             if score is not None:
                 scored.append((score, record.message_key, index))
@@ -1109,6 +1628,26 @@ def _assign_relay_chains(
         assignment[message_key] = chains[index]
         owners[index] = message_key
     return assignment
+
+
+def _standalone_score_record_keys(
+    records: Iterable[ScoreRecord],
+    revisions: list[TemplateRevision],
+    relays: list[RelaySnapshot],
+) -> set[str]:
+    """Return final score messages with neither relay nor score-fill history."""
+    record_list = list(records)
+    revision_chains = _partition_revision_chains(record_list, revisions)
+    relay_chains = _assign_relay_chains(record_list, relays)
+    return {
+        record.message_key
+        for record in record_list
+        if not relay_chains.get(record.message_key)
+        and not any(
+            revision.message_key != record.message_key
+            for revision in revision_chains.get(record.message_key, [])
+        )
+    }
 
 
 def _relay_completion_timestamp(chain: list[RelaySnapshot]) -> int | None:
@@ -1167,12 +1706,27 @@ def _context_evidence_for_entry(
             first_index = chain.index(containing[0])
             if first_index > 0 and input_key not in chain[first_index - 1].normalized_source:
                 sender = member_index.member_for_username(containing[0].sender_username)
-                if sender:
+                similarity = (
+                    _identifier_similarity(entry.input_id, sender.display_name)
+                    if sender
+                    else 0.0
+                )
+                # The person reposting/finalising a shared template is often
+                # helping somebody else.  "First introduced this ID" is only
+                # identity evidence when the sender's own nickname resembles
+                # that ID; even then it remains weaker than an exact/unique
+                # member-table match.
+                if sender and similarity >= 0.55:
+                    confidence = (
+                        0.82 if similarity >= 0.90
+                        else 0.78 if similarity >= 0.70
+                        else 0.68
+                    )
                     evidence.append(
                         (
                             sender,
                             "context_name_introducer",
-                            0.82,
+                            confidence,
                             f"{containing[0].sender_room_nickname} 首次把该 ID 写入同车模板",
                         )
                     )
@@ -1203,6 +1757,56 @@ def _context_evidence_for_entry(
     return evidence
 
 
+def _infer_single_pending_from_relay(
+    entries: list[ScoreEntry],
+    relay: RelaySnapshot | None,
+    member_index: MemberIndex,
+) -> list[ScoreEntry]:
+    """Confirm one pending score ID when an eight-player relay leaves one member."""
+    if len(entries) != 8 or relay is None:
+        return entries
+
+    pending_indexes = [
+        index for index, entry in enumerate(entries) if not entry.is_confirmed
+    ]
+    known_entries = [entry for entry in entries if entry.is_confirmed]
+    known_usernames = {
+        entry.member.username for entry in known_entries if entry.member is not None
+    }
+    if len(pending_indexes) != 1 or len(known_entries) != 7 or len(known_usernames) != 7:
+        return entries
+    # A complete relay can contain a duplicated/stale line after concurrent
+    # edits. Judge completeness by the resolved unique roster rather than the
+    # raw line count; inference remains safe only when that roster is exactly 8.
+    roster_usernames = {username for username in relay.member_usernames if username}
+    if len(roster_usernames) != 8 or not known_usernames.issubset(roster_usernames):
+        return entries
+    missing_usernames = roster_usernames - known_usernames
+    if len(missing_usernames) != 1:
+        return entries
+    member = member_index.member_for_username(next(iter(missing_usernames)))
+    if member is None:
+        return entries
+
+    evidence = f"接龙8人减去已识别7人，唯一剩余 {member.display_name}"
+    pending_index = pending_indexes[0]
+    pending_entry = entries[pending_index]
+    entries[pending_index] = replace(
+        pending_entry,
+        member=member,
+        match_method="context_relay_difference",
+        match_confidence=1.0,
+        match_candidates=(),
+        base_suggestion=member.display_name,
+        match_evidence=(*pending_entry.match_evidence, evidence),
+        match_rules=(
+            *pending_entry.match_rules,
+            ("context_relay_difference", 1.0, evidence),
+        ),
+    )
+    return entries
+
+
 def enhance_records_with_context(
     records: Iterable[ScoreRecord],
     all_rows: Iterable[sqlite3.Row | dict[str, Any]],
@@ -1221,6 +1825,9 @@ def enhance_records_with_context(
         relay = _chain_roster(relay_chain) if relay_chain else None
         entries: list[ScoreEntry] = []
         for entry in record.entries:
+            if entry.is_unknown_placeholder:
+                entries.append(entry)
+                continue
             if entry.is_confirmed:
                 entries.append(entry)
                 continue
@@ -1286,11 +1893,134 @@ def enhance_records_with_context(
                     ),
                 )
             )
-        record.entries = entries
+        record.entries = _infer_single_pending_from_relay(
+            entries,
+            relay,
+            member_index,
+        )
         enhanced.append(record)
         if progress:
             progress(record_index, len(record_list))
     return enhanced
+
+
+def _cross_room_result_matches(left: ScoreRecord, right: ScoreRecord) -> bool:
+    """Only exact result copies, never fuzzy identity/roster-only matches."""
+    if (
+        left.template_type != right.template_type
+        or left.title_signature != right.title_signature
+    ):
+        return False
+    for a, b in zip(sorted(left.entries, key=lambda e: e.rank),
+                    sorted(right.entries, key=lambda e: e.rank), strict=True):
+        if a.is_unknown_placeholder or b.is_unknown_placeholder:
+            return False
+        if (a.rank, a.points) != (b.rank, b.points):
+            return False
+        if a.is_confirmed or b.is_confirmed:
+            # An unresolved homonym must not bridge two different BattleTags.
+            if not (a.is_confirmed and b.is_confirmed) or a.identity_key != b.identity_key:
+                return False
+        elif normalize_identifier(a.input_id) != normalize_identifier(b.input_id):
+            return False
+        # Equal overlay sums alone do not prove the pair assignments match.
+        if a.pair_index is not None or b.pair_index is not None:
+            if sorted(e.rank for e in left.entries if e.pair_index == a.pair_index) != sorted(
+                e.rank for e in right.entries if e.pair_index == b.pair_index
+            ):
+                return False
+    return True
+
+
+def _deduplicate_cross_room_records(
+    connection: sqlite3.Connection,
+    room_username: str,
+    records: list[ScoreRecord],
+    member_index: MemberIndex,
+    aliases: AliasTable | dict[str, str] | None,
+    confirmed_messages: set[tuple[str, str]],
+    window_seconds: int,
+) -> tuple[list[ScoreRecord], list[ScoreRecord]]:
+    """Database-wide decision, also when exporting just one room or one day.
+
+    Compare pre-context records on both sides: a relay available only in one
+    room must not produce asymmetric decisions. Read only valid mentioned text
+    in the relevant time window, and never run peer context/fuzzy analysis in
+    a recursive analyze_points call. MemberIndex caches repeated resolutions.
+    """
+    if not records or window_seconds <= 0:
+        return records, []
+    message_columns = {
+        str(row[1]) for row in connection.execute("pragma table_info(messages)").fetchall()
+    }
+    self_sent_expression = "is_self_sent" if "is_self_sent" in message_columns else "0"
+    rows = connection.execute(
+        f"""
+        select room_username, message_key, sender_username, sender_room_nickname,
+               created_at, content, raw_content,
+               {self_sent_expression} as is_self_sent
+        from messages
+        where created_at >= ? and created_at <= ? and is_valid = 1
+          and local_type in (1, 2)
+          and (instr(content, '@') or instr(content, '＠')
+               or instr(raw_content, '@') or instr(raw_content, '＠'))
+        order by created_at, room_username, message_key
+        """,
+        (max(0, min(r.created_at for r in records) - window_seconds),
+         max(r.created_at for r in records) + window_seconds),
+    )
+    indexes = {room_username: member_index}
+    local = {r.message_key: r for r in records}
+    candidates: list[tuple[int, str, str, ScoreRecord]] = []
+    for row in rows:
+        if bool(row["is_self_sent"]):
+            continue
+        room = str(row["room_username"])
+        if not is_scoring_candidate_text(
+            str(row["raw_content"] or ""), str(row["content"] or ""),
+        ):
+            continue
+        try:
+            if room == room_username and row["message_key"] in local:
+                record = local[row["message_key"]]
+            else:
+                if room not in indexes:
+                    indexes[room] = MemberIndex.from_database(connection, room, aliases)
+                record = parse_score_message(row, indexes[room])
+                if (room, record.message_key) in confirmed_messages:
+                    record.scoring_hold_reason = ""
+        except ParseError:
+            continue
+        candidates.append((record.created_at, room, record.message_key, record))
+    timestamps = [item[0] for item in candidates]
+    kept, duplicates = [], []
+    # Do not mutate hold flags during comparison: traversal order must not
+    # decide whether a copied abnormal mention gets counted.
+    holds = {(room, key): record.scoring_hold_reason for _, room, key, record in candidates}
+    for record in records:
+        nearby = candidates[
+            bisect_left(timestamps, record.created_at - window_seconds):
+            bisect_right(timestamps, record.created_at + window_seconds)
+        ]
+        matches = [item for item in nearby if item[1] != room_username
+                   and _cross_room_result_matches(record, item[3])]
+        newer = [item for item in matches
+                 if item[:3] > (record.created_at, room_username, record.message_key)]
+        if newer:
+            _, winner_room, winner_key, _ = max(newer, key=lambda item: item[:3])
+            record.deduplication_reason = "cross_room_exact_result"
+            record.duplicate_of_room = winner_room
+            record.duplicate_of_message = winner_key
+            duplicates.append(record)
+        else:
+            # A forward must not silently bypass a held mention. The surviving
+            # car remains pending until the abnormal source is explicitly released.
+            record.scoring_hold_reason = "；".join(dict.fromkeys(
+                reason for reason in [holds[(room_username, record.message_key)],
+                    *(holds[(room, key)] for _, room, key, _ in matches)] if reason
+            ))
+            kept.append(record)
+    return kept, duplicates
 
 
 def analyze_points(
@@ -1304,54 +2034,71 @@ def analyze_points(
     duplicate_window_seconds: int = 600,
     trust_context: bool = False,
     progress: Callable[[int, str], None] | None = None,
+    score_confirmations_path: Path = SCORE_CONFIRMATIONS,
+    captain_confirmations_path: Path = CAPTAIN_CONFIRMATIONS,
 ) -> dict[str, Any]:
     def notify(percent: int, message: str) -> None:
         if progress:
             progress(max(0, min(100, percent)), message)
 
     notify(2, "Loading group members")
+    source_aliases = aliases
     member_index = MemberIndex.from_database(connection, room_username, aliases)
     aliases = member_index.alias_table
     notify(5, "Loading messages")
-    all_rows = connection.execute(
-        """
-        select message_key, sender_username, sender_room_nickname, created_at,
-               content, raw_content, local_type, sort_seq, is_valid, invalid_reason
-        from messages
-        where room_username = ? and created_at >= ? and created_at < ?
-        order by created_at, sort_seq
-        """,
-        (room_username, start_timestamp, end_timestamp),
-    ).fetchall()
+    # The context window contains the selected period. Fetch it once, then
+    # slice the selected messages in memory instead of issuing the same SQL
+    # query twice for every room/day.
+    message_columns = {
+        str(row[1]) for row in connection.execute("pragma table_info(messages)").fetchall()
+    }
+    self_sent_expression = "is_self_sent" if "is_self_sent" in message_columns else "0"
     context_rows = connection.execute(
-        """
+        f"""
         select message_key, sender_username, sender_room_nickname, created_at,
-               content, raw_content, local_type, sort_seq, is_valid, invalid_reason
+               content, raw_content, local_type, sort_seq, is_valid, invalid_reason,
+               {self_sent_expression} as is_self_sent
         from messages
         where room_username = ? and created_at >= ? and created_at < ?
         order by created_at, sort_seq
         """,
         (room_username, max(0, start_timestamp - 7200), end_timestamp),
     ).fetchall()
+    self_declared_battle_ids = member_index.enrich_battle_ids_from_self_declarations(
+        context_rows
+    )
+    all_rows = [
+        row for row in context_rows
+        if int(row["created_at"]) >= start_timestamp
+    ]
     rows = [
         row
         for row in all_rows
         if int(row["local_type"]) in (1, 2)
-        and "566925" in f"{row['content'] or ''}\n{row['raw_content'] or ''}"
+        and not bool(row["is_self_sent"])
+        and is_scoring_candidate_text(
+            str(row["raw_content"] or ""), str(row["content"] or ""),
+        )
     ]
     notify(
         12,
-        f"Loaded {len(all_rows)} messages; {len(rows)} scoring candidates",
+        f"Loaded {len(all_rows)} messages; {len(rows)} scoring candidates; "
+        f"{self_declared_battle_ids} self-declared BattleTags",
     )
 
     parsed: list[ScoreRecord] = []
+    confirmed_messages = load_score_confirmations(score_confirmations_path)
+    captain_confirmations = load_captain_confirmations(captain_confirmations_path)
     rejected: list[dict[str, Any]] = []
     for row_index, row in enumerate(rows, start=1):
         if not bool(row["is_valid"]):
             rejected.append(_rejected_payload(row, f"message_invalid:{row['invalid_reason']}"))
             continue
         try:
-            parsed.append(parse_score_message(row, member_index))
+            record = parse_score_message(row, member_index)
+            if (room_username, record.message_key) in confirmed_messages:
+                record.scoring_hold_reason = ""
+            parsed.append(record)
         except ParseError as error:
             rejected.append(_rejected_payload(row, error.reason, error.details))
         if rows and (row_index == len(rows) or row_index % 10 == 0):
@@ -1360,7 +2107,18 @@ def analyze_points(
                 f"Parsing scoring candidates {row_index}/{len(rows)}",
             )
 
-    notify(25, f"Matching context for {len(parsed)} parsed records")
+    notify(25, "Checking cross-room duplicate results")
+    parsed, cross_room_duplicates = _deduplicate_cross_room_records(
+        connection, room_username, parsed, member_index, source_aliases,
+        confirmed_messages, duplicate_window_seconds,
+    )
+    parsed, single_unknown_duplicates = _deduplicate_single_unknown_corrections(
+        parsed
+    )
+    parsed, raw_input_duplicates = _deduplicate_same_input_ids(
+        parsed, duplicate_window_seconds
+    )
+    notify(25, f"Cross-room duplicates: {len(cross_room_duplicates)}; matching context for {len(parsed)} records")
     parsed = enhance_records_with_context(
         parsed,
         context_rows,
@@ -1370,28 +2128,60 @@ def analyze_points(
             f"Matching context {completed}/{total}",
         ),
     )
+    relay_snapshots = _parse_relay_snapshots(context_rows, member_index)
+    revision_snapshots = _parse_template_revisions(context_rows)
+    standalone_score_keys = _standalone_score_record_keys(
+        parsed,
+        revision_snapshots,
+        relay_snapshots,
+    )
     notify(62, "Deduplicating records")
-    structurally_valid, deduplicated = deduplicate_records(parsed, duplicate_window_seconds)
+    structurally_valid, deduplicated = deduplicate_records(
+        parsed,
+        duplicate_window_seconds,
+        standalone_message_keys=standalone_score_keys,
+    )
+    deduplicated.extend(raw_input_duplicates)
+    deduplicated.extend(single_unknown_duplicates)
+    deduplicated.extend(cross_room_duplicates)
+
+    # Relay chains are exclusive to one logical car. When two final messages
+    # repeat the same result, the pre-dedup assignment can belong to the copy
+    # that is subsequently superseded. Reassign the surviving records before
+    # the 7-known-plus-1-pending exclusion rule is evaluated.
+    surviving_relay_chains = _assign_relay_chains(structurally_valid, relay_snapshots)
+    for record in structurally_valid:
+        relay_chain = surviving_relay_chains.get(record.message_key)
+        if relay_chain:
+            record.entries = _infer_single_pending_from_relay(
+                record.entries,
+                _chain_roster(relay_chain),
+                member_index,
+            )
 
     def accepted(entry: ScoreEntry) -> bool:
         return entry.is_confirmed or (
             trust_context
             and entry.member is not None
+            and bool(entry.member.battle_id)
             and entry.match_confidence >= 0.75
         )
+
+    def scoreable_entries(record: ScoreRecord) -> list[ScoreEntry]:
+        return [
+            entry for entry in record.entries if not entry.is_unknown_placeholder
+        ]
 
     pending = [
         record
         for record in structurally_valid
-        if any(not accepted(entry) for entry in record.entries)
+        if record.scoring_hold_reason or any(not accepted(entry) for entry in scoreable_entries(record))
     ]
     kept = [
         record
         for record in structurally_valid
-        if all(accepted(entry) for entry in record.entries)
+        if not record.scoring_hold_reason and all(accepted(entry) for entry in scoreable_entries(record))
     ]
-    relay_snapshots = _parse_relay_snapshots(context_rows, member_index)
-    revision_snapshots = _parse_template_revisions(context_rows)
     notify(
         68,
         f"Linking {len(relay_snapshots)} relay snapshots and {len(revision_snapshots)} score revisions",
@@ -1415,8 +2205,19 @@ def analyze_points(
             f"车{index:02d}_{_format_time(record.car_timestamp, timezone, '%m-%d_%H-%M')}"
         )
 
-    rank_table = _build_matrix(kept, "rank")
-    points_table = _build_matrix(kept, "points")
+    # A pending car can still contain identities that are already trustworthy.
+    # Put those known players into the matrices immediately while leaving the
+    # unresolved entries blank until they are confirmed.
+    rank_table = _build_matrix(
+        structurally_valid,
+        "rank",
+        entry_filter=accepted,
+    )
+    points_table = _build_matrix(
+        structurally_valid,
+        "points",
+        entry_filter=accepted,
+    )
     notify(78, "Building rank and points tables")
     for row in rejected:
         row["sent_at"] = _format_time(row["created_at"], timezone)
@@ -1429,12 +2230,24 @@ def analyze_points(
         timezone,
     )
     notify(86, f"Classified {len(all_messages)} messages")
+    pending_ids_by_key = {
+        record.message_key: list(
+            dict.fromkeys(
+                entry.input_id
+                for entry in scoreable_entries(record)
+                if record.scoring_hold_reason or not accepted(entry)
+            )
+        )
+        for record in pending
+    }
     car_table = _build_car_table_payloads(
         structurally_valid,
         all_rows,
         member_index,
         timezone,
         valid_keys={record.message_key for record in kept},
+        pending_ids_by_key=pending_ids_by_key,
+        captain_confirmations=captain_confirmations,
     )
     notify(96, f"Built {len(car_table)} car rows")
     total_points = sum(int(row.get("合计") or 0) for row in points_table["rows"])
@@ -1444,6 +2257,7 @@ def analyze_points(
         else start_timestamp
     )
     result = {
+        "analysis_schema_version": ANALYSIS_SCHEMA_VERSION,
         "room_username": room_username,
         "timezone": str(timezone),
         "start": _format_time(display_start_timestamp, timezone),
@@ -1462,6 +2276,7 @@ def analyze_points(
         "counted_member_count": len(points_table["rows"]),
         "total_points": total_points,
         "deduplicated_message_count": len(deduplicated),
+        "cross_room_deduplicated_message_count": len(cross_room_duplicates),
         "rejected_message_count": len(rejected),
         "valid_messages": [_record_payload(record, timezone) for record in kept],
         "pending_messages": [_record_payload(record, timezone) for record in pending],
@@ -1495,7 +2310,11 @@ def analyze_points(
                 "room_nickname_id": row.room_nickname_id,
                 "battle_id": extract_battle_id(row.battle_id) or row.battle_id,
             }
-            for row in _used_alias_rows(kept, aliases)
+            for row in _used_alias_rows(
+                [record for record in structurally_valid if not record.scoring_hold_reason],
+                aliases,
+                entry_filter=accepted,
+            )
         ],
         "car_table": car_table,
         "deduplicated_messages": [_record_payload(record, timezone) for record in deduplicated],
@@ -1511,27 +2330,281 @@ def analyze_points(
 def deduplicate_records(
     records: Iterable[ScoreRecord],
     window_seconds: int = 600,
+    *,
+    standalone_message_keys: set[str] | None = None,
 ) -> tuple[list[ScoreRecord], list[ScoreRecord]]:
     active: dict[str, ScoreRecord] = {}
-    latest_by_signature: dict[tuple[str, ...], ScoreRecord] = {}
+    latest_by_signature: dict[tuple[str, str, tuple[str, ...]], ScoreRecord] = {}
+    deduplicated: list[ScoreRecord] = []
+
+    def supersede(older: ScoreRecord, newer: ScoreRecord, reason: str) -> None:
+        active.pop(older.message_key, None)
+        newer.superseded_message_keys = [
+            *older.superseded_message_keys,
+            older.message_key,
+            *newer.superseded_message_keys,
+        ]
+        older.deduplication_reason = reason
+        deduplicated.append(older)
+
+    for record in sorted(records, key=lambda item: (item.created_at, item.message_key)):
+        signature = (
+            record.template_type,
+            record.title_signature,
+            record.participant_signature,
+        )
+        previous = latest_by_signature.get(signature)
+        if previous and record.created_at - previous.created_at <= window_seconds:
+            supersede(previous, record, "ten_minute_same_participants")
+        active[record.message_key] = record
+        latest_by_signature[signature] = record
+
+    # Exact rankings and points repeated within half an hour are one submitted
+    # result even if concurrent/edited relay messages caused both copies to be
+    # assigned contextual history. Split on the first item in each fixed window
+    # so a chain of resends cannot bridge genuinely separate later games.
+    standalone_keys = set(standalone_message_keys or ())
+    exact_groups: dict[
+        tuple[str, str, tuple[tuple[str, int, int], ...]],
+        list[ScoreRecord],
+    ] = {}
+    for record in active.values():
+        exact_groups.setdefault(record.exact_result_signature, []).append(record)
+    for matches in exact_groups.values():
+        ordered = sorted(matches, key=lambda item: (item.created_at, item.message_key))
+        cluster: list[ScoreRecord] = []
+
+        def collapse_nearby_cluster() -> None:
+            if len(cluster) < 2:
+                return
+            survivor = cluster[-1]
+            reason = (
+                "exact_result_standalone"
+                if any(item.message_key in standalone_keys for item in cluster)
+                else "exact_result_nearby"
+            )
+            for older in cluster[:-1]:
+                if older.message_key in active:
+                    supersede(older, survivor, reason)
+
+        for record in ordered:
+            if (
+                cluster
+                and record.created_at - cluster[0].created_at
+                > EXACT_RESULT_DUPLICATE_WINDOW_SECONDS
+            ):
+                collapse_nearby_cluster()
+                cluster = []
+            cluster.append(record)
+        collapse_nearby_cluster()
+
+    # A lone final-score resend can arrive after the ordinary ten-minute
+    # window. If its complete result is identical to another car and either
+    # side has no relay or score-fill history, regard it as the same car and
+    # retain the latest submission. Two fully contextual cars remain separate.
+    by_exact_result: dict[
+        tuple[str, str, tuple[tuple[str, int, int], ...]],
+        list[ScoreRecord],
+    ] = {}
+    for record in active.values():
+        by_exact_result.setdefault(record.exact_result_signature, []).append(record)
+    for matches in by_exact_result.values():
+        remaining = {record.message_key: record for record in matches}
+        logical_standalone = standalone_keys.intersection(remaining)
+        while len(remaining) > 1 and logical_standalone:
+            candidates: list[tuple[int, int, str, str, ScoreRecord, ScoreRecord]] = []
+            ordered = sorted(
+                remaining.values(), key=lambda item: (item.created_at, item.message_key)
+            )
+            for index, left in enumerate(ordered):
+                for right in ordered[index + 1 :]:
+                    if not (
+                        left.message_key in logical_standalone
+                        or right.message_key in logical_standalone
+                    ):
+                        continue
+                    candidates.append(
+                        (
+                            right.created_at - left.created_at,
+                            right.created_at,
+                            left.message_key,
+                            right.message_key,
+                            left,
+                            right,
+                        )
+                    )
+            if not candidates:
+                break
+            _, _, _, _, older, newer = min(candidates)
+            older_was_standalone = older.message_key in logical_standalone
+            newer_was_standalone = newer.message_key in logical_standalone
+            supersede(older, newer, "exact_result_standalone")
+            remaining.pop(older.message_key, None)
+            logical_standalone.discard(older.message_key)
+            if older_was_standalone != newer_was_standalone:
+                # The survivor represents the contextual car after the merge;
+                # do not let one isolated resend bridge two real cars.
+                logical_standalone.discard(newer.message_key)
+
+    kept = sorted(active.values(), key=lambda item: (item.created_at, item.message_key))
+    return kept, deduplicated
+
+
+def _deduplicate_same_input_ids(
+    records: Iterable[ScoreRecord],
+    window_seconds: int = 600,
+) -> tuple[list[ScoreRecord], list[ScoreRecord]]:
+    """Collapse repeated raw participant lists before context makes them asymmetric."""
+    active: dict[str, ScoreRecord] = {}
+    latest: dict[tuple[str, str, tuple[str, ...]], ScoreRecord] = {}
     deduplicated: list[ScoreRecord] = []
     for record in sorted(records, key=lambda item: (item.created_at, item.message_key)):
-        previous = latest_by_signature.get(record.participant_signature)
+        if any(entry.is_unknown_placeholder for entry in record.entries):
+            signature: tuple[str, str, tuple[str, ...]] | None = None
+        else:
+            signature = (
+                record.template_type,
+                record.title_signature,
+                tuple(
+                    sorted(normalize_identifier(entry.input_id) for entry in record.entries)
+                ),
+            )
+        previous = latest.get(signature) if signature is not None else None
         if previous and record.created_at - previous.created_at <= window_seconds:
             active.pop(previous.message_key, None)
             record.superseded_message_keys = [
                 *previous.superseded_message_keys,
                 previous.message_key,
+                *record.superseded_message_keys,
             ]
+            previous.deduplication_reason = "ten_minute_same_input_ids"
             deduplicated.append(previous)
         active[record.message_key] = record
-        latest_by_signature[record.participant_signature] = record
-    kept = sorted(active.values(), key=lambda item: (item.created_at, item.message_key))
-    return kept, deduplicated
+        if signature is not None:
+            latest[signature] = record
+    return (
+        sorted(active.values(), key=lambda item: (item.created_at, item.message_key)),
+        deduplicated,
+    )
+
+
+def _single_unknown_correction_entry(
+    incomplete: ScoreRecord,
+    complete: ScoreRecord,
+) -> ScoreEntry | None:
+    """Identify a complete correction for one X while preserving rank evidence."""
+    if (
+        incomplete.template_type != complete.template_type
+        or incomplete.title_signature != complete.title_signature
+        or abs(complete.created_at - incomplete.created_at)
+        > EXACT_RESULT_DUPLICATE_WINDOW_SECONDS
+    ):
+        return None
+    unknown = [entry for entry in incomplete.entries if entry.is_unknown_placeholder]
+    if len(unknown) != 1 or any(entry.is_unknown_placeholder for entry in complete.entries):
+        return None
+    complete_by_rank = {entry.rank: entry for entry in complete.entries}
+    if len(complete_by_rank) != 8:
+        return None
+    for entry in incomplete.entries:
+        if entry.is_unknown_placeholder:
+            continue
+        replacement = complete_by_rank.get(entry.rank)
+        if (
+            replacement is None
+            or entry.identity_key != replacement.identity_key
+            or entry.points != replacement.points
+            or entry.pair_index != replacement.pair_index
+        ):
+            return None
+    replacement = complete_by_rank.get(unknown[0].rank)
+    if replacement is None or replacement.member is None:
+        return None
+    return replacement
+
+
+def _deduplicate_single_unknown_corrections(
+    records: Iterable[ScoreRecord],
+) -> tuple[list[ScoreRecord], list[ScoreRecord]]:
+    """Merge an X submission into a nearby complete correction of that result.
+
+    This deliberately requires the same normalized title and the same player
+    at every one of the other seven ranks. It therefore cannot merge two
+    consecutive games merely because they reused a roster.
+    """
+    active = {record.message_key: record for record in records}
+    removed: list[ScoreRecord] = []
+    ordered = sorted(records, key=lambda item: (item.created_at, item.message_key))
+    incomplete_records = [
+        record
+        for record in ordered
+        if sum(entry.is_unknown_placeholder for entry in record.entries) == 1
+    ]
+    complete_records = [
+        record
+        for record in ordered
+        if not any(entry.is_unknown_placeholder for entry in record.entries)
+    ]
+    for incomplete in incomplete_records:
+        candidates = [
+            (abs(complete.created_at - incomplete.created_at), complete)
+            for complete in complete_records
+            if _single_unknown_correction_entry(incomplete, complete) is not None
+        ]
+        if not candidates or incomplete.message_key not in active:
+            continue
+        _, complete = min(
+            candidates,
+            key=lambda item: (
+                item[0],
+                -item[1].created_at,
+                item[1].message_key,
+            ),
+        )
+        replacement = _single_unknown_correction_entry(incomplete, complete)
+        assert replacement is not None
+        unknown_index = next(
+            index
+            for index, entry in enumerate(incomplete.entries)
+            if entry.is_unknown_placeholder
+        )
+        unknown_entry = incomplete.entries[unknown_index]
+        evidence = (
+            f"同标题完整更正消息 {complete.message_key} 的其余7个名次均一致，"
+            f"唯一X确认为 {replacement.display_name}"
+        )
+        incomplete.entries[unknown_index] = replace(
+            unknown_entry,
+            member=replacement.member,
+            match_method="context_corrected_result",
+            match_confidence=1.0,
+            match_candidates=(),
+            base_suggestion=replacement.display_name,
+            match_evidence=(*unknown_entry.match_evidence, evidence),
+            match_rules=(
+                *unknown_entry.match_rules,
+                ("context_corrected_result", 1.0, evidence),
+            ),
+        )
+        incomplete.deduplication_reason = "single_unknown_corrected_result"
+        complete.superseded_message_keys = [
+            *incomplete.superseded_message_keys,
+            incomplete.message_key,
+            *complete.superseded_message_keys,
+        ]
+        active.pop(incomplete.message_key, None)
+        removed.append(incomplete)
+    return (
+        sorted(active.values(), key=lambda item: (item.created_at, item.message_key)),
+        removed,
+    )
 
 
 def _record_payload(record: ScoreRecord, timezone: ZoneInfo) -> dict[str, Any]:
     return {
+        "duplicate_of_room": record.duplicate_of_room,
+        "duplicate_of_message": record.duplicate_of_message,
+        "scoring_hold_reason": record.scoring_hold_reason,
         "game_column": record.column,
         "car_number": record.car_number,
         "message_key": record.message_key,
@@ -1552,10 +2625,12 @@ def _record_payload(record: ScoreRecord, timezone: ZoneInfo) -> dict[str, Any]:
                 "match_confidence": round(entry.match_confidence, 3),
                 "match_candidates": list(entry.match_candidates),
                 "is_confirmed": entry.is_confirmed,
+                "is_unknown_placeholder": entry.is_unknown_placeholder,
             }
             for entry in record.entries
         ],
         "superseded_message_keys": record.superseded_message_keys,
+        "deduplication_reason": record.deduplication_reason,
         "source_text": record.source_text,
     }
 
@@ -1571,6 +2646,14 @@ def _rejected_payload(
         "created_at": int(row["created_at"]),
         "reason": reason,
         "details": details or [],
+        # Keep the user-visible message body with the rejected record.  In
+        # particular, realtime anomaly notices need enough context for an
+        # operator to find the original report without querying the database
+        # by hand.  _source_text removes only collector envelope prefixes;
+        # it deliberately retains the actual report exactly as parsed.
+        "source_text": _source_text(
+            str(row["raw_content"] or ""), str(row["content"] or "")
+        ),
     }
 
 
@@ -1583,11 +2666,13 @@ def _pending_match_payloads(
     rows: list[dict[str, Any]] = []
     for record in records:
         for entry in record.entries:
-            if entry.is_confirmed or (
+            if entry.is_unknown_placeholder:
+                continue
+            if not record.scoring_hold_reason and (entry.is_confirmed or (
                 trust_context
                 and entry.member is not None
                 and entry.match_confidence >= 0.75
-            ):
+            )):
                 continue
             if not entry.member:
                 level = "未匹配"
@@ -1598,6 +2683,9 @@ def _pending_match_payloads(
             else:
                 level = "低"
             matching_rules = _match_rule_payloads(entry)
+            if record.scoring_hold_reason:
+                matching_rules.append({"method": "mention_cutover_hold", "confidence": 1.0,
+                                       "evidence": record.scoring_hold_reason})
             rows.append(
                 {
                     "car_number": record.column,
@@ -1624,7 +2712,7 @@ def _pending_match_payloads(
                     "context_evidence": " | ".join(entry.match_evidence),
                     "rank": entry.rank,
                     "points_if_confirmed": entry.points,
-                    "confirmation_status": "待确认",
+                    "confirmation_status": f"待确认：{record.scoring_hold_reason}" if record.scoring_hold_reason else "待确认",
                 }
             )
     return rows
@@ -1711,11 +2799,15 @@ def _auto_confirmed_match_payloads(
 def _used_alias_rows(
     records: Iterable[ScoreRecord],
     aliases: AliasTable,
+    *,
+    entry_filter: Callable[[ScoreEntry], bool] | None = None,
 ) -> list[AliasRow]:
     used_template_ids: set[str] = set()
     used_room_nickname_ids: set[str] = set()
     for record in records:
         for entry in record.entries:
+            if entry_filter is not None and not entry_filter(entry):
+                continue
             if not entry.member:
                 continue
             used_template_ids.add(normalize_identifier(entry.input_id))
@@ -1742,6 +2834,7 @@ def _captain_battle_id(
     captain_id: str,
     relay_chain: list[RelaySnapshot],
     member_index: MemberIndex,
+    entries: Iterable[ScoreEntry] = (),
 ) -> str:
     """Resolve the shorthand a template writes after 队长 to a formal BattleTag."""
     if not captain_id:
@@ -1749,6 +2842,16 @@ def _captain_battle_id(
     match = member_index.resolve(captain_id)
     if match.member and match.member.battle_id:
         return match.member.battle_id
+    # The captain normally appears among the eight final score entries.  This
+    # also covers historical members who are no longer present in the current
+    # room-member snapshot but whose BattleTag was resolved from the message.
+    for entry in entries:
+        if (
+            entry.member
+            and entry.member.battle_id
+            and _identifier_similarity(captain_id, entry.input_id) >= 0.72
+        ):
+            return entry.member.battle_id
     if relay_chain:
         # The first relay entry is the captain and is usually written in full.
         roster_captain = _chain_roster(relay_chain).captain_id
@@ -1767,6 +2870,8 @@ def _build_car_table_payloads(
     timezone: ZoneInfo,
     *,
     valid_keys: set[str],
+    pending_ids_by_key: Mapping[str, list[str]],
+    captain_confirmations: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     source_rows = list(rows)
     record_list = list(records)
@@ -1791,8 +2896,13 @@ def _build_car_table_payloads(
             key=lambda row: (int(row["created_at"]), str(row["message_key"])),
         )
         final_row = rows_by_key.get(record.message_key)
-        header = _template_header(record.source_text)
-        captain_id = header[1] if header else ""
+        confirmed_captain = (captain_confirmations or {}).get(record.message_key, "")
+        captain_id = (
+            room_id(confirmed_captain).strip()
+            if confirmed_captain
+            else _car_captain_id(record.source_text, related_relays)
+        )
+        pending_ids = pending_ids_by_key.get(record.message_key, [])
 
         def message_payload(row: sqlite3.Row | dict[str, Any] | None) -> dict[str, Any] | None:
             if row is None:
@@ -1819,12 +2929,24 @@ def _build_car_table_payloads(
                 "date": _format_time(record.car_timestamp or record.created_at, timezone, "%Y-%m-%d"),
                 "time": _format_time(record.car_timestamp or record.created_at, timezone, "%H:%M:%S"),
                 "sent_at": _format_time(record.car_timestamp or record.created_at, timezone),
-                "scoring_status": "已记分" if record.message_key in valid_keys else "待确认",
+                "scoring_status": (
+                    f"待确认：{record.scoring_hold_reason}" if record.scoring_hold_reason else
+                    "已记分（X名次作废）"
+                    if record.message_key in valid_keys
+                    and any(entry.is_unknown_placeholder for entry in record.entries)
+                    else "已记分"
+                    if record.message_key in valid_keys
+                    else (
+                        f"待确认：{'、'.join(pending_ids)}"
+                        if pending_ids
+                        else "待确认"
+                    )
+                ),
+                "pending_ids": pending_ids,
+                "scoring_hold_reason": record.scoring_hold_reason,
                 "captain_id": captain_id,
-                "captain_battle_id": _captain_battle_id(
-                    captain_id,
-                    related_relays,
-                    member_index,
+                "captain_battle_id": confirmed_captain or _captain_battle_id(
+                    captain_id, related_relays, member_index, record.entries
                 ),
                 "relay_duration_seconds": relay_duration_seconds,
                 "final_message": message_payload(final_row),
@@ -1856,7 +2978,10 @@ def _all_message_payloads(
 ) -> list[dict[str, Any]]:
     valid_keys = {record.message_key for record in valid_records}
     pending_keys = {record.message_key for record in pending_records}
-    duplicate_keys = {record.message_key for record in deduplicated_records}
+    duplicate_reasons = {
+        record.message_key: record
+        for record in deduplicated_records
+    }
     rejected = {str(row["message_key"]): row["reason"] for row in rejected_messages}
     payloads: list[dict[str, Any]] = []
     for row in rows:
@@ -1870,13 +2995,21 @@ def _all_message_payloads(
             status = "有效积分"
         elif message_key in pending_keys:
             status = "积分待确认"
-        elif message_key in duplicate_keys:
-            status = "十分钟重复"
+        elif message_key in duplicate_reasons:
+            duplicate = duplicate_reasons[message_key]
+            status = {
+                "exact_result_standalone": "完全相同的孤立重复登记",
+                "exact_result_nearby": "半小时内完全相同的重复登记",
+                "single_unknown_corrected_result": "单个X已由完整更正消息确认，重复登记不计分",
+            }.get(duplicate.deduplication_reason, "十分钟重复")
+            if duplicate.deduplication_reason == "cross_room_exact_result":
+                status = (f"跨群重复，不计分；保留于 {duplicate.duplicate_of_room} / "
+                          f"msg-{duplicate.duplicate_of_message.removeprefix('msg-')}")
         elif message_key in rejected:
             status = f"未计入:{rejected[message_key]}"
         elif "#接龙" in combined:
             status = "接龙"
-        elif WEEKEND_HEADER in combined or WEEKDAY_HEADER in combined:
+        elif _has_weekend_header(combined) or _has_weekday_header(combined):
             status = "积分过程模板"
         else:
             status = "普通消息"
@@ -1897,14 +3030,23 @@ def _all_message_payloads(
     return payloads
 
 
-def _build_matrix(records: list[ScoreRecord], value_name: str) -> dict[str, Any]:
+def _build_matrix(
+    records: list[ScoreRecord],
+    value_name: str,
+    *,
+    entry_filter: Callable[[ScoreEntry], bool] | None = None,
+) -> dict[str, Any]:
     columns = [getattr(record, "column") for record in records]
     members: dict[str, Member] = {}
     usernames: dict[str, set[str]] = {}
     values: dict[str, dict[str, int]] = {}
     first_seen: dict[str, tuple[int, int]] = {}
     for game_index, record in enumerate(records):
+        if record.scoring_hold_reason:
+            continue
         for entry_index, entry in enumerate(record.entries):
+            if entry_filter is not None and not entry_filter(entry):
+                continue
             if not entry.member:
                 continue
             identity = entry.member.score_identity_key

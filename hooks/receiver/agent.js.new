@@ -1,0 +1,235 @@
+'use strict';
+
+// Read-only observer for parsed incoming messages.  The version-specific
+// facts (hook RVA, object source, string chains, scan window) live in the
+// JSON profile; nothing in this file may write to the target process.
+(function () {
+
+const config = globalThis.__WECHAT_RECEIVER_PROFILE__;
+const layout = config.layout;
+let listener = null;
+let errors = 0;
+let hits = 0;
+
+function integer(value, field) {
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+    if (typeof value === 'string' && /^(?:0x[0-9a-fA-F]+|[0-9]+)$/.test(value)) {
+        const parsed = Number(BigInt(value));
+        if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
+    }
+    throw new Error('invalid numeric profile field: ' + field);
+}
+
+function reportWarning(description, details) {
+    errors++;
+    if (errors <= 3 || errors % 100 === 0)
+        send(Object.assign({kind: 'warning', description: String(description), errors, hits}, details || {}));
+    if (errors >= (config.hook.maxErrors || 100)) {
+        send({kind: 'error', description: 'too many message-layout errors; hook detached', errors, hits});
+        if (listener) listener.detach();
+        listener = null;
+    }
+}
+
+function readable(address, size) {
+    if (address.isNull() || size < 0 || size > 262144) throw new Error('invalid read size/address');
+    const range = Process.findRangeByAddress(address);
+    if (!range || !range.protection.includes('r') || address.add(size).compare(range.base.add(range.size)) > 0)
+        throw new Error('read outside readable mapping');
+    return address;
+}
+function pointer(address) { return readable(address, Process.pointerSize).readPointer(); }
+function u32(address) { return readable(address, 4).readU32(); }
+
+// libc++ std::string at `address` (long or short form).
+function decodeStdString(address, maximum) {
+    const tag = readable(address, 1).readU8();
+    const long = (tag & 1) !== 0;
+    let length, data;
+    if (long) {
+        length = Number(readable(address.add(8), 8).readU64().toString());
+        data = pointer(address.add(0x10));
+    } else {
+        length = tag >>> 1;
+        data = address.add(1);
+    }
+    if (!Number.isSafeInteger(length) || length < 0 || length > maximum) return '';
+    if (!length) return '';
+    return readable(data, length).readUtf8String(length);
+}
+
+// Resolve a source spec: {kind:'stack', offset:'0x80'|{kind:'reg', name:'rdx'}}.
+function resolveRoot(context, spec) {
+    if (!spec) return null;
+    if (spec.kind === 'stack') return pointer(context.rsp.add(integer(spec.offset, 'stack offset')));
+    if (spec.kind === 'reg') return context[spec.name];
+    throw new Error('unsupported source kind');
+}
+
+// Walk a dereference chain and return the final pointer (null when broken).
+function follow(root, steps) {
+    let current = root;
+    for (const step of steps || []) {
+        if (current === null || current.isNull() || !readable(current, Process.pointerSize)) return null;
+        current = pointer(current.add(integer(step, 'chain step')));
+    }
+    return current;
+}
+
+function collectString(root, steps, stringOffset, maximum) {
+    const final = follow(root, steps);
+    if (final === null || final.isNull()) return '';
+    return decodeStdString(final.add(integer(stringOffset, 'string offset')), maximum);
+}
+
+// Locate the freshest {"messageSvrId": ..., "MsgCreateTime": ...} session
+// record inside the bounded object window, together with the session room
+// string that precedes it.
+function scanSession(object, nowSeconds) {
+    const scan = layout.sessionScan || {};
+    const start = integer(scan.offset || '0x0', 'sessionScan.offset');
+    const limit = integer(scan.limit || '0x1000', 'sessionScan.limit');
+    const fresh = Number(scan.freshSeconds || 120);
+    let buffer;
+    try {
+        buffer = new Uint8Array(readable(object.add(start), limit).readByteArray(limit));
+    } catch (error) {
+        reportWarning(error, {field: 'sessionScan'});
+        return null;
+    }
+    const needle = [];
+    for (const character of '"messageSvrId":') needle.push(character.charCodeAt(0));
+    let best = null;
+    for (let index = 0; index + needle.length <= buffer.length; index++) {
+        let matched = true;
+        for (let offset = 0; offset < needle.length; offset++) {
+            if (buffer[index + offset] !== needle[offset]) { matched = false; break; }
+        }
+        if (!matched) continue;
+        // digits after the colon/quotes
+        let cursor = index + needle.length;
+        while (cursor < buffer.length && (buffer[cursor] === 0x20 || buffer[cursor] === 0x22 || buffer[cursor] === 0x09)) cursor++;
+        let digits = '';
+        while (cursor < buffer.length && buffer[cursor] >= 0x30 && buffer[cursor] <= 0x39 && digits.length < 20) {
+            digits += String.fromCharCode(buffer[cursor]);
+            cursor++;
+        }
+        if (digits.length < 15) continue;
+        // MsgCreateTime lookup in the following window
+        let created = 0;
+        const timeNeedle = [];
+        for (const character of '"MsgCreateTime":') timeNeedle.push(character.charCodeAt(0));
+        outer:
+        for (let probe = cursor; probe + timeNeedle.length <= Math.min(buffer.length, cursor + 400); probe++) {
+            let ok = true;
+            for (let offset = 0; offset < timeNeedle.length; offset++) {
+                if (buffer[probe + offset] !== timeNeedle[offset]) { ok = false; break; }
+            }
+            if (!ok) continue;
+            let inner = probe + timeNeedle.length;
+            while (inner < buffer.length && (buffer[inner] === 0x20 || buffer[inner] === 0x22)) inner++;
+            let stamp = '';
+            while (inner < buffer.length && buffer[inner] >= 0x30 && buffer[inner] <= 0x39 && stamp.length < 12) {
+                stamp += String.fromCharCode(buffer[inner]);
+                inner++;
+            }
+            if (stamp.length >= 9) created = Number(stamp);
+            break outer;
+        }
+        // room: last ...@chatroom token before the record
+        let room = '';
+        const prefixStart = Math.max(0, index - 200);
+        for (let probe = index - 10; probe >= prefixStart; probe--) {
+            if (buffer[probe] === 0x40 /* @ */) {
+                let left = probe;
+                while (left > prefixStart && /[0-9A-Za-z_\-]/.test(String.fromCharCode(buffer[left - 1]))) left--;
+                const token = String.fromCharCode.apply(null, buffer.slice(left, probe + 9));
+                if (token.endsWith('@chatroom')) { room = token; break; }
+            }
+        }
+        const record = {svrid: digits, created, room};
+        const age = created ? Math.abs(nowSeconds - created) : Infinity;
+        if (room && age <= fresh && (best === null || age < best.age)) best = {record, age};
+        index = cursor;
+    }
+    return best && best.record;
+}
+
+function observe(context) {
+    try {
+        hits++;
+        const now = Date.now() / 1000;
+        const object = resolveRoot(context, layout.object);
+        if (object === null || object.isNull()) throw new Error('message object unavailable');
+        const session = scanSession(object, now);
+        let content = '';
+        if (layout.content) {
+            try {
+                content = collectString(
+                    resolveRoot(context, layout.content), layout.content.deref || [],
+                    layout.content.stringOffset || '0x8', layout.content.maximum || 8192);
+            } catch (error) {
+                reportWarning(error, {field: 'content'});
+            }
+        }
+        let senderId = '';
+        let body = content;
+        const prefix = /^([^\s:]{1,64}):\r?\n/.exec(content);
+        if (prefix) { senderId = prefix[1]; body = content.slice(prefix[0].length); }
+        let msgType = null;
+        if (layout.msgTypeField != null) {
+            try { msgType = u32(object.add(integer(layout.msgTypeField, 'msgTypeField'))); }
+            catch (error) { reportWarning(error, {field: 'msgType'}); }
+        }
+        let timestamp = session && session.created ? session.created : Math.floor(now);
+        let timestampSource = session && session.created ? 'message' : 'observed';
+        if ((!session || !session.created) && layout.timestampField != null) {
+            try {
+                const value = u32(object.add(integer(layout.timestampField, 'timestampField')));
+                if (value > 1600000000 && value <= now + 60) {
+                    timestamp = value;
+                    timestampSource = 'message';
+                }
+            } catch (error) {
+                reportWarning(error, {field: 'timestamp'});
+            }
+        }
+        let roomId = session ? session.room : '';
+        let msgId = session ? session.svrid : '';
+        let msgIdSource = session ? 'server' : 'derived';
+        if (!msgId) {
+            // FNV-1a over the identifying fields; stable for dedup until the
+            // collector DB reveals the real server id.
+            let hash = 0xcbf29ce484222325n;
+            const material = [roomId, senderId, body, String(timestamp)].join('\u0000');
+            for (let index = 0; index < material.length; index++) {
+                hash ^= BigInt(material.charCodeAt(index) & 0xff);
+                hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+            }
+            msgId = 'hook-' + hash.toString(16).padStart(16, '0');
+        }
+        send({kind: 'event', event: {
+            msgId, msgIdSource, msgType, roomId, senderId, content: body,
+            timestamp, timestampSource,
+        }});
+    } catch (error) {
+        reportWarning(error, {field: 'message'});
+    }
+}
+
+if (Process.arch !== 'x64' || Process.pointerSize !== 8) throw new Error('profile requires x86_64');
+const targetModule = Process.enumerateModules().find(item => item.path === config.modulePath);
+if (!targetModule) throw new Error('profile module not mapped');
+const address = targetModule.base.add(integer(config.hook.rva, 'hook.rva'));
+const code = Process.findRangeByAddress(address);
+if (!code || !code.protection.includes('x')) throw new Error('hook address is not executable');
+const expected = config.hook.expectedBytes;
+if (!expected || !/^(?:[0-9a-fA-F]{2} )*[0-9a-fA-F]{2}$/.test(expected)) throw new Error('exact instruction fingerprint required');
+const bytes = expected.split(' ').map(value => parseInt(value, 16));
+const actual = new Uint8Array(readable(address, bytes.length).readByteArray(bytes.length));
+if (!bytes.every((value, index) => value === actual[index])) throw new Error('instruction fingerprint mismatch');
+listener = Interceptor.attach(address, function () { observe(this.context); });
+rpc.exports = {status() { return {ready: listener !== null, hits, errors}; }};
+send({kind: 'ready', address: address.toString(), profile: config.profileId});
+
+})();

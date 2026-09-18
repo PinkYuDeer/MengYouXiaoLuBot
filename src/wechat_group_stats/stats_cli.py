@@ -17,7 +17,9 @@ from .points import (
     save_alias,
     write_aliases,
 )
+from .online_config import load_scheduled_extra_rooms
 from .rooms import RoomRow, find_room, resolve_room, sync_room_table
+from .recall_sync import reconcile_log_line, request_recall_reconcile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -244,16 +246,46 @@ def main() -> None:
     args = parser().parse_args()
     connection = connect(args.database)
     try:
+        # Announcement-only rooms are deliberately collected, but must not be
+        # auto-added to the shorthand CSV and become scoring inputs.
+        try:
+            announcement_only_room_ids = {
+                row["room_username"] for row in load_scheduled_extra_rooms()
+            }
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
+
+        def warn_room_table_write(error: OSError) -> None:
+            sys.stderr.write(f"Warning: 群组简称表更新失败，继续使用内存中的最新映射: {error}\n")
+            sys.stderr.flush()
+
+        read_only_command = args.command in {"status", "members", "summary", "recalls"}
+        room_write_error_handler = warn_room_table_write if read_only_command else None
         room_table: tuple[RoomRow, ...] = ()
         if getattr(args, "room", None) is not None:
             try:
-                args.room, room_table = resolve_room(connection, args.rooms, args.room)
+                args.room, room_table = resolve_room(
+                    connection,
+                    args.rooms,
+                    args.room,
+                    on_write_error=room_write_error_handler,
+                    excluded_room_usernames=announcement_only_room_ids,
+                )
             except (OSError, ValueError) as error:
                 raise SystemExit(str(error)) from error
         room_row = find_room(room_table, getattr(args, "room", ""))
 
         if args.command == "status":
-            payload = status(connection, args.database, sync_room_table(connection, args.rooms))
+            payload = status(
+                connection,
+                args.database,
+                sync_room_table(
+                    connection,
+                    args.rooms,
+                    on_write_error=room_write_error_handler,
+                    excluded_room_usernames=announcement_only_room_ids,
+                ),
+            )
         elif args.command == "members":
             payload = members(connection, args.room, max(1, args.limit))
         elif args.command == "summary":
@@ -280,27 +312,8 @@ def main() -> None:
                 "next_step": "重新运行积分统计或 Excel 导出命令",
             }
         elif args.command == "points":
-            try:
-                start_timestamp, end_timestamp, timezone = resolve_period(
-                    timezone_name=args.timezone,
-                    day=args.date,
-                    start=args.start,
-                    end=args.end,
-                )
-                aliases = load_aliases(args.aliases)
-                enriched_aliases = MemberIndex.from_database(
-                    connection,
-                    args.room,
-                    aliases,
-                ).alias_table
-                if enriched_aliases != aliases:
-                    aliases = write_aliases(args.aliases, enriched_aliases)
-                    sys.stderr.write(f"Alias table updated: {args.aliases}\n")
-                    sys.stderr.flush()
-            except (OSError, ValueError) as error:
-                raise SystemExit(str(error)) from error
-
             progress_state = {"complete": True}
+            reconciled_period: tuple[int, int] | None = None
 
             def report_progress(percent: int, message: str) -> None:
                 width = 30
@@ -312,6 +325,43 @@ def main() -> None:
                 progress_state["complete"] = percent >= 100
 
             def refresh() -> dict[str, Any]:
+                nonlocal reconciled_period
+                # Dynamic ranges (especially an omitted --end) and aliases
+                # must be refreshed on every watch iteration.
+                try:
+                    start_timestamp, end_timestamp, timezone = resolve_period(
+                        timezone_name=args.timezone,
+                        day=args.date,
+                        start=args.start,
+                        end=args.end,
+                    )
+                    explicit_period = bool(args.date or args.start or args.end)
+                    period = (start_timestamp, end_timestamp)
+                    if explicit_period and reconciled_period != period:
+                        reconcile_result = request_recall_reconcile(
+                            args.database,
+                            args.room,
+                            start_timestamp,
+                            end_timestamp,
+                        )
+                        sys.stderr.write(
+                            reconcile_log_line(room_row.label if room_row else args.room, reconcile_result)
+                            + "\n"
+                        )
+                        sys.stderr.flush()
+                        reconciled_period = period
+                    aliases = load_aliases(args.aliases)
+                    enriched_aliases = MemberIndex.from_database(
+                        connection,
+                        args.room,
+                        aliases,
+                    ).alias_table
+                    if enriched_aliases != aliases:
+                        aliases = write_aliases(args.aliases, enriched_aliases)
+                        sys.stderr.write(f"Alias table updated: {args.aliases}\n")
+                        sys.stderr.flush()
+                except (OSError, ValueError) as error:
+                    raise SystemExit(str(error)) from error
                 progress_state["complete"] = not args.progress
                 try:
                     result = analyze_points(

@@ -1,0 +1,123 @@
+{
+  "_readme": [
+    "Central version registry for the Linux WeChat realtime message hook.",
+    "Every version-specific value lives here - never hard-code RVAs in the agent or receiver.",
+    "RVAs are relative to the load base of the module named in `module` (PIE: base = /proc/<pid>/maps entry).",
+    "Fields: parserRva = micromsg.AddMsg::MergePartialFromCodedStream entry,",
+    "        vtableRva = pointer value stored in the object's first word (AddMsg vtable, Itanium ABI: [vptr-8] = typeinfo),",
+    "        getTypeNameRva = function materialising the literal \"micromsg.AddMsg\" (identity proof),",
+    "        parserPrologue = first bytes at parserRva used for runtime verification before hooking.",
+    "See docs/locating.md for how each value was derived and how to re-derive it for a new build."
+  ],
+  "schema": "wechat-rt.config/v1",
+  "defaultVersion": "4.1.13.9",
+  "agent": {
+    "dedupTtlMs": 300000,
+    "maxDedupEntries": 20000,
+    "maxStringBytes": 65536,
+    "errorBudget": 32,
+    "emitRawBytesInProbe": true
+  },
+  "versions": {
+    "4.1.13.9": {
+      "module": "wechat",
+      "package": "wechat-stable 4.1.13.9 amd64 (.deb)",
+      "buildId": "d16278a416e000526fd22aec59973e54f91291e4",
+      "sha256": "91c2e3237ba69acadb23a84bdde360c714719889756aed92e9e45785c3d97010",
+      "confidence": "parser location and field 1-5 offsets verified statically; field semantics 6+ unverified",
+      "addmsg": {
+        "parserRva": "0x7dd5440",
+        "vtableRva": "0xa9731a8",
+        "getTypeNameRva": "0x7dd6640",
+        "prologue": "55 41 57 41 56 41 55 41 54 53 48 83 ec 38 49 89 f6 49 89 ff",
+        "hasBitsOffset": "0x6c",
+        "hasBitsOffsetHi": "0x6d",
+        "stdString": "libc++-24",
+        "fields": {
+          "_comment": "Offsets re-verified live by field-hunter (tools/exp/field_sweep.py) on 2026-09-11: field6@0x28, field7@0x2c, field9@0x48 (CreateTime candidate), field12@0x50 (uint64 NewMsgId/svrid).",
+          "msgId":     { "num": 1,  "offset": "0x10", "type": "uint32",   "confidence": "verified-live" },
+          "fromUser":  { "num": 2,  "offset": "0x08", "type": "skstring", "confidence": "verified-live" },
+          "toUser":    { "num": 3,  "offset": "0x18", "type": "skstring", "confidence": "verified-live" },
+          "msgType":   { "num": 4,  "offset": "0x14", "type": "int32",    "confidence": "verified-live" },
+          "content":   { "num": 5,  "offset": "0x20", "type": "skstring", "confidence": "verified-live" },
+          "status":    { "num": 6,  "offset": "0x28", "type": "int32",    "confidence": "verified-live" },
+          "imgStatus": { "num": 7,  "offset": "0x2c", "type": "int32",    "confidence": "verified-live" },
+          "field8":    { "num": 8,  "offset": "0x30", "type": "unknown",  "confidence": "verified-live (SKBuiltinBuffer_t)" },
+          "createTime":{ "num": 9,  "offset": "0x48", "type": "uint32",   "confidence": "verified-live (server timestamp)" },
+          "msgSource": { "num": 10, "offset": "0x38", "type": "string",   "confidence": "high" },
+          "pushContent":{ "num": 11, "offset": "0x40", "type": "string",  "confidence": "high" },
+          "newMsgId":  { "num": 12, "offset": "0x50", "type": "uint64",   "confidence": "verified-live (matches public svrid@+0x50)" },
+          "field13":   { "num": 13, "offset": "0x4c", "type": "int32",    "confidence": "medium" },
+          "field14":   { "num": 14, "offset": "0x58", "type": "unknown",  "confidence": "verified-live (SKBuiltinBuffer_t)" },
+          "field15":   { "num": 15, "offset": "0x60", "type": "uint64",   "confidence": "low" }
+        },
+        "createTime": "fields.createTime",
+        "createTimeNote": "4.x AddMsg: field 9 @ +0x48 carries the server CreateTime (verified live: timestampSource becomes msg_ctime for real messages). The classic 8.0 layout (8=CreateTime) no longer applies."
+      },
+      "outgoing": {
+        "_comment": "micromsg.MicroMsgRequestNew - the per-message element repeated inside micromsg.SendMsgRequestNew. It is built and serialized on the sending client at the instant a message is SENT, so hooking it yields outgoing messages in realtime (verified live 2026-09-11, no DB round-trip).",
+        "enabled": true,
+        "className": "micromsg.MicroMsgRequestNew",
+        "vtableRva": "0xa947700",
+        "getTypeNameRva": "0x79d35e0",
+        "parserRva": "0x79d2e30",
+        "parserPrologue": "55 41 57 41 56 41 55 41 54 53 48 83 ec 28",
+        "objectSize": "0x38",
+        "hasBitsOffset": "0x34",
+        "cachedSizeOffset": "0x30",
+        "hooks": [
+          {
+            "name": "out_bytesize",
+            "slot": 9,
+            "rva": "0x79d33d0",
+            "prologue": "41 57 41 56 53 48 89 fb 0f b6 4f 34",
+            "note": "ByteSizeLong - fires first, called by the parent SendMsgRequestNew while sizing the request"
+          },
+          {
+            "name": "out_serialize",
+            "slot": 10,
+            "rva": "0x79d32c0",
+            "prologue": "41 56 53 50 48 89 f3 49 89 fe 8b 47 34",
+            "note": "SerializeWithCachedSizes - fires when the request bytes are written"
+          }
+        ],
+        "fields": {
+          "_comment": "Field numbers/offsets recovered from the generated serializer body (0x79d32c0): it tests has_bits at +0x34 (bit 1<<(n-1)) and loads each field from the offset below. Layout verified live against a sent message.",
+          "toUser":      { "num": 1, "offset": "0x08", "type": "skstring", "confidence": "verified-live" },
+          "content":     { "num": 2, "offset": "0x10", "type": "string",   "confidence": "verified-live" },
+          "msgType":     { "num": 3, "offset": "0x18", "type": "uint32",   "confidence": "verified-live (1 = text)" },
+          "createTime":  { "num": 4, "offset": "0x1c", "type": "uint32",   "confidence": "verified-live (unix seconds, client clock)" },
+          "field6":      { "num": 6, "offset": "0x20", "type": "string",   "confidence": "layout high (string slot), semantics unknown" },
+          "clientMsgId": { "num": 5, "offset": "0x28", "type": "uint32",   "confidence": "verified-live" },
+          "field7":      { "num": 7, "offset": "0x2c", "type": "uint32",   "confidence": "medium" }
+        },
+        "contentHasBit": "0x02",
+        "toUserHasBit": "0x01",
+        "ownWxid": "",
+        "ownWxidSource": "auto-detected at runtime from micromsg.AddMsg.ToUserName (receive path); this value is only a fallback"
+      },
+      "syncSink": {
+        "enabled": false,
+        "comment": "AddMessageListToDBForSync - receives std::vector<Msg> (element size 0x278) straight from the NewSync receive path. DISABLED BY DEFAULT: it adds a fourth instrumentation point without contributing message events (it only reports a batch count), so the default footprint is the three hooks that actually produce events (addmsg parser + the two outgoing entry points). Re-enable only for diagnostics. Same reasoning applies to agent.probe.",
+        "rva": "0x6b113d0",
+        "prologue": "55 41 57 41 56 41 55 41 54 53 48 81 ec e8 0a 00 00 48 89 bc 24 28 02 00 00",
+        "vectorArgIndex": 2,
+        "vectorBeginOffset": "0x00",
+        "vectorEndOffset": "0x08",
+        "elementSize": "0x278"
+      },
+      "anchors": {
+        "_comment": "Human/tool anchors used to re-locate this version and to build AOB signatures.",
+        "typeNameLiteral": "micromsg.AddMsg",
+        "getTypeNameImmediates": "48 b9 6d 69 63 72 6f 6d 73 67 48 89 4f 01 48 b9 67 2e 41 64 64 4d 73 67 48 89 4f 08",
+        "logStrings": [
+          "LoginFlow CoDoSync end",
+          "AddMessageListToDBForSync",
+          "AddMessageListToDBForSync final_result:",
+          "LoginFlow SyncSessionList",
+          "clicfg_xwechat_newsync_key_error_handle"
+        ]
+      }
+    }
+  }
+}

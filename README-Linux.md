@@ -1,0 +1,199 @@
+# Linux 原生部署
+
+> **生产端唯一位置：`/opt/wechat-points`。** Windows 本机仓库仅用于测试和偶尔同步验证；正式修复、服务操作及在线上传均在服务器工作副本完成。
+
+使用 `linux` 分支。微信、采集器、积分发布由 systemd 管理，不需要 Docker。当前部署目标为 CentOS 8.4 / x86_64。
+
+已部署的服务器目录为 `/opt/wechat-points`，运行账户为 `wechatpoints`。若以 root 登录，日常统计及授权命令先切换账户：
+
+```bash
+su - wechatpoints
+cd /opt/wechat-points
+```
+
+管理系统服务时退出回 root，运行 `scripts/linux/install_services.sh`、`start_collector.sh` 或 `stop_collector.sh`；不需要给运行账户开放免密 sudo。首次安装仍按下文使用具备 sudo 权限的非 root 账户。
+
+## 安装与登录
+
+项目放在独立目录，由非 root 账户运行；安装依赖、注册系统服务时需要 sudo。
+
+```bash
+bash scripts/linux/setup.sh
+bash scripts/linux/run.sh start
+bash scripts/linux/run.sh login
+```
+
+按提示设置 VNC 密码，在自己的电脑建立 SSH 隧道，再打开 `http://localhost:6080/vnc.html`，用手机扫码登录微信。公网不需要开放 6080、5901 或 8100 端口。服务器登录同一微信账号可能使原电脑上的 Linux 微信退出。
+
+```bash
+bash scripts/linux/run.sh close-login
+bash scripts/linux/kdocs_login.sh
+bash scripts/linux/run.sh check-recipient
+```
+
+金山登录会给出一次性授权链接，在自己的电脑或手机打开即可。首次使用先设置 Linux 密钥链密码（不是微信/WPS 密码）；Token 保存在服务账户的系统密钥链中。`check-recipient` 只核对“萌友小酒馆0群-内幕群丨关注值班表”的固定群 ID 和同名歧义，不发消息。
+
+## 每日使用
+
+先生成本地文件，检查日志末尾的异常和分群车次表，再上传：
+
+```bash
+bash scripts/linux/publish_points_online.sh -Trust -LocalOnly
+bash scripts/linux/publish_points_online.sh -Trust
+```
+
+## 实时积分表
+
+首次启用或需要重建实时状态时，写入正式积分表、队长表和当天分析快照：
+
+```bash
+bash scripts/linux/run.sh realtime-bootstrap
+```
+
+安装服务后，新的报分消息会立即从文案池随机选择一条“已收到”提示；可唯一确认原发送者的群昵称时，会原生 @ 该成员。随后从最后一条报分或撤回消息起等待 60 秒，合并重算当天数据；同一文案池相邻两次不会重复。积分正式表和队长开车统计使用同一份持久化日快照并依次上传。原报分群收到不带来源标注的“积分（变化）/指挥官”两列结果；这类完成消息不 @。内幕群不接收“已收到”提示，只接收带来源、保留场均分的详细核查副本。撤回消息无条件作废：原群会先收到随机提示，并在可唯一确认原发送者群昵称时原生 @ 该成员；内幕群保留无 @ 的撤回副本，后台重算且不进入异常清单。若该消息此前已经计分，重算完成后再向原群返回撤销后的积分变化，并向内幕群发送带来源的详细副本。待确认、队长异常、重复列或运行失败只向内幕群发送对应车次的文字缺失情况，不发送附件。别名、队长确认、群组和赛季配置变化会触发当天重算。文案池、发送时刻和发送目标位于 `config/在线积分表.json` 的 `realtime_messages`。定时公告按群独立检查：距该群上次成功公告不足 10 条用户消息时，跳过该群。
+
+`scheduled_extra_rooms` 是公告专用群列表；当前的双打 3 群会采集消息和成员活跃度以判断公告静默期，但不会写入 `群组简称表.csv`，也不参与积分、车次或排行榜。修改该列表后运行 `bash scripts/linux/run.sh install-services`，再只重启采集机器人：`sudo systemctl restart wechat-points-bot.service`。不要重启 `wechat-points-wechat.service`（微信客户端），无需重新登录。
+
+```bash
+systemctl status wechat-points-realtime.service
+journalctl -u wechat-points-realtime.service -n 100 --no-pager
+```
+
+默认统计北京时间的前一天，处理群组简称表中的所有群。两份发布源文件、分群明细和异常清单在 `outputs/online/`；被更新的文件先备份到 `history/日期.zip`。
+同时更新 `outputs/online/微信群成员变动.xlsx`：`按日汇总` 统计进群、重新进群、退群、净变化与昵称变更，`退群名单` 只列当前仍不在群的成员。系统首次看到的整群成员只作为基线；之后首次出现的成员才记为进群。退群需连续两次（默认间隔 5 分钟）成员名单缺失后确认，无法区分主动退群与被移出。
+
+- `-Date 2026-09-01`：指定统计日，按赛季时间表归入对应赛季。
+- `-Room 2` 或 `-Room 2 4`：只处理指定群，使用群组简称表中的简称。
+- `-Trust`：允许中高可信匹配计分；不加时使用严格匹配。自动确认表仍保留匹配依据。
+- `-LocalOnly`：不上传，也不发送异常通知。
+
+在 0 群发送完整指令 `@萌友小鹿机器人 查询成员`，机器人会即时重算并把上述成员变动表发回 0 群。额外文字或其他群的同名指令不会触发，同一条消息重启后也不会重复响应。
+
+## 登录掉线邮件
+
+收件人：`356929932@qq.com`。发件邮箱建议使用专用账号的 SMTP 授权码，不使用邮箱登录密码。
+
+在服务器 `.runtime/linux/login-mail.env` 填写以下字段；文件仅允许服务用户读取（权限 `600`），不要提交或打包：
+
+```ini
+SMTP_HOST=发件服务的SMTP地址
+SMTP_PORT=加密端口
+SMTP_SECURITY=SSL
+SMTP_USERNAME=发件账号
+SMTP_PASSWORD=SMTP授权码
+SMTP_FROM=发件邮箱
+```
+
+加密支持 `SSL` 或 `STARTTLS`。资料填写并测试后，将 `config/linux_service.toml` 的 `[login_email].enabled` 改为 `true`，执行 `bash scripts/linux/run.sh install-services` 安装监控。注意此命令也按 `[schedule].enabled` 更新定时发布状态。
+
+每分钟检查一次，连续两次发现退出/登录界面后提醒；一小时内最多尝试一次。微信在线时不截取聊天内容；只发送识别为微信登录链接的二维码区域。窗口未打开或无法取得二维码时发送文字提醒。二维码可能在邮件打开前过期，不代表登录链接永久有效。邮件监控独立于微信采集服务，SMTP 未配置时默认关闭。
+
+## 报分对象切换
+
+北京时间 **2026-09-04 00:00** 起使用 `@萌友小鹿机器人`。9 月 3 日提前使用新对象，或切换后继续使用 `@隐蔽之裤#566925`，均保留车次但整车暂停积分/名次/参与局数；`-Trust` 不会放行。队长开车次数仍按所有车统计。异常与原有异常一起发送到内幕群（发布时，非 LocalOnly）。
+
+核实后，在 `data/报分消息确认表.csv` 填写 `群ID,消息ID,确认`，其中“确认”填“是”，再重新生成对应日期即可。消息 ID 可使用 `msg-123456789` 文本格式。这里只解除该消息的报分对象限制，人员 ID 仍遵循原有匹配规则；撤回消息不能通过此表恢复积分。
+
+## 积分定时计算（已停用）
+
+日常积分由实时服务更新，不再启用整日积分定时任务。保持 `config/linux_service.toml`：
+
+```toml
+[schedule]
+enabled = false
+time = "00:00:01"
+timezone = "Asia/Shanghai"
+trust = true
+upload = true
+rooms = []
+```
+
+修改服务配置后重新安装服务：
+
+```bash
+bash scripts/linux/install_services.sh
+systemctl is-enabled wechat-points-publish.timer  # 应为 disabled
+systemctl is-active wechat-points-publish.timer   # 应为 inactive
+```
+
+需要人工重算历史日期时仍可使用上面的发布命令。发布流程串行执行，防止与实时发布重叠。
+
+成员活跃度统计是独立任务，输出 `outputs/activity/微信群成员活跃度统计.xlsx`。在同一配置文件的
+`[activity]` 中分别设置 `enabled`、`time`、`rooms` 和 `trust`。时间支持 `HH:MM` 或
+`HH:MM:SS`；活跃度统计当前为每天北京时间 `00:00:01`，并允许服务器停机后补跑。然后重新执行
+`bash scripts/linux/install_services.sh`。也可随时手工执行：
+
+`activity.send_to_group = true` 时，生成后将 Excel 发到内幕群（0群），不上传金山文档。
+同一天成功发送后不重复发送；回执不明确时先人工核查，不自动重试。命令行仅生成本地文件，
+加 `--send-to-group` 才发群；发送记录位于 `data/linux/activity-delivery.json`。
+
+```bash
+systemctl start wechat-points-activity.service
+systemctl status wechat-points-activity.service
+```
+
+实时服务发现待确认车、队长未识别、重复车或发布失败时，只向“萌友小酒馆0群-内幕群丨关注值班表”发送对应车次、消息 ID、未登记人数和缺失 ID，不发送文件。撤回不算异常；撤回发生时原群先收到提示（可唯一确认时 @ 原发送者），已计分时还会在重算完成后返回撤销变化。
+
+手工运行完整发布命令时，异常处理仍会生成：
+
+- 简短异常摘要，以及当日总车数、待确认车数、未登记人次。同一人在不同车中分别计次；`X` 作废席位单列。
+- `异常附件-日期.zip`：本次积分发布源、队长发布源、分群明细、跨群汇总、生成状态文件和异常清单。若生成中途失败，只包含本次已成功生成的文件，并注明统计不完整。
+
+`-LocalOnly` 也会生成异常 ZIP，但不发消息；没有异常不打包、不通知。附件不包含登录信息、数据库、其他日期的明细或 `history` 历史包。发布源本身仍保留赛季历史 sheet。
+
+通知按固定群 ID 匹配，文字和附件发送前均校验群聊类型和同名歧义。同一批异常不重复通知，任一步发送结果不明都不自动重发；发送记录保存在 `data/linux/notification-attempts.json`。
+
+<details>
+<summary>重启、授权和日常排查</summary>
+
+- **服务器重启后**，加密密钥链通常需要重新解锁：`bash scripts/linux/run.sh unlock-keyring`。未解锁时不能自动上传；不能仅凭定时器已启用判断上传可用。
+- 微信掉线需要再次 `login` 扫码。授权过期需要再次运行 `kdocs_login.sh`。
+- 切换客户微信后，确认该账号已加入通知群，再运行 `check-recipient`；找不到固定群时停止发送，不会改发个人号或其他同名群。
+- 密钥链解锁使用首次设置的密码，不是 WPS 密码；输错可重试，不要删除密钥链文件。提示服务冲突时请管理员重启 `wechat-points-keyring.service`，再解锁。
+- CentOS 旧版密钥链首次创建后若提示 `Password accepted` 但状态不可用，管理员执行一次 `systemctl restart wechat-points-keyring.service`，再用相同密码运行 `kdocs_login.sh`；不用重新设置密码。
+- 检查依赖：`bash scripts/linux/run.sh doctor`。
+- 检查采集：`journalctl -u wechat-points-bot.service -n 80 --no-pager`。
+- 查看采集状态：`.venv/bin/python -m wechat_group_stats.stats_cli status`。
+- 修改别名、赛季、奖惩、历史确认或在线文案后无需重启；下一次查询或重算会重新读取。
+- 修改采集插件、机器人适配代码或采集群列表时，只重启 `wechat-points-bot.service`；微信客户端保持在线，不需要扫码。首次部署做全历史回填；已有完成水位的后续重启仅回查最近一小时重叠区间。
+- 修改 `config/linux_service.toml` 的服务或定时配置后运行 `install_services.sh`，再重启受影响的后台服务；安装服务本身不会主动拉起微信界面。
+- 只有切换微信账号、微信掉线或升级微信客户端时才操作 `wechat-points-wechat.service`，并准备手机确认登录。当前生产已验证微信 Linux `4.1.13.9`；后续升级应先备份登录目录并重新验证数据库密钥扫描和原生群接龙。
+- 金山授权失效时重新运行 `kdocs_login.sh`，不需要重启微信或采集机器人。
+- 不要把 `.runtime/linux/service.env`、微信数据库、密钥链或 SSH 凭据放进 Git、交付包或日志。
+- 新群同时加入 `config/群组简称表.csv` 和登录账号的群聊，再运行 `install_services.sh`、重启 `wechat-points-bot.service`。采集从本机可读的微信记录开始，不保证补回未同步的历史消息。
+
+#### 高风险：实时 Hook
+
+`wechat-points-rt-hook.service` 会通过 Frida 修改正在运行的微信进程内存，默认必须保持
+`disabled` 和 `inactive`。正常采集使用微信消息库及采集库的 WAL 监听，不依赖 Hook。
+未经负责人对本次操作作出明确批准，不得创建批准标记、启动、启用或重启 Hook 服务。
+
+批准只针对单次诊断窗口。获批后由管理员临时创建
+`/run/wechat-points/rt-hook-approved` 并手工启动；诊断结束立即停止服务、删除标记并再次
+确认服务仍为 disabled。服务器重启会自动清除 `/run` 中的标记。
+
+</details>
+
+<details>
+<summary>迁移数据与系统兼容性</summary>
+
+- 保留 `config/` 中别名、群组简称、奖惩、赛季、在线表配置，以及 `data/` 中历史积分源表和固定基线。
+- 延续已有积分时还需迁移两份发布源工作簿和对应 `.state.json`；消息历史通过 SQLite 在线备份迁移采集数据库。不要直接复制正在写入的 `.db`，不要带入其他账号的微信登录数据库。
+- CentOS Linux 8 已停止维护。安装脚本要求现有 BaseOS/AppStream/EPEL 可用，不自动替换软件源、不关闭 SELinux、不替换 glibc。可参考 [CentOS 官方停止维护说明](https://www.centos.org/centos-linux-eol/)。
+- 微信仍需要虚拟显示和 RPA/OCR 运行时；原生部署不代表没有图形进程开销。已限制计算线程和并发下载，不持续跑视觉消息识别。
+- 上游 `lib/wechat-ai` 保持原样；系统服务仅在自身挂载命名空间中提供 `/config` 兼容路径。
+- Linux 启动适配层会跳过 CentOS 的高地址内核映射，密钥扫描只针对当前账户的微信进程，避免地址溢出和误扫统计进程。
+
+</details>
+
+<details>
+<summary>补充：仅导出积分明细</summary>
+
+```bash
+bash scripts/linux/export_points_excel.sh -Trust -Date 2026-09-01
+bash scripts/linux/export_points_excel.sh -Trust -Room 2 -Date 2026-09-01
+```
+
+不指定日期时才分析全历史；大数据量请优先指定日期。该命令不上传、不发异常消息，结果在 `outputs/points/`。
+
+</details>

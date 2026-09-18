@@ -1,5 +1,6 @@
 .env
 .venv/
+.venv-bot/
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -12,3 +13,9 @@ data/
 exports/
 outputs/
 
+# Local helper executables copied from user-scoped installations; no credentials.
+.runtime/
+
+# Accidental local shell/editor artifacts; never part of the project.
+/=
+/cursor.md/

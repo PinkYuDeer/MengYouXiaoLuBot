@@ -14,6 +14,7 @@ import re
 import sqlite3
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Callable, Collection
 
 from .points import normalize_identifier, read_csv_text
 
@@ -73,29 +74,46 @@ def _sort_key(row: RoomRow) -> tuple[int, int, str]:
 def write_room_table(path: Path, rows: tuple[RoomRow, ...]) -> tuple[RoomRow, ...]:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=COLUMNS)
-        writer.writeheader()
-        for row in sorted(rows, key=_sort_key):
-            writer.writerow(
-                {
-                    "群名": row.display_name,
-                    "简称": row.short_name,
-                    "房间ID": row.room_username,
-                }
-            )
-    temporary.replace(path)
+    try:
+        with temporary.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=COLUMNS)
+            writer.writeheader()
+            for row in sorted(rows, key=_sort_key):
+                writer.writerow(
+                    {
+                        "群名": row.display_name,
+                        "简称": row.short_name,
+                        "房间ID": row.room_username,
+                    }
+                )
+        temporary.replace(path)
+    except OSError:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
     return rows
 
 
 def sync_room_table(
     connection: sqlite3.Connection,
     path: Path | None,
+    *,
+    on_write_error: Callable[[OSError], None] | None = None,
+    excluded_room_usernames: Collection[str] = (),
 ) -> tuple[RoomRow, ...]:
-    """Register newly collected rooms and refresh the group names already known."""
+    """Register newly collected score rooms and refresh known group names.
+
+    ``excluded_room_usernames`` are collector-only targets, such as a group
+    that receives scheduled announcements.  They may have messages and member
+    snapshots in the database, but must never be auto-promoted into the score
+    room table merely because their title happens to contain a group number.
+    """
     rows = list(load_room_table(path))
     positions = {row.room_username: index for index, row in enumerate(rows)}
     taken = {normalize_identifier(row.short_name) for row in rows}
+    excluded = {str(value or "").strip() for value in excluded_room_usernames}
     changed = False
     for record in connection.execute(
         "select room_username, display_name from groups order by display_name"
@@ -103,6 +121,8 @@ def sync_room_table(
         room_username = str(record["room_username"] or "")
         display_name = str(record["display_name"] or "")
         if not room_username:
+            continue
+        if room_username in excluded:
             continue
         if room_username in positions:
             existing = rows[positions[room_username]]
@@ -120,7 +140,12 @@ def sync_room_table(
         changed = True
     result = tuple(rows)
     if changed and path:
-        write_room_table(path, result)
+        try:
+            write_room_table(path, result)
+        except OSError as error:
+            if on_write_error is None:
+                raise
+            on_write_error(error)
     return result
 
 
@@ -132,9 +157,17 @@ def resolve_room(
     connection: sqlite3.Connection,
     path: Path | None,
     value: str,
+    *,
+    on_write_error: Callable[[OSError], None] | None = None,
+    excluded_room_usernames: Collection[str] = (),
 ) -> tuple[str, tuple[RoomRow, ...]]:
     """Turn "2", "2群", or a full room ID into the room ID to query."""
-    rows = sync_room_table(connection, path)
+    rows = sync_room_table(
+        connection,
+        path,
+        on_write_error=on_write_error,
+        excluded_room_usernames=excluded_room_usernames,
+    )
     candidate = (value or "").strip()
     if not candidate:
         raise ValueError("请提供群 ID 或群简称，例如 2")
@@ -147,9 +180,30 @@ def resolve_room(
     for row in rows:
         if normalize_identifier(row.short_name) == key:
             return row.room_username, rows
-    for row in rows:
-        if key and key in normalize_identifier(row.display_name):
-            return row.room_username, rows
+    exact_display_matches = [
+        row for row in rows if normalize_identifier(row.display_name) == key
+    ]
+    if len(exact_display_matches) == 1:
+        return exact_display_matches[0].room_username, rows
+    if len(exact_display_matches) > 1:
+        candidates = "、".join(
+            f"{row.display_name}（{row.short_name}={row.room_username}）"
+            for row in exact_display_matches
+        )
+        raise ValueError(f"群名 {candidate} 匹配多个候选：{candidates}；请使用准确简称或房间ID")
+    # Numeric shorthands must be exact: "1群" must never fall through and
+    # match the display name of "10群".
+    display_matches = [] if key.isdigit() else [
+        row for row in rows if key and key in normalize_identifier(row.display_name)
+    ]
+    if len(display_matches) == 1:
+        return display_matches[0].room_username, rows
+    if len(display_matches) > 1:
+        candidates = "、".join(
+            f"{row.display_name}（{row.short_name}={row.room_username}）"
+            for row in display_matches
+        )
+        raise ValueError(f"群名 {candidate} 匹配多个候选：{candidates}；请使用准确简称或房间ID")
     known = "、".join(f"{row.short_name}={row.room_username}" for row in rows)
     raise ValueError(
         f"无法识别群简称 {candidate}；已知简称：{known or '（空，请先采集或手工填写群组简称表）'}"

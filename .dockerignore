@@ -1,8 +1,11 @@
 .git
+.env
+.env.*
 .venv
+.pytest_cache
 data
 exports
+outputs
 lib
 **/__pycache__
 **/*.pyc
-

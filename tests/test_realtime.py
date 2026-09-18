@@ -1,0 +1,1744 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import unittest
+from dataclasses import asdict
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+from wechat_group_stats.realtime import (
+    RealtimeEvent,
+    _event_anomalies,
+    _feedback_text_digest,
+    _feedback_text_digests,
+    _nonrepeating_pool_choice,
+    _new_state,
+    _message_state_key,
+    _recall_template_key,
+    _realtime_name,
+    _room_acks,
+    _send_anomalies,
+    _send_text_attempt,
+    completion_message,
+    due_scheduled_messages,
+    enqueue_events,
+    load_realtime_messages,
+    load_state,
+    parse_pinned_update,
+    parse_random_pool_update,
+    publish_day,
+    read_new_events,
+    send_completion_feedback,
+    send_due_scheduled_messages,
+    send_immediate_feedback,
+    send_room_ack,
+    update_pinned_content,
+    update_random_pool,
+    verify_feedback_deliveries,
+    write_day_snapshot,
+)
+from wechat_group_stats.rooms import RoomRow
+from wechat_group_stats import realtime
+
+
+ROOM = "123456789@chatroom"
+NOTICE_ROOM = "987654321@chatroom"
+
+
+class RealtimeMirrorCacheTests(unittest.TestCase):
+    """The bounded source-mirror check must never outlive a collector restart."""
+
+    def setUp(self) -> None:
+        realtime._DEEP_MIRROR_CHECKS.clear()
+        self.database = Path("group_stats.db")
+        self.rooms = ("first@chatroom", "second@chatroom")
+
+    def tearDown(self) -> None:
+        realtime._DEEP_MIRROR_CHECKS.clear()
+
+    def test_rpa_recovery_request_is_written_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "recover"
+            realtime._request_rpa_recovery(marker)
+            self.assertTrue(marker.is_file())
+            self.assertGreater(int(marker.read_text(encoding="ascii")), 0)
+            self.assertEqual(list(marker.parent.glob(".*.tmp")), [])
+
+    def test_changed_collector_epoch_invalidates_valid_ttl_entry(self) -> None:
+        realtime._record_deep_mirror_check(
+            self.database,
+            self.rooms,
+            epoch=("bot-start-1", "collector-start-1"),
+            now=100,
+        )
+
+        self.assertFalse(realtime._needs_deep_mirror_check(
+            self.database,
+            tuple(reversed(self.rooms)),
+            epoch=("bot-start-1", "collector-start-1"),
+            now=101,
+        ))
+        self.assertTrue(realtime._needs_deep_mirror_check(
+            self.database,
+            self.rooms,
+            epoch=("bot-start-2", "collector-start-2"),
+            now=101,
+        ))
+
+    def test_missing_restart_epoch_is_fail_closed(self) -> None:
+        # A full check without a durable epoch cannot safely establish a TTL;
+        # every subsequent batch must compare the source mirror again.
+        realtime._record_deep_mirror_check(
+            self.database,
+            self.rooms,
+            epoch=None,
+            now=100,
+        )
+        self.assertTrue(realtime._needs_deep_mirror_check(
+            self.database,
+            self.rooms,
+            epoch=None,
+            now=101,
+        ))
+
+        realtime._record_deep_mirror_check(
+            self.database,
+            self.rooms,
+            epoch=("bot-start-1",),
+            now=100,
+        )
+        self.assertTrue(realtime._needs_deep_mirror_check(
+            self.database,
+            self.rooms,
+            epoch=None,
+            now=101,
+        ))
+
+
+class RealtimeEventTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.connection = sqlite3.connect(":memory:")
+        self.connection.row_factory = sqlite3.Row
+        self.connection.executescript(
+            """
+            create table messages (
+                room_username text, message_key text, created_at integer,
+                local_type integer, content text, raw_content text
+            );
+            create table recall_events (
+                room_username text, matched_message_key text,
+                occurred_at integer
+            );
+            """
+        )
+
+    def tearDown(self) -> None:
+        self.connection.close()
+
+    def test_realtime_publish_keeps_synchronous_reconcile(self) -> None:
+        class SeasonStub:
+            name = "S3"
+
+        def publish_points(args, *, day_result_callback, leaderboard_result_callback):
+            self.assertTrue(args.local_authoritative)
+            self.assertFalse(hasattr(args, "skip_reconcile"))
+            day_result_callback(date(2026, 9, 9), [])
+            leaderboard_result_callback(SeasonStub(), {})
+            return {"season": "S3"}
+
+        def publish_captains(_args, *, precomputed_day_results, reconcile):
+            self.assertEqual(precomputed_day_results, [])
+            self.assertFalse(reconcile)
+            return {"ok": True}
+
+        with mock.patch(
+            "wechat_group_stats.realtime.online_points.run", side_effect=publish_points,
+        ), mock.patch(
+            "wechat_group_stats.realtime.online_points._load_captain_config",
+            return_value=("https://example.invalid/captains", Path("captains.xlsx")),
+        ), mock.patch(
+            "wechat_group_stats.realtime.captain_points.run", side_effect=publish_captains,
+        ), mock.patch(
+            "wechat_group_stats.realtime.write_day_snapshot",
+            return_value=(Path("snapshot.json"), {"input_digest": "test"}),
+        ):
+            result, captains, _, _, _, _ = publish_day(
+                "2026-09-09",
+                trust=True,
+                online_config=Path("online.json"),
+                database=Path("messages.db"),
+                realtime_url="https://example.invalid/points",
+                realtime_output=Path("points.xlsx"),
+            )
+        self.assertEqual(result, {"season": "S3"})
+        self.assertEqual(captains, {"ok": True})
+
+    def test_poll_detects_score_and_its_later_recall_and_advances_all_rows(self) -> None:
+        score = "第一名:甲\n第二名:乙\n第三名:丙\n第四名:丁\n@萌友小鹿机器人"
+        self.connection.executemany(
+            "insert into messages values (?, ?, ?, ?, ?, ?)",
+            [
+                (ROOM, "ordinary", 100, 1, "闲聊", "闲聊"),
+                (ROOM, "score", 200, 1, score, score),
+                ("other@chatroom", "other", 300, 1, score, score),
+            ],
+        )
+        state = _new_state()
+
+        events, message_cursor, recall_cursor = read_new_events(
+            self.connection, state, [ROOM]
+        )
+
+        self.assertEqual([(item.kind, item.message_key) for item in events], [("message", "score")])
+        self.assertEqual(message_cursor, 3)
+        self.assertEqual(recall_cursor, 0)
+
+        state["message_rowid"] = message_cursor
+        self.connection.execute(
+            "insert into recall_events values (?, ?, ?)", (ROOM, "score", 400)
+        )
+        events, message_cursor, recall_cursor = read_new_events(
+            self.connection, state, [ROOM]
+        )
+        self.assertEqual([(item.kind, item.message_key) for item in events], [("recall", "score")])
+        self.assertEqual(message_cursor, 3)
+        self.assertEqual(recall_cursor, 1)
+
+    def test_score_and_recall_events_mention_only_an_unambiguous_explicit_sender(self) -> None:
+        self.connection.executescript(
+            """
+            alter table messages add column sender_username text not null default '';
+            alter table messages add column sender_room_nickname text not null default '';
+            alter table messages add column sender_room_nickname_is_explicit integer not null default 0;
+            alter table messages add column is_self_sent integer not null default 0;
+            create table group_members (
+                room_username text not null,
+                member_username text not null,
+                room_nickname text not null,
+                active integer not null
+            );
+            """
+        )
+        score = "第一名:甲\n第二名:乙\n第三名:丙\n第四名:丁\n@萌友小鹿机器人"
+        self.connection.execute(
+            """
+            insert into messages (
+                room_username, message_key, created_at, local_type, content, raw_content,
+                sender_username, sender_room_nickname,
+                sender_room_nickname_is_explicit, is_self_sent
+            ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (ROOM, "unique", 200, 1, score, score, "wxid-unique", "报分者", 1, 0),
+        )
+        self.connection.execute(
+            "insert into group_members values (?, ?, ?, 1)",
+            (ROOM, "wxid-unique", "报分者"),
+        )
+
+        # A new score report needs the same guarded sender lookup as a
+        # subsequent recall.  It must only return a native @ target when the
+        # room nickname maps to this one active sender.
+        events, message_cursor, _ = read_new_events(
+            self.connection, _new_state(), [ROOM],
+        )
+        self.assertEqual([(event.kind, event.message_key) for event in events], [
+            ("message", "unique"),
+        ])
+        self.assertEqual(message_cursor, 1)
+        self.assertEqual(events[0].sender_mention_name, "报分者")
+
+        self.connection.execute(
+            "insert into recall_events values (?, ?, ?)", (ROOM, "unique", 400)
+        )
+
+        events, _, recall_cursor = read_new_events(
+            self.connection, _new_state(message_rowid=1), [ROOM],
+        )
+
+        self.assertEqual(recall_cursor, 1)
+        self.assertEqual(events[0].sender_mention_name, "报分者")
+
+        self.connection.execute(
+            """
+            insert into messages (
+                room_username, message_key, created_at, local_type, content, raw_content,
+                sender_username, sender_room_nickname,
+                sender_room_nickname_is_explicit, is_self_sent
+            ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (ROOM, "duplicate", 300, 1, score, score, "wxid-first", "同名", 1, 0),
+        )
+        self.connection.executemany(
+            "insert into group_members values (?, ?, ?, 1)",
+            [(ROOM, "wxid-first", "同名"), (ROOM, "wxid-second", "同名")],
+        )
+        self.connection.execute(
+            "insert into recall_events values (?, ?, ?)", (ROOM, "duplicate", 500)
+        )
+        events, _, recall_cursor = read_new_events(
+            self.connection,
+            _new_state(message_rowid=2, recall_rowid=1),
+            [ROOM],
+        )
+        self.assertEqual(recall_cursor, 2)
+        self.assertEqual(events[0].sender_mention_name, "")
+
+    def test_recall_is_detected_after_original_score_text_was_overwritten(self) -> None:
+        self.connection.execute(
+            "insert into messages values (?, ?, ?, ?, ?, ?)",
+            (ROOM, "score", 200, 1, "你撤回了一条消息", "你撤回了一条消息"),
+        )
+        self.connection.execute(
+            "insert into recall_events values (?, ?, ?)", (ROOM, "score", 400)
+        )
+        state = _new_state(message_rowid=1)
+        state["processed_messages"][_message_state_key(ROOM, "score")] = {
+            "status": "scored",
+        }
+        events, _, recall_cursor = read_new_events(self.connection, state, [ROOM])
+        self.assertEqual([(item.kind, item.message_key) for item in events], [("recall", "score")])
+        self.assertEqual(recall_cursor, 1)
+
+    def test_recall_is_detected_while_overwritten_score_is_still_pending(self) -> None:
+        self.connection.execute(
+            "insert into messages values (?, ?, ?, ?, ?, ?)",
+            (ROOM, "score", 200, 1, "你撤回了一条消息", "你撤回了一条消息"),
+        )
+        self.connection.execute(
+            "insert into recall_events values (?, ?, ?)", (ROOM, "score", 400)
+        )
+        state = _new_state(message_rowid=1)
+        state["pending"]["1970-01-01\0" + ROOM] = {
+            "day": "1970-01-01", "room_username": ROOM,
+            "due_at": 500,
+            "rooms": [ROOM],
+            "events": [{
+                "kind": "message", "room_username": ROOM,
+                "message_key": "score", "created_at": 200, "content": "",
+            }],
+            "attempts": 0,
+        }
+        events, _, _ = read_new_events(self.connection, state, [ROOM])
+        self.assertEqual([(item.kind, item.message_key) for item in events], [("recall", "score")])
+
+    def test_settle_window_restarts_for_later_same_day_score(self) -> None:
+        state = _new_state()
+        events = [
+            RealtimeEvent("message", ROOM, "one", 1788883200),
+            RealtimeEvent("message", ROOM, "two", 1788883260),
+        ]
+        enqueue_events(state, events[:1], now=1000, settle_seconds=90)
+        enqueue_events(state, events[1:], now=1030, settle_seconds=90)
+
+        batch = next(iter(state["pending"].values()))
+        self.assertEqual(batch["due_at"], 1120)
+        self.assertEqual({row["message_key"] for row in batch["events"]}, {"one", "two"})
+
+    def test_new_room_event_restarts_the_shared_daily_window(self) -> None:
+        state = _new_state()
+        first = RealtimeEvent("message", ROOM, "old", 1788883200)
+        enqueue_events(state, [first], now=950, settle_seconds=60)
+        old_key = next(iter(state["pending"]))
+        enqueue_events(
+            state,
+            [RealtimeEvent("message", "other@chatroom", "new", 1788883260)],
+            now=1030,
+            settle_seconds=60,
+        )
+        self.assertEqual(state["pending"][old_key]["due_at"], 1090)
+        new_batch = next(
+            batch for batch in state["pending"].values()
+            if batch["room_username"] == "other@chatroom"
+        )
+        self.assertEqual(new_batch["due_at"], 1090)
+
+    def test_load_state_migrates_legacy_day_wide_batch_without_dropping_events(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            state = _new_state()
+            state["schema_version"] = 1
+            state["pending"] = {
+                "1970-01-01": {
+                    "due_at": 500,
+                    "rooms": [ROOM, "other@chatroom"],
+                    "events": [
+                        asdict(RealtimeEvent("message", ROOM, "one", 100)),
+                        asdict(RealtimeEvent("recall", "other@chatroom", "two", 101)),
+                    ],
+                    "attempts": 2,
+                },
+            }
+            path.write_text(json.dumps(state), encoding="utf-8")
+            migrated = load_state(path)
+            persisted = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(migrated["schema_version"], 2)
+        self.assertEqual(persisted["schema_version"], 2)
+        self.assertEqual(len(migrated["pending"]), 2)
+        for batch in migrated["pending"].values():
+            self.assertEqual(batch["due_at"], 500)
+            self.assertEqual(batch["attempts"], 2)
+            self.assertEqual(len(batch["events"]), 1)
+
+    def test_state_contract_rejects_unknown_version(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            path.write_text(json.dumps({"schema_version": 99}), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                load_state(path)
+
+    def test_existing_state_persists_new_scheduled_announcement_checkpoint_map(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            state = _new_state()
+            state.pop("scheduled_announcements")
+            path.write_text(json.dumps(state), encoding="utf-8")
+            loaded = load_state(path)
+            persisted = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(loaded["scheduled_announcements"], {})
+        self.assertEqual(persisted["scheduled_announcements"], {})
+
+    def test_pinned_update_is_only_an_event_in_the_notice_room(self) -> None:
+        command = "@萌友小鹿机器人 更新公告\n新内容\nhttps://example.test"
+        self.connection.executemany(
+            "insert into messages values (?, ?, ?, ?, ?, ?)",
+            [
+                (ROOM, "not-authorized", 100, 1, command, command),
+                (NOTICE_ROOM, "authorized", 101, 1, command, command),
+            ],
+        )
+        events, message_cursor, _ = read_new_events(
+            self.connection,
+            _new_state(),
+            [ROOM],
+            command_room_username=NOTICE_ROOM,
+        )
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].kind, "update_pinned")
+        self.assertEqual(events[0].room_username, NOTICE_ROOM)
+        self.assertEqual(events[0].content, "新内容\nhttps://example.test")
+        self.assertEqual(message_cursor, 2)
+
+    def test_update_pinned_parser_requires_content_on_following_line(self) -> None:
+        self.assertEqual(
+            parse_pinned_update("@萌友小鹿机器人 更新公告\n第一行\n第二行"),
+            "第一行\n第二行",
+        )
+        # Keep the former wording as a hidden compatibility alias.
+        self.assertEqual(
+            parse_pinned_update("@萌友小鹿机器人 更新置頂\n第一行\n第二行"),
+            "第一行\n第二行",
+        )
+        self.assertIsNone(parse_pinned_update("@萌友小鹿机器人 更新公告 第一行"))
+
+    def test_update_pinned_preserves_circled_and_fullwidth_body_characters(self) -> None:
+        body = "① 今晚八排\n② 请勿迟到\nＡ组"
+        self.assertEqual(
+            parse_pinned_update(f"@萌友小鹿机器人\u2005更新公告\r\n{body}"),
+            body,
+        )
+
+    def test_event_reader_preserves_circled_pinned_body_before_nfkc(self) -> None:
+        body = "① 今晚八排\n② 请勿迟到\nＡ组"
+        command = f"@萌友小鹿机器人 更新公告\n{body}"
+        self.connection.execute(
+            "insert into messages values (?, ?, ?, ?, ?, ?)",
+            (NOTICE_ROOM, "circled", 101, 1, command, command),
+        )
+        events, _, _ = read_new_events(
+            self.connection, _new_state(), [], command_room_username=NOTICE_ROOM,
+        )
+        self.assertEqual([(event.kind, event.content) for event in events], [
+            ("update_pinned", body),
+        ])
+
+    def test_random_pool_update_parser_preserves_display_text(self) -> None:
+        command = "@萌友小鹿机器人 更新随机池 03\n① 第一条\nＡ组第二条"
+        self.assertEqual(
+            parse_random_pool_update(command),
+            ("03", ("① 第一条", "Ａ组第二条")),
+        )
+
+    def test_admin_commands_are_only_emitted_for_notice_room(self) -> None:
+        commands = [
+            (ROOM, "ordinary", "@萌友小鹿机器人 公告"),
+            (NOTICE_ROOM, "announcement", "@萌友小鹿机器人 公告"),
+            (NOTICE_ROOM, "catalog", "@萌友小鹿机器人 随机池"),
+            (NOTICE_ROOM, "update", "@萌友小鹿机器人 更新随机池 03\n新文案"),
+        ]
+        self.connection.executemany(
+            "insert into messages values (?, ?, 101, 1, ?, ?)",
+            [(room, key, content, content) for room, key, content in commands],
+        )
+        events, _, _ = read_new_events(
+            self.connection, _new_state(), [ROOM],
+            command_room_username=NOTICE_ROOM,
+        )
+        self.assertEqual(
+            [(event.kind, event.message_key) for event in events],
+            [
+                ("bot_announcement", "announcement"),
+                ("bot_random_pool", "catalog"),
+                ("update_random_pool", "update"),
+            ],
+        )
+
+    def test_day_snapshot_persists_contract_watermark_and_input_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "stats.db"
+            connection = sqlite3.connect(database)
+            connection.executescript(
+                """
+                create table messages (value text);
+                create table recall_events (value text);
+                create table collector_meta (key text primary key, value text);
+                insert into messages values ('one');
+                insert into recall_events values ('one');
+                insert into collector_meta values ('collector_heartbeat_at', '1234');
+                """
+            )
+            connection.close()
+            source = root / "aliases.csv"
+            source.write_text("header\n", encoding="utf-8")
+            result = {"analysis_schema_version": 2, "room_username": ROOM}
+            with mock.patch(
+                "wechat_group_stats.realtime.assert_analysis_contract",
+                side_effect=lambda value: value,
+            ), mock.patch(
+                "wechat_group_stats.realtime.scoring_input_paths",
+                return_value=(source,),
+            ):
+                path, payload = write_day_snapshot(
+                    "2026-09-09",
+                    [result],
+                    trust=True,
+                    database=database,
+                    directory=root / "snapshots",
+                )
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved, payload)
+        self.assertEqual(payload["input_watermark"]["message_rowid"], 1)
+        self.assertEqual(payload["input_watermark"]["recall_rowid"], 1)
+        self.assertEqual(payload["input_watermark"]["collector_heartbeat_at"], "1234")
+        self.assertEqual(payload["rooms"], [ROOM])
+        self.assertEqual(len(payload["input_digest"]), 64)
+
+
+class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
+    def test_message_config_uses_formal_delivery_after_cutover(self) -> None:
+        config = load_realtime_messages(
+            Path(__file__).resolve().parents[1] / "config/在线积分表.json",
+            pinned_override_path=None,
+        )
+        self.assertEqual(config["feedback_destination"], "source_and_notice")
+        self.assertEqual(config["scheduled_destination"], "managed_rooms")
+        self.assertEqual(config["scheduled_extra_rooms"], [{
+            "room_username": "43761658135@chatroom",
+            "display_name": "炉石萌友小酒馆3群|双打",
+            "bot_reply": "双打相关功能正在适配中，敬请期待",
+        }])
+        self.assertEqual(len(config["received_pool"]), 5)
+        self.assertEqual(len(config["completed_pool"]), 5)
+        self.assertEqual(len(config["recall_pool"]), 5)
+        self.assertEqual(len(config["scheduled"][0]["intro_pool"]), 5)
+        self.assertEqual(
+            config["scheduled"][0]["times"],
+            ["09:00", "12:00", "15:00", "18:00", "21:00", "22:00", "23:00"],
+        )
+
+    def test_scheduled_extra_rooms_are_validated_and_deduplicated(self) -> None:
+        source = Path(__file__).resolve().parents[1] / "config/在线积分表.json"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            payload = json.loads(source.read_text(encoding="utf-8"))
+            payload["realtime_messages"]["scheduled_extra_rooms"] *= 2
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            config = load_realtime_messages(path, pinned_override_path=None)
+            self.assertEqual(len(config["scheduled_extra_rooms"]), 1)
+
+            payload["realtime_messages"]["scheduled_extra_rooms"] = [{
+                "room_username": "not-a-chatroom",
+                "display_name": "双打3群",
+            }]
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "room_username"):
+                load_realtime_messages(path, pinned_override_path=None)
+
+    def test_pinned_update_only_replaces_the_scheduled_body(self) -> None:
+        source = Path(__file__).resolve().parents[1] / "config/在线积分表.json"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            override = Path(directory) / "override.json"
+            payload = json.loads(source.read_text(encoding="utf-8"))
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            updated = update_pinned_content(
+                path, "新的置顶内容", pinned_override_path=override
+            )
+            persisted = json.loads(path.read_text(encoding="utf-8"))
+            override_payload = json.loads(override.read_text(encoding="utf-8"))
+        self.assertEqual(updated["scheduled"][0]["content"], "新的置顶内容")
+        self.assertEqual(
+            persisted["realtime_messages"]["scheduled"][0]["times"],
+            ["09:00", "12:00", "15:00", "18:00", "21:00", "22:00", "23:00"],
+        )
+        self.assertEqual(override_payload["content"], "新的置顶内容")
+
+    def test_notice_room_can_read_exact_announcement_and_random_pool_tree(self) -> None:
+        source = Path(__file__).resolve().parents[1] / "config/在线积分表.json"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            payload = json.loads(source.read_text(encoding="utf-8"))
+            payload["realtime_messages"]["scheduled"][0]["content"] = (
+                "① 第一项\n② 第二项\nＡ组"
+            )
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            connection = sqlite3.connect(":memory:")
+            announcement = realtime.build_bot_response(
+                RealtimeEvent("bot_announcement", NOTICE_ROOM, "one", 1),
+                _new_state(),
+                connection,
+                command_room_username=NOTICE_ROOM,
+                online_config=path,
+                pinned_override_path=None,
+            )
+            tree = realtime.build_bot_response(
+                RealtimeEvent("bot_random_pool", NOTICE_ROOM, "two", 1),
+                _new_state(),
+                connection,
+                command_room_username=NOTICE_ROOM,
+                online_config=path,
+                pinned_override_path=None,
+            )
+            detail = realtime.build_bot_response(
+                RealtimeEvent("bot_random_pool", NOTICE_ROOM, "three", 1, content="16"),
+                _new_state(),
+                connection,
+                command_room_username=NOTICE_ROOM,
+                online_config=path,
+                pinned_override_path=None,
+            )
+            connection.close()
+        self.assertIn("① 第一项\n② 第二项\nＡ组", announcement)
+        self.assertIn("├─开车\n│  ├─01-发个车提示", tree)
+        self.assertIn("├─查询\n│  ├─04-查询开场", tree)
+        self.assertIn("├─夸我\n│  ├─09-夸我·常规", tree)
+        self.assertIn("└─公告\n   └─20-公告开场", tree)
+        self.assertIn("随机池 16-骂我（20条）", detail)
+
+    def test_cloud_name_appends_realtime_suffix_before_extension(self) -> None:
+        self.assertEqual(
+            _realtime_name("炉石萌友小酒馆【内战积分表】.xlsx"),
+            "炉石萌友小酒馆【内战积分表】（内测实时）.xlsx",
+        )
+
+    def test_ack_status_uses_car_and_recall_has_priority(self) -> None:
+        result = {
+            "room_username": ROOM,
+            "room_short_name": "2",
+            "car_table": [{
+                "car_column": "车01_09-09_20-30",
+                "scoring_status": "已记分",
+                "final_message": {"message_key": "score"},
+                "score_messages": [],
+            }],
+            "deduplicated_messages": [],
+            "rejected_messages": [],
+        }
+        ack = _room_acks(
+            [result], [RealtimeEvent("message", ROOM, "score", 1788966600)], "https://test"
+        )
+        self.assertIn("2群-车01_09-09_20-30：已记分", ack[0][1])
+        recall = _room_acks(
+            [result], [RealtimeEvent("recall", ROOM, "score", 1788966600)], "https://test"
+        )
+        self.assertIn("撤回已重新计算", recall[0][1])
+
+    async def test_ack_is_durable_before_actual_send(self) -> None:
+        calls = []
+
+        async def call(name, args):
+            calls.append((name, args))
+            if args["dry_run"]:
+                return {"status": "dry_run", "resolved": {"username": ROOM, "is_chatroom": True}}
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            state = _new_state()
+            result = await send_room_ack(ROOM, "已记分", state, path, call=call)
+            repeated = await send_room_ack(ROOM, "已记分", state, path, call=call)
+
+        self.assertEqual(result, "sent")
+        self.assertEqual(repeated, "already-attempted:sent")
+        self.assertEqual(sum(not args["dry_run"] for _, args in calls), 1)
+
+    async def test_mutable_room_suffix_requires_unique_prefix_preflight(self) -> None:
+        calls = []
+
+        async def call(name, args):
+            calls.append((name, args))
+            if name == "send_text_msg" and args.get("dry_run"):
+                return {
+                    "status": "dry_run",
+                    "resolved": {
+                        "username": ROOM,
+                        "is_chatroom": True,
+                        "display_name": "测试2群|旧值班",
+                    },
+                }
+            if name == "search_contacts":
+                return {"status": "ok", "contacts": [
+                    {"username": ROOM, "is_chatroom": True, "display_name": "测试2群|旧值班"},
+                    {"username": NOTICE_ROOM, "is_chatroom": True, "display_name": "测试2群|另一个"},
+                ]}
+            raise AssertionError("actual send must not occur after ambiguous preflight")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RuntimeError, "不唯一"):
+                await _send_text_attempt(
+                    ROOM, "测试", "ambiguous", _new_state(), Path(directory) / "state.json", call=call,
+                )
+        self.assertEqual([name for name, _args in calls], ["send_text_msg", "search_contacts"])
+
+    async def test_original_tavern_room_uses_unique_current_suffix_preflight(self) -> None:
+        calls = []
+
+        async def call(name, args):
+            calls.append((name, args))
+            if name == "send_text_msg" and args.get("dry_run"):
+                return {
+                    "status": "dry_run",
+                    "resolved": {
+                        "username": ROOM,
+                        "is_chatroom": True,
+                        "display_name": "炉石萌友小酒馆|小鹿机器人牛逼！",
+                    },
+                }
+            if name == "search_contacts":
+                self.assertEqual(args["query"], "小鹿机器人牛逼！")
+                return {"status": "ok", "contacts": [{
+                    "username": ROOM,
+                    "is_chatroom": True,
+                    "display_name": "炉石萌友小酒馆|小鹿机器人牛逼！",
+                }]}
+            if name == "send_text_msg":
+                return {"status": "executed", "completed": True, "result": {"ok": True}}
+            raise AssertionError(name)
+
+        with tempfile.TemporaryDirectory() as directory:
+            result = await _send_text_attempt(
+                ROOM, "测试", "original-tavern", _new_state(),
+                Path(directory) / "state.json", call=call,
+            )
+
+        self.assertEqual(result, "sent")
+        self.assertEqual([name for name, _args in calls], [
+            "send_text_msg", "search_contacts", "send_text_msg",
+        ])
+
+    def test_delivery_verifier_confirms_only_self_sent_expected_room(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        connection.execute(
+            """
+            create table messages (
+                room_username text, local_type integer, content text,
+                raw_content text, is_self_sent integer
+            )
+            """
+        )
+        text = "本车记录已经上传啦"
+        connection.execute(
+            "insert into messages values (?, 1, ?, ?, 1)", (ROOM, text, text)
+        )
+        state = _new_state()
+        state["feedback_attempts"]["expected"] = {"status": "sent", "attempted_at": 100}
+        state["feedback_delivery"]["expected"] = {
+            "status": "pending", "recipient": ROOM, "attempted_at": 100,
+            "message_rowid": 0, "text_digest": _feedback_text_digest(text),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            anomalies = verify_feedback_deliveries(
+                connection, state, Path(directory) / "state.json", now=130,
+            )
+        connection.close()
+        self.assertEqual(anomalies, [])
+        self.assertEqual(state["feedback_delivery"]["expected"]["status"], "confirmed")
+        self.assertEqual(state["feedback_attempts"]["expected"]["status"], "sent")
+
+    def test_delivery_verifier_confirms_native_mention_form(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        connection.execute(
+            """
+            create table messages (
+                room_username text, local_type integer, content text,
+                raw_content text, is_self_sent integer
+            )
+            """
+        )
+        text = "发现撤回"
+        connection.execute(
+            "insert into messages values (?, 1, ?, ?, 1)",
+            (ROOM, f"@报分者\u2005{text}", ""),
+        )
+        state = _new_state()
+        state["feedback_attempts"]["mentioned"] = {"status": "sent", "attempted_at": 100}
+        state["feedback_delivery"]["mentioned"] = {
+            "status": "pending", "recipient": ROOM, "attempted_at": 100,
+            "message_rowid": 0, "text_digest": _feedback_text_digest(text),
+            "accepted_text_digests": sorted(_feedback_text_digests(text, "报分者")),
+            "at_user_name": "报分者",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            anomalies = verify_feedback_deliveries(
+                connection, state, Path(directory) / "state.json", now=130,
+            )
+        connection.close()
+        self.assertEqual(anomalies, [])
+        self.assertEqual(state["feedback_delivery"]["mentioned"]["status"], "confirmed")
+
+    def test_random_pool_never_repeats_the_previous_choice(self) -> None:
+        state = _new_state()
+        pool = ["第一句", "第二句", "第三句"]
+
+        first = _nonrepeating_pool_choice(pool, "same-seed", state, "received_pool")
+        second = _nonrepeating_pool_choice(pool, "same-seed", state, "received_pool")
+        third = _nonrepeating_pool_choice(pool, "same-seed", state, "received_pool")
+
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(second, third)
+        self.assertEqual(state["feedback_pool_choices"]["received_pool"], third)
+
+    def test_random_pool_can_grow_and_shrink_without_state_index_errors(self) -> None:
+        state = _new_state()
+        state["feedback_pool_choices"]["bot-help-intro"] = "旧第五条"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "random-pools.json"
+            update_random_pool("03", ["新一", "新二", "新三", "新四", "新五"], path=path)
+            grown = realtime._random_pool("03", ["默认"], overrides_path=path)
+            first = _nonrepeating_pool_choice(
+                grown, "same", state, "bot-help-intro",
+            )
+            update_random_pool("03", ["仅剩一条"], path=path)
+            shrunk = realtime._random_pool("03", ["默认"], overrides_path=path)
+            second = _nonrepeating_pool_choice(
+                shrunk, "same", state, "bot-help-intro",
+            )
+        self.assertIn(first, {"新一", "新二", "新三", "新四", "新五"})
+        self.assertEqual(second, "仅剩一条")
+
+    def test_random_pool_rejects_empty_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "1..50"):
+                update_random_pool("03", [], path=Path(directory) / "pools.json")
+
+    def test_delivery_verifier_marks_wrong_room_without_resend(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        connection.execute(
+            """
+            create table messages (
+                room_username text, local_type integer, content text,
+                raw_content text, is_self_sent integer
+            )
+            """
+        )
+        text = "本车记录已经上传啦"
+        connection.execute(
+            "insert into messages values (?, 1, ?, ?, 1)", (NOTICE_ROOM, text, text)
+        )
+        state = _new_state()
+        state["feedback_attempts"]["wrong"] = {"status": "sent", "attempted_at": 100}
+        state["feedback_delivery"]["wrong"] = {
+            "status": "pending", "recipient": ROOM, "attempted_at": 100,
+            "message_rowid": 0, "text_digest": _feedback_text_digest(text),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            anomalies = verify_feedback_deliveries(
+                connection, state, Path(directory) / "state.json", now=130,
+            )
+        connection.close()
+        self.assertEqual(state["feedback_delivery"]["wrong"]["status"], "misrouted")
+        self.assertEqual(state["feedback_attempts"]["wrong"]["status"], "misrouted")
+        self.assertEqual(len(anomalies), 1)
+        self.assertEqual(anomalies[0]["type"], "实时回复落点错误")
+
+    async def test_native_relay_uses_completed_ui_ack_instead_of_text_mirror(self) -> None:
+        calls = []
+
+        async def call(_name, args):
+            calls.append(dict(args))
+            if args.get("dry_run"):
+                return {
+                    "status": "dry_run",
+                    "resolved": {
+                        "username": ROOM,
+                        "is_chatroom": True,
+                        "display_name": "测试2群",
+                    },
+                }
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        connection.execute(
+            """
+            create table messages (
+                room_username text, local_type integer, content text,
+                raw_content text, is_self_sent integer
+            )
+            """
+        )
+        state = _new_state()
+        relay = "#接龙\n八排内战\n队长 玩家#1234\n\n1.玩家#1234"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            result = await _send_text_attempt(
+                ROOM, relay, "native-relay", state, path, call=call,
+            )
+            anomalies = verify_feedback_deliveries(
+                connection, state, path, now=int(state["feedback_delivery"]["native-relay"]["completed_at"]) + 100,
+                rpa_queue_empty=True,
+            )
+        connection.close()
+        self.assertEqual(result, "sent")
+        self.assertEqual(anomalies, [])
+        self.assertEqual(
+            state["feedback_delivery"]["native-relay"]["status"],
+            "confirmed_native",
+        )
+        self.assertEqual(state["feedback_delivery"]["native-relay"]["message_kind"], "原生接龙")
+
+    def test_unverified_text_waits_for_queue_then_returns_readable_one_retry(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        connection.execute(
+            """
+            create table messages (
+                room_username text, local_type integer, content text,
+                raw_content text, is_self_sent integer
+            )
+            """
+        )
+        state = _new_state()
+        state["feedback_attempts"]["missing"] = {"status": "sent", "attempted_at": 100}
+        state["feedback_delivery"]["missing"] = {
+            "status": "pending",
+            "recipient": ROOM,
+            "recipient_display": "测试2群",
+            "attempted_at": 100,
+            "completed_at": 105,
+            "message_rowid": 0,
+            "text_digest": _feedback_text_digest("查询结果：10分"),
+            "message": "查询结果：10分",
+            "message_preview": "查询结果：10分",
+            "retry_count": 0,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            waiting = verify_feedback_deliveries(
+                connection, state, path, now=145, rpa_queue_empty=False,
+            )
+            anomalies = verify_feedback_deliveries(
+                connection, state, path, now=150, rpa_queue_empty=True,
+            )
+        connection.close()
+        self.assertEqual(waiting, [])
+        self.assertEqual(len(anomalies), 1)
+        self.assertEqual(anomalies[0]["_retry"], "1")
+        self.assertIn("测试2群", anomalies[0]["location"])
+        self.assertIn("目标群：测试2群", anomalies[0]["detail"])
+        self.assertIn("消息内容：查询结果：10分", anomalies[0]["detail"])
+        self.assertIn("40 秒", anomalies[0]["detail"])
+        self.assertEqual(state["feedback_delivery"]["missing"]["status"], "retry_ready")
+
+    async def test_unverified_text_is_retried_only_once(self) -> None:
+        calls = []
+
+        async def call(_name, args):
+            calls.append(dict(args))
+            if args.get("dry_run"):
+                return {
+                    "status": "dry_run",
+                    "resolved": {
+                        "username": ROOM,
+                        "is_chatroom": True,
+                        "display_name": "测试2群",
+                    },
+                }
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        state = _new_state()
+        state["feedback_attempts"]["missing"] = {"status": "retry_ready", "attempted_at": 100}
+        state["feedback_delivery"]["missing"] = {
+            "status": "retry_ready",
+            "recipient": ROOM,
+            "recipient_display": "测试2群",
+            "attempted_at": 100,
+            "completed_at": 105,
+            "message": "查询结果：10分",
+            "message_preview": "查询结果：10分",
+            "at_user_name": "查询者",
+            "retry_count": 0,
+        }
+        anomaly = {"_retry": "1", "_delivery_key": "missing"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            first = await realtime._retry_unverified_feedback(
+                [anomaly], state, path, call=call,
+            )
+            second = await realtime._retry_unverified_feedback(
+                [anomaly], state, path, call=call,
+            )
+        actual = [row for row in calls if not row.get("dry_run")]
+        self.assertEqual(len(actual), 1)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(second, [])
+        self.assertEqual(state["feedback_delivery"]["missing"]["status"], "retried")
+        retry_key = state["feedback_delivery"]["missing"]["retry_attempt_key"]
+        self.assertEqual(state["feedback_delivery"][retry_key]["retry_count"], 1)
+
+    async def test_immediate_and_completion_feedback_use_configured_text(self) -> None:
+        sent = []
+
+        async def call(_name, args):
+            if args["dry_run"]:
+                return {
+                    "status": "dry_run",
+                    "resolved": {"username": args["recipient_name"], "is_chatroom": True},
+                }
+            sent.append(dict(args))
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        config = {
+            "feedback_destination": "preview_and_notice",
+            "received_pool": ["收到"],
+            "completed_pool": ["完成"],
+            "recall_pool": ["撤回"],
+        }
+        event = RealtimeEvent("message", ROOM, "score", 200)
+        room_rows = [RoomRow("测试群", "2", ROOM)]
+        notice = {
+            "recipient_type": "chatroom",
+            "recipient_name": "内幕群",
+            "recipient_username": NOTICE_ROOM,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            state = _new_state()
+            await send_immediate_feedback([event], config, room_rows, notice, state, path, call=call)
+            state["processed_messages"][_message_state_key(ROOM, "score")] = {
+                "status": "scored",
+                "updated_at": 300,
+                "captain": "队长#1234",
+                "participants": [{
+                    "battle_id": "玩家#5678", "points": 8, "average_points": 8, "rank": 1,
+                }],
+            }
+            await send_completion_feedback(
+                [event], config, room_rows, notice, state, path,
+                season="S3",
+                previous_leaderboards={"S3": {"玩家#5678": {
+                    "points": 2, "games": 1, "average_points": 2, "average_games": 1,
+                }}},
+                current_leaderboards={"S3": {"玩家#5678": {
+                    "points": 10, "games": 2, "average_points": 10, "average_games": 2,
+                }}},
+                call=call,
+            )
+        self.assertEqual(
+            (sent[0]["recipient_name"], sent[0]["message"]),
+            (NOTICE_ROOM, "【正式群发送预览：2群】\n收到"),
+        )
+        self.assertEqual(sent[1]["recipient_name"], NOTICE_ROOM)
+        self.assertTrue(sent[1]["message"].startswith("【正式群发送预览：2群】\n完成"))
+        self.assertIn("\n本次统计：\n队长：队长#1234\n", sent[1]["message"])
+        self.assertIn("积分(变化) 指挥官", sent[1]["message"])
+        self.assertNotIn("场均分", sent[1]["message"])
+        self.assertTrue(sent[1]["message"].endswith("10(+8)  玩家#5678"))
+        self.assertEqual(len(sent), 2)
+
+    async def test_batched_score_feedback_advances_totals_one_game_at_a_time(self) -> None:
+        sent = []
+
+        async def call(_name, args):
+            if args["dry_run"]:
+                return {
+                    "status": "dry_run",
+                    "resolved": {"username": args["recipient_name"], "is_chatroom": True},
+                }
+            sent.append(dict(args))
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        events = [
+            RealtimeEvent("message", NOTICE_ROOM, "third", 300),
+            RealtimeEvent("message", NOTICE_ROOM, "first", 100),
+            RealtimeEvent("message", NOTICE_ROOM, "second", 200),
+        ]
+        state = _new_state()
+        for key, points in (("first", 8), ("second", 5), ("third", 1)):
+            state["processed_messages"][_message_state_key(NOTICE_ROOM, key)] = {
+                "status": "scored",
+                "captain": "队长#1234",
+                "participants": [{
+                    "battle_id": "玩家#5678",
+                    "points": points,
+                    "average_points": points,
+                    "rank": 9 - points,
+                }],
+            }
+        config = {"feedback_destination": "source_and_notice", "completed_pool": ["完成"]}
+        notice = {
+            "recipient_type": "chatroom",
+            "recipient_name": "内幕群",
+            "recipient_username": NOTICE_ROOM,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            await send_completion_feedback(
+                events,
+                config,
+                [RoomRow("内幕群", "0", NOTICE_ROOM)],
+                notice,
+                state,
+                Path(directory) / "state.json",
+                season="S3",
+                previous_leaderboards={"S3": {"玩家#5678": {
+                    "points": 100, "games": 20,
+                    "average_points": 100, "average_games": 20,
+                }}},
+                current_leaderboards={"S3": {"玩家#5678": {
+                    "points": 114, "games": 23,
+                    "average_points": 114, "average_games": 23,
+                }}},
+                call=call,
+            )
+
+        self.assertEqual(len(sent), 3)
+        self.assertIn("108(+8)  玩家#5678", sent[0]["message"])
+        self.assertIn("113(+5)  玩家#5678", sent[1]["message"])
+        self.assertIn("114(+1)  玩家#5678", sent[2]["message"])
+        self.assertTrue(all("场均分" not in row["message"] for row in sent))
+
+    async def test_insider_score_skips_received_and_keeps_only_compact_completion(self) -> None:
+        sent = []
+
+        async def call(_name, args):
+            if args["dry_run"]:
+                return {
+                    "status": "dry_run",
+                    "resolved": {"username": args["recipient_name"], "is_chatroom": True},
+                }
+            sent.append(dict(args))
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        config = {
+            "feedback_destination": "source_and_notice",
+            "received_pool": ["收到"],
+            "completed_pool": ["完成"],
+        }
+        event = RealtimeEvent("message", NOTICE_ROOM, "insider-score", 200)
+        state = _new_state()
+        state["processed_messages"][_message_state_key(NOTICE_ROOM, "insider-score")] = {
+            "status": "scored",
+            "captain": "队长#1234",
+            "participants": [{
+                "battle_id": "玩家#5678", "points": 8, "average_points": 8, "rank": 1,
+            }],
+        }
+        notice = {
+            "recipient_type": "chatroom",
+            "recipient_name": "内幕群",
+            "recipient_username": NOTICE_ROOM,
+        }
+        room_rows = [RoomRow("内幕群", "内", NOTICE_ROOM)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            await send_immediate_feedback(
+                [event], config, room_rows, notice, state, path, call=call,
+            )
+            await send_completion_feedback(
+                [event], config, room_rows, notice, state, path,
+                season="S3",
+                previous_leaderboards={"S3": {}},
+                current_leaderboards={"S3": {"玩家#5678": {
+                    "points": 8, "games": 1, "average_points": 8, "average_games": 1,
+                }}},
+                call=call,
+            )
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["recipient_name"], NOTICE_ROOM)
+        self.assertNotIn("场均分", sent[0]["message"])
+        self.assertIn("积分(变化) 指挥官", sent[0]["message"])
+        self.assertNotIn("at_user_name", sent[0])
+
+    async def test_formal_delivery_has_no_preview_or_source_label(self) -> None:
+        sent = []
+
+        async def call(_name, args):
+            if args["dry_run"]:
+                return {
+                    "status": "dry_run",
+                    "resolved": {"username": args["recipient_name"], "is_chatroom": True},
+                }
+            sent.append(dict(args))
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        config = {
+            "feedback_destination": "source_and_notice",
+            "completed_pool": ["完成"],
+        }
+        event = RealtimeEvent(
+            "message", ROOM, "formal-score", 200,
+            sender_mention_name="报分者",
+        )
+        state = _new_state()
+        state["processed_messages"][_message_state_key(ROOM, "formal-score")] = {
+            "status": "scored",
+            "captain": "队长#1234",
+            "participants": [{
+                "battle_id": "玩家#5678", "points": 8, "average_points": 8, "rank": 1,
+            }],
+        }
+        notice = {
+            "recipient_type": "chatroom",
+            "recipient_name": "内幕群",
+            "recipient_username": NOTICE_ROOM,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            await send_completion_feedback(
+                [event], config, [RoomRow("测试群", "2", ROOM)], notice, state,
+                Path(directory) / "state.json",
+                season="S3",
+                previous_leaderboards={"S3": {}},
+                current_leaderboards={"S3": {"玩家#5678": {
+                    "points": 8, "games": 1, "average_points": 8, "average_games": 1,
+                }}},
+                call=call,
+            )
+        self.assertEqual(sent[0]["recipient_name"], ROOM)
+        self.assertFalse(sent[0]["message"].startswith("【"))
+        self.assertNotIn("场均分", sent[0]["message"])
+        self.assertNotIn("at_user_name", sent[0])
+        self.assertEqual(len(sent), 1)
+
+    async def test_immediate_report_and_recall_mention_source_sender(self) -> None:
+        sent = []
+
+        async def call(_name, args):
+            if args["dry_run"]:
+                return {
+                    "status": "dry_run",
+                    "resolved": {"username": args["recipient_name"], "is_chatroom": True},
+                }
+            sent.append(dict(args))
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        config = {
+            "feedback_destination": "source_and_notice",
+            "received_pool": ["收到"],
+            "completed_pool": ["完成"],
+            "recall_pool": ["发现撤回"],
+        }
+        report = RealtimeEvent(
+            "message", ROOM, "report", 199, sender_mention_name="报分者",
+        )
+        event = RealtimeEvent(
+            "recall", ROOM, "score", 200, sender_mention_name="撤回者",
+        )
+        state = _new_state()
+        notice = {
+            "recipient_type": "chatroom",
+            "recipient_name": "内幕群",
+            "recipient_username": NOTICE_ROOM,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            await send_immediate_feedback(
+                [report], config, [RoomRow("测试群", "2", ROOM)], notice,
+                state, state_path, call=call,
+            )
+            await send_immediate_feedback(
+                [event], config, [RoomRow("测试群", "2", ROOM)], notice,
+                state, state_path, call=call,
+            )
+            await send_completion_feedback(
+                [event], config, [RoomRow("测试群", "2", ROOM)], notice,
+                state, state_path,
+                season="S3",
+                previous_leaderboards={"S3": {}},
+                current_leaderboards={"S3": {}},
+                call=call,
+            )
+        self.assertEqual(
+            [(item["recipient_name"], item["message"]) for item in sent],
+            [
+                (ROOM, "收到"),
+                (ROOM, "发现撤回"),
+                (NOTICE_ROOM, "【2群有撤回】\n发现撤回"),
+            ],
+        )
+        self.assertEqual(sent[0]["at_user_name"], "报分者")
+        self.assertEqual(sent[1]["at_user_name"], "撤回者")
+        self.assertNotIn("at_user_name", sent[2])
+
+    async def test_scored_recall_returns_recalculated_correction(self) -> None:
+        sent = []
+
+        async def call(_name, args):
+            if args["dry_run"]:
+                return {
+                    "status": "dry_run",
+                    "resolved": {"username": args["recipient_name"], "is_chatroom": True},
+                }
+            sent.append(dict(args))
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        config = {"feedback_destination": "source_and_notice", "completed_pool": ["完成"]}
+        event = RealtimeEvent(
+            "recall", ROOM, "score", 200, sender_mention_name="撤回者",
+        )
+        state = _new_state()
+        prior = {_message_state_key(ROOM, "score"): {
+            "status": "scored",
+            "captain": "队长#1234",
+            "participants": [{
+                "battle_id": "玩家#5678", "points": 8, "average_points": 8, "rank": 1,
+            }],
+        }}
+        notice = {
+            "recipient_type": "chatroom",
+            "recipient_name": "内幕群",
+            "recipient_username": NOTICE_ROOM,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            await send_completion_feedback(
+                [event], config, [RoomRow("测试群", "2", ROOM)], notice, state,
+                Path(directory) / "state.json",
+                season="S3",
+                previous_leaderboards={"S3": {"玩家#5678": {
+                    "points": 18, "games": 3, "average_points": 18, "average_games": 3,
+                }}},
+                current_leaderboards={"S3": {"玩家#5678": {
+                    "points": 10, "games": 2, "average_points": 10, "average_games": 2,
+                }}},
+                prior_outcomes=prior,
+                call=call,
+            )
+        self.assertEqual(sent[0]["recipient_name"], ROOM)
+        self.assertTrue(sent[0]["message"].startswith("撤回后的积分和队长统计已经重新计算完成。"))
+        self.assertIn("10(-8)  玩家#5678", sent[0]["message"])
+        self.assertNotIn("at_user_name", sent[0])
+        self.assertEqual(len(sent), 1)
+
+    def test_recalled_rejection_is_not_an_anomaly(self) -> None:
+        results = [{
+            "room_username": ROOM,
+            "room_short_name": "4",
+            "car_table": [],
+            "valid_messages": [],
+            "pending_messages": [],
+            "rejected_messages": [{
+                "message_key": "score",
+                "reason": "message_invalid:recalled",
+            }],
+        }]
+        events = [
+            RealtimeEvent("message", ROOM, "score", 200),
+            RealtimeEvent("recall", ROOM, "score", 201),
+        ]
+        self.assertEqual(
+            _event_anomalies(results, events, datetime(2026, 9, 9).date()),
+            [],
+        )
+
+    def test_recalled_rejection_stays_out_of_mixed_event_anomalies(self) -> None:
+        results = [{
+            "room_username": ROOM,
+            "room_short_name": "4",
+            "car_table": [],
+            "valid_messages": [],
+            "pending_messages": [],
+            "rejected_messages": [
+                {"message_key": "recalled", "reason": "message_invalid:recalled"},
+                {"message_key": "broken", "reason": "entry_count:7"},
+            ],
+        }]
+        events = [
+            RealtimeEvent("recall", ROOM, "recalled", 200),
+            RealtimeEvent("message", ROOM, "broken", 201),
+        ]
+        anomalies = _event_anomalies(results, events, datetime(2026, 9, 9).date())
+        self.assertEqual(len(anomalies), 1)
+        self.assertIn("msg-broken", anomalies[0]["location"])
+        self.assertNotIn("recalled", str(anomalies))
+
+    def test_rejected_score_anomaly_uses_plain_reason_sender_and_source(self) -> None:
+        source = "八排内战车队 队长小明\n第一名：甲\n@萌友小鹿机器人"
+        results = [{
+            "room_username": ROOM,
+            "room_short_name": "4",
+            "car_table": [],
+            "valid_messages": [],
+            "pending_messages": [],
+            "rejected_messages": [{
+                "message_key": "broken",
+                "reason": "participant_count_not_8",
+                "details": [{"count": 7}],
+                "sender_room_nickname": "小明#1234",
+                "source_text": source,
+            }],
+        }]
+        anomalies = _event_anomalies(
+            results,
+            [RealtimeEvent("message", ROOM, "broken", 201)],
+            datetime(2026, 9, 9).date(),
+        )
+        self.assertEqual(len(anomalies), 1)
+        row = anomalies[0]
+        self.assertEqual(row["type"], "报分未形成车次")
+        self.assertIn("名单人数不是 8 人（当前识别到 7 人）", row["detail"])
+        self.assertIn("发送人（群昵称）：小明#1234", row["detail"])
+        self.assertIn(f"发送原文：{source}", row["detail"])
+        self.assertNotIn("participant_count_not_8", row["detail"])
+
+    def test_rejected_score_anomaly_truncates_untrusted_source(self) -> None:
+        source = "甲\x00" + "乙" * 300
+        results = [{
+            "room_username": ROOM,
+            "room_short_name": "4",
+            "car_table": [],
+            "valid_messages": [],
+            "pending_messages": [],
+            "rejected_messages": [{
+                "message_key": "broken",
+                "reason": "entry_count:7",
+                "sender_room_nickname": "小明",
+                "source_text": source,
+            }],
+        }]
+        anomaly = _event_anomalies(
+            results,
+            [RealtimeEvent("message", ROOM, "broken", 201)],
+            datetime(2026, 9, 9).date(),
+        )[0]
+        self.assertIn("名单人数不是 8 人（当前识别到 7 人）", anomaly["detail"])
+        self.assertNotIn("\x00", anomaly["detail"])
+        self.assertIn("…", anomaly["detail"])
+
+    def test_realtime_notice_keeps_three_original_texts_without_global_truncation(self) -> None:
+        anomalies = [
+            {
+                "type": "报分未形成车次",
+                "location": f"2026-09-09 / {index}群 / msg-{index}",
+                "detail": (
+                    "名单人数不是 8 人（当前识别到 7 人）\n"
+                    f"发送人（群昵称）：报分者{index}\n"
+                    f"发送原文：{'甲' * 260}"
+                ),
+            }
+            for index in range(1, 4)
+        ]
+        text = realtime._realtime_anomaly_text("2026-09-09", anomalies, 8)
+        self.assertLessEqual(len(text), 1800)
+        for row in anomalies:
+            self.assertIn(row["detail"], text)
+        self.assertNotIn("另有", text)
+        self.assertIn("本次发现：报分未形成车次 3", text)
+        self.assertIn("1. [报分未形成车次]", text)
+        self.assertIn("处理：请按消息 ID 或原文在对应群核对。", text)
+
+    def test_mixed_config_and_message_batch_does_not_replay_old_rejection(self) -> None:
+        results = [{
+            "room_username": ROOM,
+            "room_short_name": "2",
+            "car_table": [],
+            "valid_messages": [],
+            "pending_messages": [],
+            "rejected_messages": [
+                {"message_key": "old", "reason": "entry_count:7"},
+                {"message_key": "new", "reason": "entry_count:7"},
+            ],
+        }]
+
+        anomalies = _event_anomalies(
+            results,
+            [
+                RealtimeEvent("config", "", "digest", 200),
+                RealtimeEvent("message", ROOM, "new", 201),
+            ],
+            datetime(2026, 9, 9).date(),
+        )
+
+        self.assertEqual(len(anomalies), 1)
+        self.assertIn("msg-new", anomalies[0]["location"])
+
+    def test_realtime_failure_notice_uses_retry_guidance_not_message_search(self) -> None:
+        text = realtime._realtime_anomaly_text(
+            "2026-09-12",
+            [{
+                "type": "实时分析失败",
+                "location": "2026-09-12 / room@chatroom/msg-1",
+                "detail": "实时重算失败（KdocsError）",
+            }],
+            8,
+        )
+
+        self.assertIn("本次发现：实时分析失败 1", text)
+        self.assertIn("发布任务会自动重试", text)
+        self.assertNotIn("按消息 ID 或原文", text)
+
+    def test_config_only_reanalysis_does_not_resend_old_anomalies(self) -> None:
+        results = [{
+            "room_username": ROOM,
+            "room_short_name": "2",
+            "car_table": [],
+            "valid_messages": [],
+            "pending_messages": [],
+            "rejected_messages": [{"message_key": "old", "reason": "entry_count:7"}],
+        }]
+        self.assertEqual(
+            _event_anomalies(
+                results,
+                [RealtimeEvent("config", "", "digest", 200)],
+                datetime(2026, 9, 9).date(),
+            ),
+            [],
+        )
+
+    async def test_realtime_anomaly_sends_text_without_attachment(self) -> None:
+        anomalies = [{
+            "type": "待确认车",
+            "location": "2026-09-09 / 4群 / 4群-车01 / msg-1",
+            "detail": "本车有 1 人次未登记：选手8",
+        }]
+        state = _new_state()
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            with mock.patch(
+                "wechat_group_stats.realtime.notify_anomalies",
+                new=mock.AsyncMock(return_value="sent"),
+            ) as notify:
+                result = await _send_anomalies(
+                    "2026-09-09", anomalies, {"max_items": 8}, state, state_path,
+                )
+        self.assertEqual(result, "sent")
+        kwargs = notify.await_args.kwargs
+        self.assertNotIn("attachment", kwargs)
+        self.assertIn("本车有 1 人次未登记：选手8", kwargs["text_override"])
+        self.assertNotIn("输出文件", kwargs["text_override"])
+
+    def test_pending_car_anomaly_names_only_that_car_missing_players(self) -> None:
+        results = [{
+            "room_username": ROOM,
+            "room_short_name": "2",
+            "car_table": [{
+                "car_column": "车01_09-09_20-30",
+                "scoring_status": "待确认：选手8",
+                "pending_ids": ["选手8"],
+                "captain_id": "队长",
+                "captain_battle_id": "队长#1234",
+                "final_message": {"message_key": "score"},
+                "score_messages": [],
+            }],
+            "valid_messages": [],
+            "pending_messages": [],
+            "rejected_messages": [],
+        }]
+        anomalies = _event_anomalies(
+            results,
+            [RealtimeEvent("message", ROOM, "score", 200)],
+            datetime(2026, 9, 9).date(),
+        )
+        self.assertEqual(len(anomalies), 1)
+        self.assertIn("本车有 1 人次未登记：选手8", anomalies[0]["detail"])
+
+    def test_recall_feedback_distinguishes_unprocessed_and_scored(self) -> None:
+        event = RealtimeEvent("recall", ROOM, "score", 200)
+        state = _new_state()
+        self.assertEqual(_recall_template_key(event, state), "recall_before_scoring")
+        state["processed_messages"][_message_state_key(ROOM, "score")] = {
+            "status": "scored", "updated_at": 300,
+        }
+        self.assertEqual(_recall_template_key(event, state), "recall_after_scoring")
+
+    def test_recall_completion_shows_negative_car_delta(self) -> None:
+        event = RealtimeEvent("recall", ROOM, "score", 200)
+        state = _new_state()
+        state["processed_messages"][_message_state_key(ROOM, "score")] = {
+            "status": "scored",
+            "captain": "队长#1234",
+            "participants": [{
+                "battle_id": "玩家#5678", "points": 8, "average_points": 8, "rank": 1,
+            }],
+        }
+        text = completion_message(
+            event,
+            "完成",
+            state,
+            season="S3",
+            previous_leaderboards={"S3": {}},
+            current_leaderboards={"S3": {"玩家#5678": {
+                "points": 2, "games": 1, "average_points": 2, "average_games": 1,
+            }}},
+            include_average=False,
+        )
+        self.assertTrue(text.endswith("2(-8)  玩家#5678"))
+
+    def test_scheduled_message_is_due_once_inside_five_minute_window(self) -> None:
+        config = {"scheduled": [{
+            "id": "pinned_links", "times": ["12:00"], "intro_pool": ["提示"], "content": "公告",
+        }]}
+        state = _new_state()
+        now = datetime(2026, 9, 9, 12, 0, 3, tzinfo=ZoneInfo("Asia/Shanghai"))
+        due = due_scheduled_messages(now, config, state)
+        self.assertEqual(due, [("scheduled:2026-09-09:pinned_links:12:00", "提示\n公告")])
+        marker = __import__("hashlib").sha256(
+            b"marker\0scheduled:2026-09-09:pinned_links:12:00"
+        ).hexdigest()
+        state["feedback_classifications"][marker] = "sent"
+        self.assertEqual(due_scheduled_messages(now, config, state), [])
+
+    async def test_scheduled_announcement_waits_until_it_leaves_latest_thirty_messages(self) -> None:
+        """Extra announcement rooms stay separate from scoring room aliases."""
+        extra_room = "333333333@chatroom"
+        config = {
+            "scheduled_destination": "managed_rooms",
+            "scheduled_extra_rooms": [{
+                "room_username": extra_room, "display_name": "双打3群",
+            }],
+            "scheduled": [{
+                "id": "pinned_links", "times": ["12:00"],
+                "intro_pool": ["提示"], "content": "公告",
+            }],
+        }
+        notice = {
+            "recipient_type": "chatroom",
+            "recipient_name": "内幕群",
+            "recipient_username": NOTICE_ROOM,
+        }
+        sent: list[dict[str, object]] = []
+
+        async def call(_name, args):
+            if args["dry_run"]:
+                return {
+                    "status": "dry_run",
+                    "resolved": {"username": args["recipient_name"], "is_chatroom": True},
+                }
+            sent.append(dict(args))
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        first = datetime(2026, 9, 9, 12, 0, 3, tzinfo=ZoneInfo("Asia/Shanghai"))
+        second = first + timedelta(days=1)
+        third = second + timedelta(days=1)
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "group_stats.db"
+            writer = sqlite3.connect(database)
+            writer.execute(
+                """
+                create table messages (
+                    room_username text, created_at integer, is_valid integer,
+                    is_self_sent integer, sender_username text,
+                    local_type integer, content text, local_id integer default 0,
+                    server_id text default '', message_key text default ''
+                )
+                """
+            )
+            writer.commit()
+            writer.close()
+            state = _new_state()
+            state_path = Path(directory) / "state.json"
+            room_rows = [
+                RoomRow("积分2群", "2", ROOM),
+                RoomRow("内幕0群", "0", NOTICE_ROOM),
+            ]
+
+            # No successful-announcement checkpoint means the first due slot
+            # may send.  The checkpoint then survives service restarts.
+            with mock.patch(
+                "wechat_group_stats.realtime.time.time", return_value=int(first.timestamp()),
+            ):
+                await send_due_scheduled_messages(
+                    first, config, room_rows, notice, state, state_path,
+                    database=database, call=call,
+                )
+            self.assertEqual(
+                [item["recipient_name"] for item in sent], [ROOM, extra_room],
+            )
+            self.assertEqual(
+                set(state["scheduled_announcements"]),
+                {f"pinned_links\0{ROOM}", f"pinned_links\0{extra_room}"},
+            )
+            # A service restart retains the successful-send checkpoints.
+            state = load_state(state_path)
+
+            writer = sqlite3.connect(database)
+            baseline = int(first.timestamp())
+            # Twenty-eight ordinary messages plus one bot message leave the
+            # first announcement inside ROOM's latest 30.  Every message kind
+            # counts.  Historical backfill remains outside the window.  The
+            # extra room reaches exactly 30 and may send again.
+            writer.executemany(
+                "insert into messages (room_username, created_at, is_valid, is_self_sent, "
+                "sender_username, local_type, content, local_id, message_key) "
+                "values (?, ?, 1, 0, 'wxid-player', 1, '聊天', ?, ?)",
+                [(ROOM, baseline + index + 1, index + 1, f'room-{index}') for index in range(28)]
+                + [(ROOM, baseline - 3600, 1000 + index, f'old-{index}') for index in range(30)]
+                + [(extra_room, baseline + index + 1, 2000 + index, f'extra-{index}') for index in range(30)],
+            )
+            writer.execute(
+                "insert into messages (room_username, created_at, is_valid, is_self_sent, "
+                "sender_username, local_type, content, local_id, message_key) "
+                "values (?, ?, 1, 1, 'wxid-bot', 1, '机器人其他消息', 29, 'room-bot')",
+                (ROOM, baseline + 29),
+            )
+            # The collector can first mirror a self-send under ``local:<id>``
+            # and later under its server ID.  Both rows are one visible message.
+            writer.execute(
+                "insert into messages (room_username, created_at, is_valid, is_self_sent, "
+                "sender_username, local_type, content, local_id, server_id, message_key) "
+                "values (?, ?, 1, 1, 'wxid-bot', 1, '机器人其他消息', "
+                "29, '9988', '9988')",
+                (ROOM, baseline + 29),
+            )
+            writer.commit()
+            writer.close()
+            with mock.patch("wechat_group_stats.realtime.time.time", return_value=int(second.timestamp())):
+                await send_due_scheduled_messages(
+                    second, config, room_rows, notice, state, state_path,
+                    database=database, call=call,
+                )
+            self.assertEqual(
+                [item["recipient_name"] for item in sent], [ROOM, extra_room, extra_room],
+            )
+            self.assertEqual(
+                state["scheduled_announcements"][f"pinned_links\0{ROOM}"]["sent_at"],
+                baseline,
+            )
+            self.assertEqual(
+                state["scheduled_announcements"][f"pinned_links\0{extra_room}"]["sent_at"],
+                int(second.timestamp()),
+            )
+
+            writer = sqlite3.connect(database)
+            writer.execute(
+                "insert into messages (room_username, created_at, is_valid, is_self_sent, "
+                "sender_username, local_type, content, local_id, message_key) "
+                "values (?, ?, 1, 0, '', 10000, '第三十条', 30, 'room-system')",
+                (ROOM, baseline + 30),
+            )
+            writer.commit()
+            writer.close()
+            with mock.patch("wechat_group_stats.realtime.time.time", return_value=int(third.timestamp())):
+                await send_due_scheduled_messages(
+                    third, config, room_rows, notice, state, state_path,
+                    database=database, call=call,
+                )
+        self.assertEqual(
+            [item["recipient_name"] for item in sent],
+            [ROOM, extra_room, extra_room, ROOM],
+        )

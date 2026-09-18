@@ -1,0 +1,114 @@
+"""Unlock the existing GNOME Secret Service without launching another daemon."""
+from __future__ import annotations
+
+import os
+import re
+import socket
+import stat
+import struct
+import subprocess
+from pathlib import Path
+
+
+def _dbus(env: dict[str, str], path: str, method: str, *arguments: str,
+          destination: str = "org.freedesktop.secrets") -> str:
+    if destination == "org.freedesktop.secrets":
+        # Never auto-activate a second daemon during service startup/restart.
+        # Calling the unique bus owner also closes the check/use activation race.
+        owner = _dbus(env, "/org/freedesktop/DBus", "org.freedesktop.DBus.GetNameOwner",
+                      destination, destination="org.freedesktop.DBus")
+        match = re.fullmatch(r"\('(:[0-9]+\.[0-9]+)',\)", owner)
+        if not match:
+            raise RuntimeError("Cannot resolve existing Secret Service owner")
+        destination = match[1]
+    result = subprocess.run(
+        ["gdbus", "call", "--session", "--dest", destination,
+         "--object-path", path, "--method", method, *arguments],
+        env=env, capture_output=True, text=True, timeout=10,
+    )
+    if result.returncode:
+        # Never forward raw keychain output, even on failure.
+        raise RuntimeError("Secret Service unavailable; check wechat-points-keyring.service")
+    return result.stdout.strip()
+
+
+def keyring_unlocked(env: dict[str, str]) -> bool:
+    try:
+        alias = _dbus(env, "/org/freedesktop/secrets",
+                      "org.freedesktop.Secret.Service.ReadAlias", "login")
+        match = re.fullmatch(r"\(objectpath '(/org/freedesktop/secrets/collection/[A-Za-z0-9_]+)',\)", alias)
+        if not match:
+            return False  # '/' means the login collection has not been created yet.
+        state = _dbus(env, match[1], "org.freedesktop.DBus.Properties.Get",
+                      "org.freedesktop.Secret.Collection", "Locked")
+        return state == "(<false>,)"
+    except (OSError, subprocess.TimeoutExpired, RuntimeError):
+        return False
+
+
+def _receive(connection: socket.socket, size: int) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+        chunk = connection.recv(size - len(data))
+        if not chunk:
+            raise RuntimeError("Keyring control connection closed before replying")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _unlock_request(connection: socket.socket, password: str) -> None:
+    if not password or "\x00" in password:
+        raise ValueError("Keyring password must be nonempty and cannot contain NUL")
+    encoded = bytearray(password, "utf-8")
+    packet = bytearray()
+    try:
+        if len(encoded) > 8192:
+            raise ValueError("Keyring password is too long")
+        # GNOME gkd-control-client: credential byte, then big-endian size,
+        # UNLOCK opcode (1), and length-prefixed UTF-8 without a terminator.
+        # https://github.com/GNOME/gnome-keyring/blob/3.28.2/daemon/control/gkd-control-client.c
+        packet.extend(struct.pack("!III", 12 + len(encoded), 1, len(encoded)))
+        packet.extend(encoded)
+        connection.sendall(b"\x00")
+        connection.sendall(packet)
+        size = struct.unpack("!I", _receive(connection, 4))[0]
+        if size != 8:
+            raise RuntimeError("Invalid keyring control reply size")
+        result = struct.unpack("!I", _receive(connection, 4))[0]
+        if result == 1:
+            raise RuntimeError("Keyring rejected the password; use the password chosen on first use (not WPS password). Nothing was reset.")
+        if result != 0:
+            raise RuntimeError("Keyring service could not unlock the login collection; no credentials were reset")
+    finally:
+        encoded[:] = b"\x00" * len(encoded)
+        packet[:] = b"\x00" * len(packet)
+
+
+def unlock_login_keyring(env: dict[str, str], password: str) -> None:
+    """Send the password only to this user's already-running Secret Service."""
+    directory = Path(env["GNOME_KEYRING_CONTROL"])
+    control = directory / "control"
+    uid = os.getuid()
+    try:
+        parent = directory.lstat()
+        endpoint = control.lstat()
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != uid
+                or parent.st_mode & 0o077 or not stat.S_ISSOCK(endpoint.st_mode)
+                or endpoint.st_uid != uid):
+            raise RuntimeError("Unsafe keyring control path; refusing to send the password")
+        owner = _dbus(env, "/org/freedesktop/DBus",
+                      "org.freedesktop.DBus.GetConnectionUnixProcessID", "org.freedesktop.secrets",
+                      destination="org.freedesktop.DBus")
+        match = re.fullmatch(r"\(uint32 ([0-9]+),\)", owner)
+        if not match:
+            raise RuntimeError("Cannot verify Secret Service process; refusing to send the password")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(10)
+            connection.connect(str(control))
+            pid, peer_uid, _ = struct.unpack("3i", connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+            if peer_uid != uid or pid != int(match[1]):
+                raise RuntimeError("Conflicting keyring daemons; restart wechat-points-keyring.service before retrying")
+            _unlock_request(connection, password)
+    except OSError:
+        raise RuntimeError("Cannot reach keyring control service; check wechat-points-keyring.service") from None

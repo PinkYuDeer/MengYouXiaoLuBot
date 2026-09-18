@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wechat-group-stats-plugin"
-version = "0.2.0"
+version = "0.3.0"
 description = "Realtime room-nickname-aware message collector for WeChat-AI"
 requires-python = ">=3.12,<4"
 dependencies = []

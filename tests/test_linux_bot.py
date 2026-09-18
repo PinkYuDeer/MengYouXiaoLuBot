@@ -1,0 +1,1099 @@
+from pathlib import Path
+from types import SimpleNamespace
+import logging
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from wechat_group_stats.linux_bot import (
+    active_wechat_account_dir,
+    decode_config_cipher_keys,
+    extract_native_relay_title,
+    native_relay_message_factory_class,
+    native_message_sender_class,
+    native_ocr_processor_class,
+    native_send_text_handler_class,
+    native_scanner_class,
+    native_session_search_target,
+    native_session_uses_ui_remark,
+    native_session_title_matches,
+    native_window_manager_class,
+    parse_native_relay_template,
+    mention_unique_candidate_pixel_changed,
+    mention_unique_candidate_from_caret,
+    _UnknownMessageNoiseFilter,
+    single_mention_popup_from_diff,
+    image_difference_ratio,
+    _image_rgb_snapshot,
+    _snapshot_difference_ratio,
+)
+
+
+class _FakeImage:
+    def __init__(self, width, height, pixels=None):
+        self.size = (width, height)
+        self._pixels = pixels or [(255, 255, 255)] * (width * height)
+
+    def convert(self, _mode):
+        return self
+
+    def getdata(self):
+        return self._pixels
+
+    def load(self):
+        width, _height = self.size
+
+        class Pixels:
+            def __getitem__(_self, point):
+                x, y = point
+                return self._pixels[y * width + x]
+
+        return Pixels()
+
+    def with_rectangle(self, left, top, right, bottom, value=(215, 215, 215)):
+        width, height = self.size
+        pixels = list(self._pixels)
+        for y in range(max(0, top), min(height, bottom + 1)):
+            for x in range(max(0, left), min(width, right + 1)):
+                pixels[y * width + x] = value
+        return _FakeImage(width, height, pixels)
+
+
+class NativeMessageSenderTests(unittest.TestCase):
+    def test_one_pixel_proves_only_the_bottom_aligned_unique_candidate(self):
+        background = (250, 250, 250)
+        selected = (213, 213, 215)
+        self.assertTrue(mention_unique_candidate_pixel_changed(background, selected))
+        self.assertFalse(mention_unique_candidate_pixel_changed(background, background))
+        self.assertFalse(mention_unique_candidate_pixel_changed(background, (235, 210, 210)))
+
+    def test_caret_relative_probe_handles_horizontally_shifted_candidate_popup(self):
+        before = _FakeImage(220, 80)
+        unique = before.with_rectangle(10, 20, 150, 40, value=(213, 213, 215))
+        unique = unique.with_rectangle(20, 55, 80, 65, value=(20, 20, 20))
+        multiple = before.with_rectangle(10, 20, 150, 40, value=(238, 238, 240))
+        multiple = multiple.with_rectangle(20, 55, 42, 65, value=(20, 20, 20))
+        baseline = (before, [300, 1000, 220, 80], 1150)
+
+        matched, point, old, new = mention_unique_candidate_from_caret(
+            baseline,
+            (unique, [300, 1000, 220, 80], 1150),
+        )
+        self.assertTrue(matched)
+        self.assertEqual(point, (380, 1033))
+        self.assertEqual((old, new), ((255, 255, 255), (213, 213, 215)))
+
+        matched, point, old, new = mention_unique_candidate_from_caret(
+            baseline,
+            (multiple, [300, 1000, 220, 80], 1150),
+        )
+        self.assertFalse(matched)
+        self.assertEqual(point, (342, 1033))
+        self.assertEqual((old, new), ((255, 255, 255), (238, 238, 240)))
+
+    def test_crops_candidate_ocr_and_clicks_the_proven_row(self):
+        clicks = []
+
+        class Upstream:
+            logger = SimpleNamespace(info=lambda *args: None, warning=lambda *args: None)
+
+            def _mention_candidate_region(self, _send_button):
+                return [300, 900, 700, 500]
+
+            def _find_mention_candidate(self, _mention_name):
+                return ({
+                    "label": "测试玩家",
+                    "pixel_bbox": [40, 120, 140, 150],
+                    "mention_score": 2.0,
+                }, [300, 1160, 700, 240])
+
+        sender = native_message_sender_class(Upstream)()
+        self.assertEqual(sender._mention_candidate_region([0, 0, 0, 0]), [300, 1160, 700, 240])
+        mouse = SimpleNamespace(click=lambda x, y: clicks.append((x, y)))
+        with patch(
+            "wechat_group_stats.linux_bot._native_relay_modules",
+            return_value=(mouse, lambda _text: True),
+        ), patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(sender._select_mention_candidate_with_enter("测试玩家"))
+        self.assertEqual(clicks, [(390, 1295)])
+
+    def test_pixel_diff_accepts_exactly_one_compact_candidate_row(self):
+        before = _FakeImage(300, 160)
+        after = before.with_rectangle(12, 92, 165, 131)
+        self.assertTrue(single_mention_popup_from_diff(before, after))
+
+    def test_pixel_diff_rejects_multiple_rows_and_small_noise(self):
+        before = _FakeImage(300, 160)
+        multiple = before.with_rectangle(12, 52, 165, 131)
+        self.assertFalse(single_mention_popup_from_diff(before, multiple))
+        noise = before.with_rectangle(20, 115, 35, 126, value=(0, 0, 0))
+        self.assertFalse(single_mention_popup_from_diff(before, noise))
+
+    def test_image_difference_ratio_counts_material_pixel_changes(self):
+        before = _FakeImage(200, 100)
+        after = before.with_rectangle(0, 0, 99, 49)
+        self.assertAlmostEqual(image_difference_ratio(before, after), 0.25)
+
+    def test_room_reference_tolerates_translation_but_rejects_changed_glyph(self):
+        reference_image = _FakeImage(52, 28).with_rectangle(8, 7, 33, 20, value=(0, 0, 0))
+        translated = _FakeImage(52, 28).with_rectangle(10, 9, 35, 22, value=(0, 0, 0))
+        changed = translated.with_rectangle(37, 10, 40, 17, value=(0, 0, 0))
+        reference = _image_rgb_snapshot(reference_image)
+        self.assertEqual(_snapshot_difference_ratio(reference, translated), 0.0)
+        self.assertGreater(_snapshot_difference_ratio(reference, changed), 0.005)
+
+
+class NativeOCRProcessorTests(unittest.TestCase):
+    def test_small_ui_crop_uses_fast_detector_and_restores_engine_state(self):
+        observed = []
+
+        class Base:
+            def __init__(self):
+                self.use_remote = False
+                self.local_ocr = SimpleNamespace(
+                    use_cls=True,
+                    text_det=SimpleNamespace(limit_type="min"),
+                )
+
+            def process_image(self, image_path=None, image=None):
+                observed.append((self.local_ocr.text_det.limit_type, self.local_ocr.use_cls))
+                return [{"label": "群标题"}]
+
+        processor = native_ocr_processor_class(Base)()
+        image = SimpleNamespace(size=(707, 96))
+        self.assertEqual(processor.process_image(image=image), [{"label": "群标题"}])
+        self.assertEqual(observed, [("max", False)])
+        self.assertEqual(processor.local_ocr.text_det.limit_type, "min")
+        self.assertTrue(processor.local_ocr.use_cls)
+
+    def test_large_image_keeps_upstream_ocr_configuration(self):
+        observed = []
+
+        class Base:
+            def __init__(self):
+                self.use_remote = False
+                self.local_ocr = SimpleNamespace(
+                    use_cls=True,
+                    text_det=SimpleNamespace(limit_type="min"),
+                )
+
+            def process_image(self, image_path=None, image=None):
+                observed.append((self.local_ocr.text_det.limit_type, self.local_ocr.use_cls))
+                return []
+
+        processor = native_ocr_processor_class(Base)()
+        processor.process_image(image=SimpleNamespace(size=(1008, 1820)))
+        self.assertEqual(observed, [("min", True)])
+
+
+class NativeSqlCipherTests(unittest.TestCase):
+    def test_decodes_wechat_4113_config_cipher_payload(self):
+        from wechat_group_stats import linux_bot
+
+        key = bytes(range(32))
+        plaintext = b"prefix:x'" + key.hex().encode("ascii") + b"':suffix"
+        mask = linux_bot._CONFIG_CIPHER_XOR_MASK
+        encoded = bytes(value ^ mask[index % len(mask)] for index, value in enumerate(plaintext))
+        self.assertEqual(decode_config_cipher_keys(encoded), [key])
+
+    def test_rejects_config_cipher_noise(self):
+        self.assertEqual(decode_config_cipher_keys(b"not a cipher payload"), [])
+
+    def test_only_uninformative_upstream_unknown_type_log_is_filtered(self):
+        filter_ = _UnknownMessageNoiseFilter()
+        noisy = logging.LogRecord("test", logging.ERROR, "", 0,
+                                  "该消息类型: -1 未找到对应的工厂", (), None)
+        useful = logging.LogRecord("test", logging.ERROR, "", 0,
+                                   "数据库读取失败", (), None)
+        self.assertFalse(filter_.filter(noisy))
+        self.assertTrue(filter_.filter(useful))
+
+
+class NativeRelayTests(unittest.TestCase):
+    def test_extracts_incoming_4113_relay_title_from_prefixed_xml(self):
+        xml = (
+            "wxid_sender:\n<?xml version=\"1.0\"?>"
+            "<msg><appmsg><title>#接龙\n八排内战\n队长 玩家#1234\n\n"
+            "1. 玩家#1234\n2. 另一位#5678</title><type>53</type></appmsg></msg>"
+        )
+        self.assertEqual(
+            extract_native_relay_title(xml),
+            "#接龙\n八排内战\n队长 玩家#1234\n\n1. 玩家#1234\n2. 另一位#5678",
+        )
+        self.assertEqual(
+            extract_native_relay_title(xml.replace("<type>53</type>", "<type>5</type>")),
+            "",
+        )
+
+    def test_relay_factory_keeps_native_metadata_and_exposes_plain_roster(self):
+        class Base:
+            def create(self, message, user_info, db, contact, room):
+                return SimpleNamespace(local_type=message[2], content="old")
+
+        row = [None] * 18
+        row[2] = 227633266737
+        row[12] = "<msg><appmsg><title>#接龙\n1. 玩家#1234</title><type>53</type></appmsg></msg>"
+        row[15] = 0
+        message = native_relay_message_factory_class(Base)().create(
+            tuple(row), None, None, None, None
+        )
+        self.assertEqual(message.local_type, 227633266737)
+        self.assertEqual(message.content, "#接龙\n1. 玩家#1234")
+
+    def test_parses_only_the_generated_relay_shape(self):
+        self.assertEqual(
+            parse_native_relay_template(
+                "#接龙\n八排内战  今晚欢乐局\n队长 玩家#1234\n\n1.玩家#1234"
+            ),
+            ("#接龙\n八排内战  今晚欢乐局\n队长 玩家#1234", "玩家#1234"),
+        )
+        self.assertIsNone(parse_native_relay_template("#接龙\n没有第一位"))
+        self.assertIsNone(parse_native_relay_template("普通文本\n1.玩家#1234"))
+        self.assertIsNone(parse_native_relay_template("#接龙\n标题\n1.玩家#1234\n2.额外"))
+
+    def test_native_handler_fills_editor_and_never_plain_text_falls_back(self):
+        events = []
+
+        class Base:
+            def execute(self, action):
+                events.append(("plain", action.content))
+                return True
+
+            def _cleanup(self):
+                events.append(("cleanup",))
+
+        class WindowManager:
+            size_config = SimpleNamespace(width=1008, height=1820)
+            MSG_TOP_X = 301
+            MSG_TOP_Y = 52
+            MSG_WIDTH = 707
+            MSG_HEIGHT = 1408
+            TITLE_BAR_HEIGHT = 52
+            action_delay = 0
+
+            def switch_session(self, target):
+                events.append(("switch", target))
+                return True
+
+            def activate_input_box(self):
+                events.append(("activate",))
+                return True
+
+        class MessageSender:
+            def clear_input_box(self):
+                events.append(("clear",))
+
+        results = iter([
+            [{"pixel_bbox": [380, 1710, 520, 1770]}],
+            [{"pixel_bbox": [380, 1210, 490, 1250]}],
+            [],
+            [{"pixel_bbox": [380, 1710, 520, 1770]}],
+            [],
+        ])
+
+        class UIHelper:
+            def find_text_elements(self, **kwargs):
+                events.append(("find", kwargs["text"]))
+                return next(results)
+
+            def click_element(self, bbox):
+                events.append(("click", bbox))
+
+        mouse = SimpleNamespace(
+            click=lambda x, y: events.append(("field", x, y)),
+            hotkey=lambda *keys: events.append(("hotkey", *keys)),
+            press=lambda key: events.append(("press", key)),
+        )
+        handler = native_send_text_handler_class(Base)()
+        handler.window_manager = WindowManager()
+        handler.controller = SimpleNamespace(message_sender=MessageSender())
+        handler.ui_helper = UIHelper()
+        handler.logger = SimpleNamespace(info=lambda *args: None, error=lambda *args: None,
+                                         warning=lambda *args: None)
+        action = SimpleNamespace(
+            content="#接龙\n八排内战\n队长 玩家#1234\n\n1.玩家#1234",
+            target="测试群",
+            is_chatroom=True,
+            at_user_name=None,
+        )
+        xfce = SimpleNamespace(_xdotool=lambda *args: events.append(("xdotool", *args)))
+        with patch(
+            "wechat_group_stats.linux_bot._native_relay_modules",
+            return_value=(mouse, lambda value: events.append(("clipboard", value)) or True),
+        ), patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce), patch(
+            "wechat_group_stats.linux_bot.time.sleep"
+        ):
+            self.assertTrue(handler.execute(action))
+            self.assertTrue(handler.execute(action))
+
+        self.assertNotIn("plain", [event[0] for event in events])
+        self.assertIn(("clipboard", "#接龙\n八排内战\n队长 玩家#1234"), events)
+        self.assertIn(("clipboard", "玩家#1234"), events)
+        self.assertEqual([event for event in events if event[0] == "find"], [
+            ("find", "编辑接龙表格"),
+            ("find", "发起接龙"),
+            ("find", "发起接龙"),
+            ("find", "编辑接龙表格"),
+            ("find", "发起接龙"),
+        ])
+
+    def test_non_relay_text_keeps_upstream_handler(self):
+        class Base:
+            def execute(self, action):
+                return action.content == "普通回复"
+
+        handler = native_send_text_handler_class(Base)()
+        self.assertTrue(handler.execute(SimpleNamespace(content="普通回复")))
+
+
+class NativeRoomSearchTests(unittest.TestCase):
+    def test_normal_action_preflight_does_not_run_recovery_cleanup(self):
+        closed = []
+
+        class Window:
+            def __init__(self, title, window_id):
+                self.title = title
+                self.id = window_id
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+                debug=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.action_delay = 0
+
+            def _all_managed_windows(self):
+                return [
+                    Window("微信", "11"),
+                    Window("选择文件", "22"),
+                    Window("登录确认", "33"),
+                    Window("微信", "44"),
+                ]
+
+            def _window_geometry(self, window_id):
+                return {
+                    "11": {"width": 1008, "height": 1820},
+                    "44": {"width": 922, "height": 892},
+                }.get(window_id)
+
+            def ensure_action_ready(self, action=None):
+                return True
+
+        manager = native_window_manager_class(Upstream)()
+        xfce = SimpleNamespace(
+            _run=lambda *args: (
+                closed.append(args)
+                or SimpleNamespace(returncode=0, stderr="")
+            ),
+        )
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(manager.ensure_action_ready(SimpleNamespace(target="萌友0群")))
+
+        self.assertEqual(closed, [])
+
+    def test_reuses_recent_successful_same_room_without_second_preflight(self):
+        calls = []
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.window_id = "77"
+                self.window_aligned = True
+                self.actual_window_geometry = {}
+                self.last_window_state = "ready"
+
+            def _window_geometry(self, window_id):
+                calls.append(("geometry", window_id))
+                return {"x": 0, "y": 0, "width": 1008, "height": 1820}
+
+            def _geometry_matches_target(self, geom):
+                return geom["width"] == 1008 and geom["height"] == 1820
+
+            def ensure_action_ready(self, action=None):
+                calls.append(("slow-ready", getattr(action, "target", "")))
+                return True
+
+            def switch_session(self, target):
+                calls.append(("slow-switch", target))
+                return True
+
+        xfce = SimpleNamespace(
+            _run=lambda *args: calls.append(("run", *args)),
+            _xdotool=lambda *args: calls.append(("xdotool", *args)),
+        )
+        manager = native_window_manager_class(Upstream)()
+        manager.mark_session_action_success("测试群")
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce):
+            self.assertTrue(manager.ensure_action_ready(SimpleNamespace(target="测试群")))
+            self.assertTrue(manager.switch_session("测试群"))
+
+        self.assertNotIn(("slow-ready", "测试群"), calls)
+        self.assertNotIn(("slow-switch", "测试群"), calls)
+        self.assertIn(("geometry", "77"), calls)
+        self.assertNotIn(("xdotool", "key", "Escape"), calls)
+
+    def test_unverified_delivery_marker_triggers_one_cleanup(self):
+        calls = []
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+                debug=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.window_id = "77"
+                self.action_delay = 0
+
+            def _all_managed_windows(self):
+                return []
+
+            def _window_geometry(self, _window_id):
+                return {"x": 0, "y": 0, "width": 1008, "height": 1820}
+
+            def _geometry_matches_target(self, _geom):
+                return True
+
+            def ensure_action_ready(self, action=None):
+                calls.append(("slow-ready", getattr(action, "target", "")))
+                return True
+
+        xfce = SimpleNamespace(
+            _run=lambda *args: calls.append(("run", *args)),
+            _xdotool=lambda *args: calls.append(("xdotool", *args)),
+        )
+        manager = native_window_manager_class(Upstream)()
+        manager.mark_session_action_success("测试群")
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "recover"
+            marker.write_text("1", encoding="ascii")
+            with patch(
+                "wechat_group_stats.linux_bot._RPA_RECOVERY_REQUEST", marker
+            ), patch(
+                "wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce
+            ), patch("wechat_group_stats.linux_bot.time.sleep"):
+                self.assertTrue(manager.ensure_action_ready(SimpleNamespace(target="测试群")))
+
+            self.assertFalse(marker.exists())
+            self.assertIn(("xdotool", "key", "Escape"), calls)
+
+    def test_uses_stable_group_name_before_mutable_suffix(self):
+        self.assertEqual(
+            native_session_search_target("炉石萌友小酒馆2群| @联系吹雪"),
+            "萌友2群",
+        )
+        self.assertEqual(
+            native_session_search_target("炉石萌友小酒馆4群｜@萌友小鹿机器人"),
+            "萌友4群",
+        )
+        self.assertEqual(
+            native_session_search_target("萌友小酒馆0群-内幕群丨关注值班表"),
+            "萌友0群",
+        )
+        self.assertEqual(
+            native_session_search_target("炉石萌友小酒馆|小鹿机器人牛逼！"),
+            "小鹿机器人牛逼！",
+        )
+        self.assertTrue(native_session_uses_ui_remark("炉石萌友小酒馆6群|京津冀分群"))
+        self.assertFalse(native_session_uses_ui_remark("萌友小酒馆官方"))
+
+    def test_does_not_rewrite_non_group_contacts(self):
+        self.assertEqual(native_session_search_target("普通联系人|备注"), "普通联系人|备注")
+        self.assertEqual(native_session_search_target("萌友小酒馆官方"), "萌友小酒馆官方")
+
+    def test_ui_only_room_remark_uses_recent_session_path(self):
+        from wechat_group_stats.linux_bot import _uses_recent_session_fallback
+
+        self.assertTrue(_uses_recent_session_fallback("萌友0群"))
+        self.assertTrue(_uses_recent_session_fallback("萌友6群"))
+
+    def test_original_tavern_title_matches_by_current_unique_suffix(self):
+        self.assertTrue(native_session_title_matches(
+            "炉石萌友小酒馆|小鹿机器人牛逼！",
+            ["炉石萌友小酒馆", "小鹿机器人牛逼！(318)"],
+        ))
+        self.assertFalse(native_session_title_matches(
+            "炉石萌友小酒馆|小鹿机器人牛逼！",
+            ["萌友小酒馆官方"],
+        ))
+
+    def test_window_manager_switches_with_stable_name(self):
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+                debug=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.action_delay = 0
+                self.switch_contact_delay = 0
+                self.MSG_TOP_X = 300
+                self.MSG_WIDTH = 700
+                self.TITLE_BAR_HEIGHT = 70
+                self.SIDE_BAR_WIDTH = 60
+                self.SESSION_LIST_WIDTH = 240
+                self.size_config = SimpleNamespace(height=900)
+                self.last_switch_session = None
+                self.last_switch_session_time = None
+                self.current_session_name = ""
+                self.image_processor = SimpleNamespace(
+                    take_screenshot=lambda **kwargs: object(),
+                )
+                self.ocr_processor = SimpleNamespace(
+                    process_image=lambda **kwargs: [{"label": "炉石萌友小酒馆2群|新值班人"}],
+                )
+
+            def switch_session(self, target):
+                self.switched_to = target
+                return True
+
+        xfce = SimpleNamespace(_xdotool=lambda *args: None)
+        manager = native_window_manager_class(Upstream)()
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(manager.switch_session("炉石萌友小酒馆2群| @旧值班人"))
+        self.assertEqual(manager.current_session_name, "炉石萌友小酒馆2群| @旧值班人")
+        self.assertFalse(hasattr(manager, "switched_to"))
+
+    def test_exact_ui_remark_calibrates_then_uses_two_pixel_proofs(self):
+        calls = []
+        ocr_calls = []
+        search = _FakeImage(52, 15).with_rectangle(3, 2, 49, 13)
+        title = _FakeImage(48, 15).with_rectangle(2, 2, 45, 13)
+        screenshots = [
+            search,
+            search,
+            search,
+            title,
+            _FakeImage(730, 96),
+            search,
+            title,
+        ]
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+                debug=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.action_delay = 0
+                self.switch_contact_delay = 0
+                self.SIDE_BAR_WIDTH = 60
+                self.SESSION_LIST_WIDTH = 210
+                self.TITLE_BAR_HEIGHT = 75
+                self.MSG_TOP_X = 270
+                self.MSG_WIDTH = 730
+                self.size_config = SimpleNamespace(height=900)
+                self.last_switch_session = None
+                self.last_switch_session_time = None
+                self.current_session_name = ""
+                self.image_processor = SimpleNamespace(
+                    take_screenshot=lambda **kwargs: screenshots.pop(0),
+                )
+                self.ocr_processor = SimpleNamespace(
+                    process_image=lambda **kwargs: (
+                        ocr_calls.append(kwargs) or [{"label": "萌友2群（493）"}]
+                    ),
+                )
+
+        manager = native_window_manager_class(Upstream)()
+        xfce = SimpleNamespace(_xdotool=lambda *args: calls.append(args))
+        mouse = SimpleNamespace()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("wechat_group_stats.linux_bot._ROOM_ROUTE_REFERENCE_DIR",
+                      Path(directory)), \
+                patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce), \
+                patch("wechat_group_stats.linux_bot._native_relay_modules",
+                      return_value=(mouse, lambda value: value == "萌友2群")), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            # First route pays for exact OCR and records both references.
+            self.assertTrue(manager._switch_sidebar_search("萌友2群"))
+            self.assertEqual(len(ocr_calls), 1)
+            self.assertEqual(len(list(Path(directory).glob("*.rgbz"))), 2)
+            # The next route is proven by the search-row and title references;
+            # it must not invoke OCR again.
+            self.assertTrue(manager._switch_sidebar_search("萌友2群"))
+            self.assertEqual(len(ocr_calls), 1)
+
+        self.assertFalse(any("ctrl+f" in call for call in calls))
+        self.assertFalse(any("Escape" in call for call in calls))
+        self.assertTrue(any("ctrl+v" in call for call in calls))
+        self.assertTrue(any(call[:4] == ("mousemove", "--sync", "135", "55") for call in calls))
+        self.assertTrue(any(call[:4] == ("mousemove", "--sync", "153", "135") for call in calls))
+        self.assertEqual(manager.current_session_name, "萌友2群")
+
+    def test_original_tavern_scans_recent_sessions_before_unreliable_search(self):
+        clicks = []
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.action_delay = 0
+                self.switch_contact_delay = 0
+                self.SIDE_BAR_WIDTH = 60
+                self.SESSION_LIST_WIDTH = 210
+                self.TITLE_BAR_HEIGHT = 75
+                self.MSG_TOP_X = 270
+                self.MSG_WIDTH = 730
+                self.size_config = SimpleNamespace(height=900)
+                self.last_switch_session = None
+                self.last_switch_session_time = None
+                self.current_session_name = ""
+                self.image_processor = SimpleNamespace(
+                    take_screenshot=lambda **kwargs: object(),
+                )
+                self.ocr_processor = SimpleNamespace(
+                    process_image=lambda **kwargs: [{
+                        "label": (
+                            "炉石萌友小酒馆|鹿神牛逼！"
+                            if clicks
+                            else "炉石萌友小酒馆2群|今日值班"
+                        )
+                    }],
+                )
+
+            def switch_session(self, target):
+                raise AssertionError("global search should not run after a recent-row match")
+
+        def xdotool(*args):
+            if args and args[0] == "click":
+                clicks.append(args)
+
+        manager = native_window_manager_class(Upstream)()
+        xfce = SimpleNamespace(_xdotool=xdotool)
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(manager.switch_session("炉石萌友小酒馆|鹿神牛逼！"))
+
+        self.assertEqual(len(clicks), 1)
+        self.assertEqual(manager.current_session_name, "炉石萌友小酒馆|鹿神牛逼！")
+
+    def test_numbered_tavern_uses_unique_ui_remark_before_sidebar_scan(self):
+        clicks = []
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.action_delay = 0
+                self.switch_contact_delay = 0
+                self.SIDE_BAR_WIDTH = 60
+                self.SESSION_LIST_WIDTH = 210
+                self.TITLE_BAR_HEIGHT = 75
+                self.MSG_TOP_X = 270
+                self.MSG_WIDTH = 730
+                self.size_config = SimpleNamespace(height=900)
+                self.last_switch_session = None
+                self.last_switch_session_time = None
+                self.current_session_name = ""
+                self.image_processor = SimpleNamespace(
+                    take_screenshot=lambda **kwargs: object(),
+                )
+                self.ocr_processor = SimpleNamespace(
+                    process_image=lambda **kwargs: [{"label": "萌友1群(318)"}],
+                )
+
+            def switch_session(self, target):
+                self.switched_to = target
+                return True
+
+        manager = native_window_manager_class(Upstream)()
+        xfce = SimpleNamespace(
+            _xdotool=lambda *args: clicks.append(args) if args and args[0] == "click" else None,
+        )
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(manager.switch_session("炉石萌友小酒馆1群"))
+
+        self.assertEqual(len(clicks), 1)
+        self.assertFalse(hasattr(manager, "switched_to"))
+
+    def test_insider_room_uses_unique_ui_remark(self):
+        clicks = []
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.action_delay = 0
+                self.switch_contact_delay = 0
+                self.SIDE_BAR_WIDTH = 60
+                self.SESSION_LIST_WIDTH = 210
+                self.TITLE_BAR_HEIGHT = 75
+                self.MSG_TOP_X = 270
+                self.MSG_WIDTH = 730
+                self.size_config = SimpleNamespace(height=900)
+                self.last_switch_session = None
+                self.last_switch_session_time = None
+                self.current_session_name = ""
+                self.image_processor = SimpleNamespace(
+                    take_screenshot=lambda **kwargs: object(),
+                )
+                self.ocr_processor = SimpleNamespace(
+                    process_image=lambda **kwargs: [{"label": "萌友0群(46)"}],
+                )
+
+            def switch_session(self, target):
+                self.switched_to = target
+                return True
+
+        manager = native_window_manager_class(Upstream)()
+        xfce = SimpleNamespace(
+            _xdotool=lambda *args: clicks.append(args) if args and args[0] == "click" else None,
+        )
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(
+                manager.switch_session("萌友小酒馆0群-内幕群丨关注值班表")
+            )
+
+        self.assertEqual(len(clicks), 1)
+        self.assertFalse(hasattr(manager, "switched_to"))
+
+    def test_visible_sidebar_ocr_selects_one_verified_row_without_linear_scan(self):
+        clicks = []
+        screenshots = []
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.action_delay = 0
+                self.switch_contact_delay = 0
+                self.SIDE_BAR_WIDTH = 60
+                self.SESSION_LIST_WIDTH = 210
+                self.TITLE_BAR_HEIGHT = 75
+                self.MSG_TOP_X = 270
+                self.MSG_WIDTH = 730
+                self.size_config = SimpleNamespace(height=900)
+                self.last_switch_session = None
+                self.last_switch_session_time = None
+                self.current_session_name = ""
+                self.image_processor = SimpleNamespace(
+                    take_screenshot=lambda **kwargs: (
+                        screenshots.append(kwargs["region"]) or kwargs["region"]
+                    ),
+                )
+                self.ocr_processor = SimpleNamespace(
+                    process_image=lambda **kwargs: (
+                        [{
+                            "label": "萌友小酒馆0群-内幕群丨关注值班表（19）",
+                            "pixel_bbox": [20, 150, 190, 176],
+                        }]
+                        if kwargs["image"][2] == 210
+                        else ([{"label": "萌友4群（302）"}] if len(clicks) == 1 else
+                              [{"label": "萌友0群（19）"}])
+                    ),
+                )
+
+            def switch_session(self, target):
+                return False
+
+        def xdotool(*args):
+            if args and args[0] == "click":
+                clicks.append(args)
+
+        manager = native_window_manager_class(Upstream)()
+        xfce = SimpleNamespace(_xdotool=xdotool)
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(
+                manager.switch_session("萌友小酒馆0群-内幕群丨关注值班表")
+            )
+
+        self.assertEqual(len(clicks), 2)
+        self.assertEqual(screenshots[0], [270, 0, 730, 96])
+        self.assertEqual(screenshots[1], [60, 75, 210, 745])
+        self.assertEqual(manager.current_session_name, "萌友小酒馆0群-内幕群丨关注值班表")
+
+    def test_title_match_is_exact_enough_to_reject_a_similar_managed_group(self):
+        self.assertTrue(native_session_title_matches(
+            "炉石萌友小酒馆4群",
+            ["炉石萌友小酒馆4群|萌友杯专用群", "聊天信息"],
+        ))
+        self.assertTrue(native_session_title_matches(
+            "萌友小酒馆 萌友天津大聚首",
+            ["萌友小酒馆", "萌友天津大聚首(238)"],
+        ))
+        self.assertFalse(native_session_title_matches(
+            "炉石萌友小酒馆1群",
+            ["炉石萌友小酒馆4群|萌友杯专用群"],
+        ))
+        self.assertTrue(native_session_title_matches(
+            "萌友小酒馆0群-内幕群丨关注值班表",
+            ["×", "R口", "馆0群内草群羊注值班表（19）"],
+        ))
+        self.assertFalse(native_session_title_matches(
+            "萌友小酒馆0群-内幕群丨关注值班表",
+            ["萌友小酒馆10群-测试群（19）"],
+        ))
+
+    def test_window_manager_fails_closed_after_two_wrong_titles(self):
+        class Upstream:
+            logger = SimpleNamespace(info=lambda *args: None, error=lambda *args: None)
+
+            def __init__(self):
+                self.action_delay = 0
+                self.switch_contact_delay = 0
+                self.MSG_TOP_X = 300
+                self.MSG_WIDTH = 700
+                self.TITLE_BAR_HEIGHT = 70
+                self.last_switch_session = None
+                self.last_switch_session_time = None
+                self.current_session_name = ""
+                self.switch_count = 0
+                self.image_processor = SimpleNamespace(
+                    take_screenshot=lambda **kwargs: object(),
+                )
+                self.ocr_processor = SimpleNamespace(
+                    process_image=lambda **kwargs: [{"label": "炉石萌友小酒馆4群"}],
+                )
+
+            def switch_session(self, target):
+                self.switch_count += 1
+                return True
+
+        xfce = SimpleNamespace(_xdotool=lambda *args: None)
+        manager = native_window_manager_class(Upstream)()
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertFalse(manager.switch_session("炉石萌友小酒馆1群"))
+        self.assertEqual(manager.switch_count, 0)
+        self.assertEqual(manager.current_session_name, "")
+
+
+class NativeScannerTests(unittest.TestCase):
+    def test_skips_signed_offset_overflow_and_keeps_user_memory(self):
+        class Upstream:
+            def _readable_regions(self, pid):
+                return [(4096, 8192), (0xffffffffff600000, 0xffffffffff601000),
+                        (-1, 1), (10, 10), ((1 << 63) - 4096, 1 << 63)]
+        self.assertEqual(native_scanner_class(Upstream)()._readable_regions(1),
+                         [(4096, 8192), ((1 << 63) - 4096, 1 << 63)])
+
+    def test_does_not_scan_bot_shell_or_another_users_process(self):
+        class Upstream:
+            process_names = {'wechat', 'WeChatAppEx'}
+            def _wechat_pids(self):
+                return [1, 2, 3, 4]
+        def resolve(path, **kwargs):
+            return Path({1: '/opt/wechat/wechat', 2: '/opt/wechat-points/.venv/bin/python3',
+                         3: '/usr/bin/bash', 4: '/opt/wechat/wechat'}[int(path.parent.name)])
+        with patch.object(Path, 'stat', side_effect=lambda path=None: None) as stat, \
+                patch.object(Path, 'resolve', autospec=True, side_effect=resolve), \
+                patch.object(Path, 'read_text', return_value='wechat'), \
+                patch('wechat_group_stats.linux_bot.os.getuid', return_value=1000, create=True):
+            stat.side_effect = [SimpleNamespace(st_uid=1000), SimpleNamespace(st_uid=1000),
+                                SimpleNamespace(st_uid=1000), SimpleNamespace(st_uid=2000)]
+            self.assertEqual(native_scanner_class(Upstream)()._wechat_pids(), [1])
+
+    def test_current_wechat_open_files_select_active_account(self):
+        accounts = [
+            SimpleNamespace(account_dir=Path("/data/old")),
+            SimpleNamespace(account_dir=Path("/data/current")),
+        ]
+        proc_root = Path("/proc-test")
+
+        def iterdir(path):
+            text = str(path)
+            if text == str(proc_root):
+                return iter([proc_root / "101", proc_root / "self"])
+            if text == str(proc_root / "101" / "fd"):
+                return iter([
+                    proc_root / "101" / "fd" / "1",
+                    proc_root / "101" / "fd" / "2",
+                    proc_root / "101" / "fd" / "3",
+                ])
+            return iter([])
+
+        def resolve(path, **kwargs):
+            text = str(path)
+            if path.name == "exe":
+                return Path("/opt/wechat/wechat")
+            return {
+                "1": Path("/data/current/db_storage/contact/contact.db"),
+                "2": Path("/data/current/db_storage/message/message_0.db"),
+                "3": Path("/data/old/db_storage/contact/contact.db"),
+            }[path.name]
+
+        with patch.object(Path, "iterdir", autospec=True, side_effect=iterdir), \
+                patch.object(Path, "resolve", autospec=True, side_effect=resolve), \
+                patch.object(Path, "stat", autospec=True,
+                             return_value=SimpleNamespace(st_uid=1000)), \
+                patch("wechat_group_stats.linux_bot.os.getuid", return_value=1000, create=True):
+            selected = active_wechat_account_dir(accounts, proc_root=proc_root)
+
+        self.assertEqual(selected, Path("/data/current"))
+
+
+class NativeSnapshotTests(unittest.TestCase):
+    def test_type_filtered_native_history_query_is_ordered_and_bounded(self):
+        import sqlite3, tempfile, threading
+        from wechat_group_stats.linux_bot import native_database_service_class
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "message.db"
+            connection = sqlite3.connect(path)
+            columns = [
+                "local_id", "server_id", "local_type", "sort_seq", "real_sender_id",
+                "create_time", "status", "upload_status", "download_status", "server_seq",
+                "origin_source", "source", "message_content", "compress_content",
+                "packed_info_data", "WCDB_CT_message_content", "WCDB_CT_source",
+            ]
+            connection.execute(
+                "create table messages (" + ",".join(f'\"{column}\"' for column in columns) + ")"
+            )
+            for local_id, local_type, created in ((1, 1, 100), (2, 227633266737, 200),
+                                                   (3, 227633266737, 300)):
+                values = [local_id, local_id, local_type, created, 0, created] + [0] * 11
+                connection.execute(
+                    "insert into messages values (" + ",".join("?" for _ in values) + ")",
+                    values,
+                )
+            connection.commit()
+
+            class Upstream:
+                def __init__(self, user_info):
+                    self._configured_user_account = ""
+                    self._lock = threading.RLock()
+
+                def get_db_path_by_username(self, username): return [path]
+                def _table_for_username(self, db_path, username): return "messages"
+                def _message_column_sql(self): return ",".join(f'\"{column}\"' for column in columns)
+                def _q(self, value): return f'\"{value}\"'
+                def _normalize_message_row(self, row, db_path): return tuple(row) + (str(db_path),)
+
+            reader = native_database_service_class(Upstream)(SimpleNamespace(account=""))
+            # The adapter intentionally owns execute_query; isolate this test
+            # to the type-filter query builder with a live SQLite fixture.
+            reader.execute_query = lambda db_path, query, params=(): list(
+                connection.execute(query, params).fetchall()
+            )
+            rows = reader.get_messages_by_username_types(
+                "room", (227633266737,), start_timestamp=150, order="desc", limit=1
+            )
+            self.assertEqual([row[0] for row in rows], [3])
+            self.assertEqual(rows[0][17], str(path))
+            connection.close()
+
+    def test_each_poll_reopens_only_message_connections_and_preserves_cursor(self):
+        import sqlite3, tempfile, threading, time
+        from wechat_group_stats.linux_bot import native_database_service_class
+        with tempfile.TemporaryDirectory() as directory:
+            message_dir=Path(directory)/'message';message_dir.mkdir()
+            path=message_dir/'message_0.db'
+            contact_path=Path(directory)/'contact.db'
+            writer=sqlite3.connect(path)
+            writer.execute('pragma journal_mode=wal')
+            writer.execute('create table messages(local_id integer)')
+            writer.execute('insert into messages values (1)');writer.commit()
+            contact_writer=sqlite3.connect(contact_path)
+            contact_writer.execute('create table contacts(local_id integer)')
+            contact_writer.execute('insert into contacts values (1)');contact_writer.commit()
+            class Upstream:
+                def __init__(self,user_info):
+                    self._driver=sqlite3;self._connections={};self._keys={path:'00',contact_path:'00'}
+                    self._lock=threading.RLock();self._table_sequences={path:1}
+                def _drop_connection(self,path):
+                    self._connections.pop(path).close()
+                def _is_recoverable_database_error(self,error): return False
+                def get_status(self): return {'available':True}
+                def _message_tables(self): return [(path,'messages','room')]
+                def check_new_messages(self):
+                    rows=self.execute_query(path,'select local_id from messages where local_id>?',
+                                            (self._table_sequences[path],))
+                    if rows:self._table_sequences[path]=max(r[0] for r in rows)
+                    return rows
+            reader=native_database_service_class(Upstream)(SimpleNamespace(account=''))
+            self.assertEqual(reader.check_new_messages(),[])
+            self.assertIsNone(reader._connections[path].isolation_level)
+            self.assertEqual(reader.execute_query(contact_path,'select * from contacts'),[(1,)])
+            contact_connection=reader._connections[contact_path]
+            first_message_connection=reader._connections[path]
+            writer.execute('insert into messages values (2)');writer.commit()
+            self.assertEqual(reader.check_new_messages(),[(2,)])
+            self.assertIsNot(first_message_connection,reader._connections[path])
+            self.assertIs(contact_connection,reader._connections[contact_path])
+            second_message_connection=reader._connections[path]
+            writer.execute('insert into messages values (3)');writer.commit()
+            self.assertEqual(reader.check_new_messages(),[(3,)])
+            self.assertIsNot(second_message_connection,reader._connections[path])
+            self.assertEqual(reader._table_sequences[path],3)
+            self.assertGreater(reader.get_status()['last_message_poll_at'],0)
+            self.assertEqual(reader.get_status()['message_connection_reopens'],2)
+            reader._drop_connection(path);reader._drop_connection(contact_path)
+            writer.close();contact_writer.close()
+
+    def test_score_roster_refresh_reopens_only_contact_database(self):
+        import sqlite3, tempfile, threading
+        from wechat_group_stats.linux_bot import native_database_service_class
+        with tempfile.TemporaryDirectory() as directory:
+            contact_path = Path(directory) / "contact.db"
+            writer = sqlite3.connect(contact_path)
+            writer.execute("create table contacts(local_id integer)")
+            writer.execute("insert into contacts values (1)")
+            writer.commit()
+
+            class Upstream:
+                def __init__(self, user_info):
+                    self._driver = sqlite3
+                    self._connections = {}
+                    self._keys = {contact_path: "00"}
+                    self._lock = threading.RLock()
+
+                def _db(self, relative_path):
+                    return contact_path if relative_path == "contact/contact.db" else None
+
+                def _drop_connection(self, path):
+                    self._connections.pop(path).close()
+
+                def get_status(self):
+                    return {"available": True}
+
+            reader = native_database_service_class(Upstream)(SimpleNamespace(account=""))
+            self.assertEqual(reader.execute_query(contact_path, "select * from contacts"), [(1,)])
+            original_connection = reader._connections[contact_path]
+            self.assertTrue(reader.refresh_contact_snapshot())
+            self.assertNotIn(contact_path, reader._connections)
+            self.assertEqual(reader.get_status()["contact_connection_reopens"], 1)
+            self.assertEqual(reader.execute_query(contact_path, "select * from contacts"), [(1,)])
+            self.assertIsNot(original_connection, reader._connections[contact_path])
+            reader._drop_connection(contact_path)
+            writer.close()
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "id": "linux-wechat-4.1.13.9-x86_64",
+  "version": "4.1.13.9",
+  "agent": "../agent.js",
+  "target": {
+    "process_names": ["wechat"],
+    "module_path": "/opt/wechat/wechat",
+    "build_id": "d16278a416e000526fd22aec59973e54f91291e4"
+  },
+  "hook": {
+    "rva": "0x61c1955",
+    "register": "rdx",
+    "expectedBytes": "44 8b 72 14",
+    "maxErrors": 100
+  },
+  "layout": {
+    "msgType": "0x14",
+    "msgId": "0x50",
+    "from": null,
+    "to": null,
+    "content": null,
+    "timestamp": null,
+    "wrapperInner": "0x08",
+    "stringLength": "0x08",
+    "stringData": "0x10",
+    "maxStringBytes": 65536
+  }
+}
