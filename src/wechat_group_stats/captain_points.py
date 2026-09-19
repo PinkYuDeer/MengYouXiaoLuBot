@@ -415,7 +415,7 @@ def run(
     configured_url, configured_output = _load_config(args.online_config)
     url = str(args.url or configured_url).strip()
     output = (args.output or configured_output).resolve()
-    rooms = _select_rooms(load_room_table(args.rooms), args.room)
+    rooms = _select_rooms(load_room_table(args.rooms), args.room, mode="single")
     aliases = load_aliases(args.aliases)
 
     if args.no_startup_summary:

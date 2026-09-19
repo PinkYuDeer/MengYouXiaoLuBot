@@ -9,6 +9,7 @@ import time
 import tomllib
 import unicodedata
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time as datetime_time, timedelta
 from difflib import SequenceMatcher
@@ -28,7 +29,7 @@ BOT_MENU_COMMAND_RE = re.compile(
     # Keep the retired ``来一车`` spelling here so an old instruction is
     # ignored instead of being misclassified as an incomplete score report.
     r"(?:查[询詢][积積]分|查[询詢][场場]次|查[询詢][车車]夫|查[询詢]成[员員]|"
-    r"[发發][个個][车車]|出[发發][咯囉]|[发發][车車][咯囉]|[发發][车車]|"
+    r"[随隨][机機][发發][车車]|[随隨][机機]8|[发發][个個][车車]|出[发發][咯囉]|[发發][车車][咯囉]|[发發][车車]|"
     r"[开開]一[车車]|[车車][来來]|[来來]一[车車]|[帮幫]助|查[询詢]|"
     r"[夸誇]我|[夸誇][夸誇]|哄我|[骂罵]我)"
     r"(?:(?:[^\S\r\n]+|(?=@))[^\r\n]*\S)?[^\S\r\n]*$"
@@ -985,8 +986,12 @@ def parse_score_message(
     # model from the eight result rows instead of requiring a fixed title:
     # ranked 第一名..第八名 rows are direct points; otherwise try the four
     # two-player score rows used by overlay days.
+    doubles_entries = _parse_doubles(clean_source, member_index)
     ranked_entries = _parse_weekday(clean_source, member_index)
-    if ranked_entries:
+    if doubles_entries:
+        entries = doubles_entries
+        template_type = "doubles_ranking"
+    elif ranked_entries:
         entries = ranked_entries
         template_type = "weekday_ranking"
     else:
@@ -1004,7 +1009,13 @@ def parse_score_message(
         raise ParseError("no_known_participants")
     if len(set(identities)) != len(identities):
         raise ParseError("duplicate_participant")
-    if {entry.rank for entry in entries} != set(range(1, 9)):
+    rank_counts = Counter(entry.rank for entry in entries)
+    if template_type == "doubles_ranking":
+        if rank_counts != Counter({1: 2, 2: 2, 3: 2, 4: 2}):
+            raise ParseError("doubles_ranks_not_paired_1_to_4")
+    elif set(rank_counts) != set(range(1, 9)) or any(
+        count != 1 for count in rank_counts.values()
+    ):
         raise ParseError("ranks_not_1_to_8")
 
     return ScoreRecord(
@@ -1213,7 +1224,12 @@ def _parse_pair_line(
     return best[1], best[2]
 
 
-def _parse_weekday(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
+def _parse_ranked_entries(
+    source: str,
+    member_index: MemberIndex,
+    *,
+    point_values: Mapping[int, int],
+) -> list[ScoreEntry]:
     # Players sometimes omit or repeat the colon ("第一名第五人格启动",
     # "第二名::MrM"). The anchored rank label is the delimiter.  A *single*
     # explicitly blank rank row is the community's implicit X marker: it can
@@ -1230,11 +1246,13 @@ def _parse_weekday(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
             continue
         rank_token, input_id = match.groups()
         rank = int(rank_token) if rank_token.isdigit() else RANK_NAMES[rank_token]
+        if rank not in point_values:
+            continue
         # A row such as "第三名：" or "第三名：：" is an intentionally empty
         # result. Treat it exactly as a literal X, but only after counting
         # blanks below so two empty rows remain invalid rather than silently
         # scoring a six-player result.
-        input_id = input_id.strip()
+        input_id = input_id.strip().strip(";；")
         if not input_id.strip(":：").strip():
             blank_ranks.append(rank)
             input_id = "x"
@@ -1246,7 +1264,7 @@ def _parse_weekday(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
                 input_id=input_id,
                 member=member_match.member,
                 rank=rank,
-                points=9 - rank,
+                points=point_values[rank],
                 pair_index=None,
                 match_method=member_match.method,
                 match_confidence=member_match.confidence,
@@ -1266,6 +1284,29 @@ def _parse_weekday(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
     if len(blank_ranks) > 1:
         raise ParseError("multiple_blank_rank_rows", [{"ranks": blank_ranks}])
     return entries
+
+
+def _parse_doubles(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
+    """Parse four paired placements used by the eight-player doubles room."""
+    entries = _parse_ranked_entries(
+        source,
+        member_index,
+        point_values={1: 8, 2: 6, 3: 4, 4: 2},
+    )
+    counts = Counter(entry.rank for entry in entries)
+    # A normal singles message also contains ranks 1..4. Only claim the
+    # template when at least one placement is repeated, which is the defining
+    # doubles signal; malformed doubles still surface through the final
+    # participant/rank validation instead of falling into overlay parsing.
+    return entries if any(count > 1 for count in counts.values()) else []
+
+
+def _parse_weekday(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
+    return _parse_ranked_entries(
+        source,
+        member_index,
+        point_values={rank: 9 - rank for rank in range(1, 9)},
+    )
 
 
 def _match_payload(match: MatchResult) -> dict[str, Any]:
@@ -1911,8 +1952,12 @@ def _cross_room_result_matches(left: ScoreRecord, right: ScoreRecord) -> bool:
         or left.title_signature != right.title_signature
     ):
         return False
-    for a, b in zip(sorted(left.entries, key=lambda e: e.rank),
-                    sorted(right.entries, key=lambda e: e.rank), strict=True):
+    entry_key = lambda entry: (
+        entry.rank,
+        entry.identity_key if not entry.is_unknown_placeholder else normalize_identifier(entry.input_id),
+    )
+    for a, b in zip(sorted(left.entries, key=entry_key),
+                    sorted(right.entries, key=entry_key), strict=True):
         if a.is_unknown_placeholder or b.is_unknown_placeholder:
             return False
         if (a.rank, a.points) != (b.rank, b.points):

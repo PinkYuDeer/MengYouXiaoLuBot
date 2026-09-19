@@ -19,10 +19,11 @@ from typing import Callable, Collection
 from .points import normalize_identifier, read_csv_text
 
 
-COLUMNS = ["群名", "简称", "房间ID"]
+COLUMNS = ["群名", "简称", "房间ID", "模式"]
 DISPLAY_COLUMNS = ("群名", "群名称")
 SHORT_COLUMNS = ("简称", "群简称")
 ROOM_COLUMNS = ("房间ID", "群ID", "roomid", "RoomID", "room_id")
+MODE_COLUMNS = ("模式", "统计模式", "mode")
 SHORT_NAME_RE = re.compile(r"(\d+)\s*群")
 
 
@@ -31,6 +32,7 @@ class RoomRow:
     display_name: str
     short_name: str
     room_username: str
+    mode: str = "single"
 
     @property
     def label(self) -> str:
@@ -52,6 +54,7 @@ def load_room_table(path: Path | None) -> tuple[RoomRow, ...]:
     display_column = next((name for name in DISPLAY_COLUMNS if name in fieldnames), "")
     short_column = next((name for name in SHORT_COLUMNS if name in fieldnames), "")
     room_column = next((name for name in ROOM_COLUMNS if name in fieldnames), "")
+    mode_column = next((name for name in MODE_COLUMNS if name in fieldnames), "")
     if not short_column or not room_column:
         raise ValueError(f"群组简称表必须包含“群名、简称、房间ID”三列: {path}")
     rows: list[RoomRow] = []
@@ -60,8 +63,15 @@ def load_room_table(path: Path | None) -> tuple[RoomRow, ...]:
         display_name = str(normalized_row.get(display_column) or "").strip()
         short_name = str(normalized_row.get(short_column) or "").strip()
         room_username = str(normalized_row.get(room_column) or "").strip()
+        mode = str(normalized_row.get(mode_column) or "single").strip().casefold()
+        if mode in {"单打", "普通", "standard"}:
+            mode = "single"
+        elif mode in {"双打", "duo", "duos"}:
+            mode = "doubles"
+        if mode not in {"single", "doubles"}:
+            raise ValueError(f"群组简称表中的模式只能是单打或双打：{mode}")
         if short_name and room_username:
-            rows.append(RoomRow(display_name, short_name, room_username))
+            rows.append(RoomRow(display_name, short_name, room_username, mode))
     return tuple(rows)
 
 
@@ -84,6 +94,7 @@ def write_room_table(path: Path, rows: tuple[RoomRow, ...]) -> tuple[RoomRow, ..
                         "群名": row.display_name,
                         "简称": row.short_name,
                         "房间ID": row.room_username,
+                        "模式": "双打" if row.mode == "doubles" else "单打",
                     }
                 )
         temporary.replace(path)

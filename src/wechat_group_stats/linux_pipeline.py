@@ -526,7 +526,7 @@ def export_member_changes_workbook(*, rooms: Sequence[str], output: Path,
 
 
 def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
-    from . import captain_points, online_points
+    from . import captain_points, doubles_points, online_points
     from .notifications import build_notice_archive, notice_text, notify_anomalies
     schedule = settings["schedule"]
     if args.scheduled and not schedule["enabled"]:
@@ -549,17 +549,30 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
         raise ValueError("没有可发布的群")
     points_url, points_output = online_points._load_online_config(online_points.DEFAULT_ONLINE_CONFIG)
     captain_url, captain_output = online_points._load_captain_config(online_points.DEFAULT_ONLINE_CONFIG)
+    doubles_selected = [room for room in selected if getattr(room, "mode", "single") == "doubles"]
+    doubles_url = ""
+    doubles_output: Path | None = None
+    doubles_name = ""
+    if doubles_selected:
+        doubles_url, doubles_output, _doubles_start, doubles_name = doubles_points._load_config(
+            online_points.DEFAULT_ONLINE_CONFIG
+        )
     directory = ROOT / "outputs/online"
     directory.mkdir(parents=True, exist_ok=True)
     member_output = directory / "微信群成员变动.xlsx"
     archive_outputs(
         directory,
         day,
-        [points_output.resolve(), captain_output.resolve(), member_output.resolve()],
+        [
+            points_output.resolve(), captain_output.resolve(), member_output.resolve(),
+            *([doubles_output.resolve()] if doubles_output is not None else []),
+        ],
     )
     print(f"Linux 积分发布：{day} / {'Trust' if trust else 'Strict'} / {'仅本地' if local_only else '直接上传'}", flush=True)
     print(f"  积分：{points_output} → {points_url}", flush=True)
     print(f"  车夫：{captain_output} → {captain_url or '首次新建'}", flush=True)
+    if doubles_output is not None:
+        print(f"  双打：{doubles_output} → {doubles_url or '首次新建测试文档'}", flush=True)
     common = ["--date", day, "--local-only"]
     if not local_only:
         # Generate and verify every local artifact before any upload, while
@@ -635,6 +648,23 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
         report["anomalies"] = list({(row['type'], row['location'], row['detail']): row for row in
                                     [*report['anomalies'], *report['captains']['anomalies']]}.values())
         gc.collect()
+        if doubles_output is not None:
+            report["stage"] = "双打积分工作簿生成"
+            doubles_arguments = [
+                "--date", day,
+                "--database", str(online_points.DEFAULT_DB),
+                "--online-config", str(online_points.DEFAULT_ONLINE_CONFIG),
+                "--local-only",
+            ]
+            if trust:
+                doubles_arguments.append("--trust")
+            report["doubles"] = doubles_points.run(
+                doubles_points.parser().parse_args(doubles_arguments),
+            )
+            report["generated_files"].append(
+                str(Path(report["doubles"]["output"]).resolve())
+            )
+            gc.collect()
         if not local_only:
             report['stage'] = '上传前采集复核'
             # A full source-to-mirror comparison already ran before local
@@ -655,15 +685,44 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
             report["stage"] = "云端文档权限检查"
             point_info = client.file_info(points_url)
             captain_info = client.file_info(captain_url) if captain_url else None
-            for name, path, info in (("points", points_output, point_info),
-                                     ("captains", captain_output, captain_info)):
+            doubles_info = client.file_info(doubles_url) if doubles_url else None
+            targets = [
+                ("points", points_output, point_info),
+                ("captains", captain_output, captain_info),
+                *(
+                    [("doubles", doubles_output, doubles_info)]
+                    if doubles_output is not None
+                    else []
+                ),
+            ]
+            for name, path, info in targets:
                 report["stage"] = "积分文档上传" if name == "points" else "车夫文档上传"
+                if name == "doubles":
+                    report["stage"] = "双打积分文档上传"
                 digest = hashlib.sha1(path.read_bytes()).hexdigest()
-                target_url = points_url if name == "points" else captain_url
+                target_url = (
+                    points_url if name == "points"
+                    else captain_url if name == "captains"
+                    else doubles_url
+                )
                 if info is None:
-                    created = client.upload_new(path, name="炉石萌友小酒馆【开车统计】.xlsx")
+                    created = client.upload_new(
+                        path,
+                        name=(
+                            doubles_name
+                            if name == "doubles"
+                            else "炉石萌友小酒馆【开车统计】.xlsx"
+                        ),
+                    )
                     target_url = str(created["link_url"])
-                    captain_points._save_config_url(online_points.DEFAULT_ONLINE_CONFIG, target_url)
+                    if name == "captains":
+                        captain_points._save_config_url(
+                            online_points.DEFAULT_ONLINE_CONFIG, target_url,
+                        )
+                    elif name == "doubles":
+                        doubles_points._save_url(
+                            online_points.DEFAULT_ONLINE_CONFIG, target_url,
+                        )
                     report["uploads"][name] = "created"
                 else:
                     if not args.force and digest == str((info.get("hash") or {}).get("sum", "")).lower():
@@ -677,7 +736,7 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
                 # comparison can a later cross-machine run skip downloading
                 # each historical daily sheet.
                 online_points._record_cloud_baseline(path, target_url, digest)
-            print("两份在线文档已校验完成。", flush=True)
+            print(f"{len(targets)} 份在线文档已校验完成。", flush=True)
         report["stage"] = "完成"
     except Exception as error:
         failure = error

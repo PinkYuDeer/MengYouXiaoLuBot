@@ -536,11 +536,7 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(config["feedback_destination"], "source_and_notice")
         self.assertEqual(config["scheduled_destination"], "managed_rooms")
-        self.assertEqual(config["scheduled_extra_rooms"], [{
-            "room_username": "43761658135@chatroom",
-            "display_name": "炉石萌友小酒馆3群|双打",
-            "bot_reply": "双打相关功能正在适配中，敬请期待",
-        }])
+        self.assertEqual(config["scheduled_extra_rooms"], [])
         self.assertEqual(len(config["received_pool"]), 5)
         self.assertEqual(len(config["completed_pool"]), 5)
         self.assertEqual(len(config["recall_pool"]), 5)
@@ -555,7 +551,11 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             payload = json.loads(source.read_text(encoding="utf-8"))
-            payload["realtime_messages"]["scheduled_extra_rooms"] *= 2
+            payload["realtime_messages"]["scheduled_extra_rooms"] = [{
+                "room_username": "extra@chatroom",
+                "display_name": "公告测试群",
+                "bot_reply": "测试回复",
+            }] * 2
             path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             config = load_realtime_messages(path, pinned_override_path=None)
             self.assertEqual(len(config["scheduled_extra_rooms"]), 1)
@@ -1741,4 +1741,228 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [item["recipient_name"] for item in sent],
             [ROOM, extra_room, extra_room, ROOM],
+        )
+
+    async def test_scheduled_announcement_resends_when_body_changes_inside_window(self) -> None:
+        """An edited announcement must not wait for thirty unrelated messages."""
+        config = {
+            "scheduled_destination": "managed_rooms",
+            "scheduled": [{
+                "id": "pinned_links", "times": ["12:00"],
+                "intro_pool": ["提示"], "content": "公告",
+            }],
+        }
+        notice = {
+            "recipient_type": "chatroom",
+            "recipient_name": "内幕群",
+            "recipient_username": NOTICE_ROOM,
+        }
+        sent: list[dict[str, object]] = []
+
+        async def call(_name, args):
+            if args["dry_run"]:
+                return {
+                    "status": "dry_run",
+                    "resolved": {"username": args["recipient_name"], "is_chatroom": True},
+                }
+            sent.append(dict(args))
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        first = datetime(2026, 9, 9, 12, 0, 3, tzinfo=ZoneInfo("Asia/Shanghai"))
+        second = first + timedelta(days=1)
+        third = second + timedelta(days=1)
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "group_stats.db"
+            writer = sqlite3.connect(database)
+            writer.execute(
+                """
+                create table messages (
+                    room_username text, created_at integer, is_valid integer,
+                    is_self_sent integer, sender_username text,
+                    local_type integer, content text, local_id integer default 0,
+                    server_id text default '', message_key text default ''
+                )
+                """
+            )
+            writer.commit()
+            writer.close()
+            state = _new_state()
+            state_path = Path(directory) / "state.json"
+            room_rows = [RoomRow("积分2群", "2", ROOM)]
+
+            with mock.patch(
+                "wechat_group_stats.realtime.time.time", return_value=int(first.timestamp()),
+            ):
+                await send_due_scheduled_messages(
+                    first, config, room_rows, notice, state, state_path,
+                    database=database, call=call,
+                )
+            self.assertEqual([item["recipient_name"] for item in sent], [ROOM])
+            checkpoint_key = f"pinned_links\0{ROOM}"
+            self.assertEqual(
+                state["scheduled_announcements"][checkpoint_key]["content_sha256"],
+                realtime._announcement_body_digest("公告"),
+            )
+            # The digest survives a service restart, so the comparison above is
+            # never dependent on this process staying alive.
+            self.assertEqual(
+                load_state(state_path)["scheduled_announcements"][checkpoint_key]["content_sha256"],
+                realtime._announcement_body_digest("公告"),
+            )
+
+            writer = sqlite3.connect(database)
+            baseline = int(first.timestamp())
+            writer.executemany(
+                "insert into messages (room_username, created_at, is_valid, is_self_sent, "
+                "sender_username, local_type, content, local_id, message_key) "
+                "values (?, ?, 1, 0, 'wxid-player', 1, '聊天', ?, ?)",
+                [(ROOM, baseline + index + 1, index + 1, f'room-{index}') for index in range(28)],
+            )
+            writer.commit()
+            writer.close()
+
+            # The same body while the last announcement is still inside the
+            # latest thirty messages stays a no-op.
+            with mock.patch(
+                "wechat_group_stats.realtime.time.time", return_value=int(second.timestamp()),
+            ):
+                await send_due_scheduled_messages(
+                    second, config, room_rows, notice, state, state_path,
+                    database=database, call=call,
+                )
+            self.assertEqual([item["recipient_name"] for item in sent], [ROOM])
+
+            # An edited body re-sends immediately and then settles again.
+            config["scheduled"][0]["content"] = "公告2"
+            with mock.patch(
+                "wechat_group_stats.realtime.time.time", return_value=int(third.timestamp()),
+            ):
+                await send_due_scheduled_messages(
+                    third, config, room_rows, notice, state, state_path,
+                    database=database, call=call,
+                )
+        self.assertEqual([item["recipient_name"] for item in sent], [ROOM, ROOM])
+        self.assertEqual(
+            state["scheduled_announcements"][checkpoint_key]["content_sha256"],
+            realtime._announcement_body_digest("公告2"),
+        )
+
+    async def test_scheduled_announcement_legacy_checkpoint_uses_landed_message(self) -> None:
+        """A checkpoint without a digest falls back to the recorded landing row."""
+        changed_room = "111111111@chatroom"
+        same_room = "222222222@chatroom"
+        unknown_room = "333333333@chatroom"
+        foreign_room = "444444444@chatroom"
+        config = {
+            "scheduled_destination": "managed_rooms",
+            "scheduled": [{
+                "id": "pinned_links", "times": ["12:00"],
+                "intro_pool": ["提示"], "content": "新公告",
+            }],
+        }
+        notice = {
+            "recipient_type": "chatroom",
+            "recipient_name": "内幕群",
+            "recipient_username": NOTICE_ROOM,
+        }
+        sent: list[dict[str, object]] = []
+
+        async def call(_name, args):
+            if args["dry_run"]:
+                return {
+                    "status": "dry_run",
+                    "resolved": {"username": args["recipient_name"], "is_chatroom": True},
+                }
+            sent.append(dict(args))
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        now = datetime(2026, 9, 9, 12, 0, 3, tzinfo=ZoneInfo("Asia/Shanghai"))
+        baseline = int(now.timestamp())
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "group_stats.db"
+            writer = sqlite3.connect(database)
+            writer.execute(
+                """
+                create table messages (
+                    room_username text, created_at integer, is_valid integer,
+                    is_self_sent integer, sender_username text,
+                    local_type integer, content text, local_id integer default 0,
+                    server_id text default '', message_key text default ''
+                )
+                """
+            )
+            rowids: dict[str, int] = {}
+            for room, landed in (
+                (changed_room, "提示\n旧公告"),
+                (same_room, "提示\n新公告"),
+            ):
+                cursor = writer.execute(
+                    "insert into messages (room_username, created_at, is_valid, is_self_sent, "
+                    "sender_username, local_type, content, local_id, message_key) "
+                    "values (?, ?, 1, 1, 'wxid-bot', 1, ?, 1, ?)",
+                    (room, baseline, landed, f"bot-{room}"),
+                )
+                rowids[room] = int(cursor.lastrowid)
+                writer.executemany(
+                    "insert into messages (room_username, created_at, is_valid, is_self_sent, "
+                    "sender_username, local_type, content, local_id, message_key) "
+                    "values (?, ?, 1, 0, 'wxid-player', 1, '聊天', ?, ?)",
+                    [(room, baseline + index + 1, index + 2, f"chat-{room}-{index}") for index in range(3)],
+                )
+            # The recorded row belongs to somebody else, so it cannot certify
+            # what this service last announced.
+            cursor = writer.execute(
+                "insert into messages (room_username, created_at, is_valid, is_self_sent, "
+                "sender_username, local_type, content, local_id, message_key) "
+                "values (?, ?, 1, 0, 'wxid-other', 1, '别人的聊天', 1, ?)",
+                (foreign_room, baseline, f"other-{foreign_room}"),
+            )
+            rowids[foreign_room] = int(cursor.lastrowid)
+            writer.commit()
+            writer.close()
+
+            state = _new_state()
+            state_path = Path(directory) / "state.json"
+            state["scheduled_announcements"] = {
+                f"pinned_links\0{changed_room}": {
+                    "sent_at": baseline, "message_rowid": rowids[changed_room],
+                },
+                f"pinned_links\0{same_room}": {
+                    "sent_at": baseline, "message_rowid": rowids[same_room],
+                },
+                # The recorded row no longer exists, so nothing is provable and
+                # the announcement must not be repeated.
+                f"pinned_links\0{unknown_room}": {
+                    "sent_at": baseline, "message_rowid": 999_999,
+                },
+                # Neither does a row that this account did not send.
+                f"pinned_links\0{foreign_room}": {
+                    "sent_at": baseline, "message_rowid": rowids[foreign_room],
+                },
+            }
+            room_rows = [
+                RoomRow("已改群", "1", changed_room),
+                RoomRow("未改群", "2", same_room),
+                RoomRow("未知群", "3", unknown_room),
+                RoomRow("他人消息群", "4", foreign_room),
+            ]
+            with mock.patch(
+                "wechat_group_stats.realtime.time.time", return_value=baseline,
+            ):
+                await send_due_scheduled_messages(
+                    now, config, room_rows, notice, state, state_path,
+                    database=database, call=call,
+                )
+        self.assertEqual([item["recipient_name"] for item in sent], [changed_room])
+        self.assertEqual(
+            state["scheduled_announcements"][f"pinned_links\0{changed_room}"]["content_sha256"],
+            realtime._announcement_body_digest("新公告"),
+        )
+        self.assertNotIn(
+            "content_sha256",
+            state["scheduled_announcements"][f"pinned_links\0{unknown_room}"],
+        )
+        self.assertNotIn(
+            "content_sha256",
+            state["scheduled_announcements"][f"pinned_links\0{foreign_room}"],
         )

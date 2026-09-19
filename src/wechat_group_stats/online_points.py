@@ -796,7 +796,7 @@ def _combined_ordinary_game_columns(results: Sequence[Mapping[str, Any]]) -> set
         shorthand = result["room_short_name"] or result["room_username"]
         prefix = f"{shorthand}群" if str(shorthand).isdigit() else str(shorthand)
         for record in [*result["valid_messages"], *result["pending_messages"]]:
-            if record["template_type"] == "weekday_ranking":
+            if record["template_type"] != "weekend_overlay":
                 columns.add(f"{prefix}-{record['game_column']}")
     return columns
 
@@ -1869,6 +1869,8 @@ def _replace_daily_sheet(
     rows: Sequence[Sequence[Any]],
     seasons: Sequence[Season],
     overlay_game_indexes: set[int] | None = None,
+    *,
+    product_name: str = "积分表",
 ) -> Worksheet:
     position = workbook.sheetnames.index(name) if name in workbook.sheetnames else len(workbook.sheetnames)
     if name in workbook.sheetnames:
@@ -1880,9 +1882,9 @@ def _replace_daily_sheet(
         seasons[-1],
     )
     title = (
-        f"【炉石萌友小酒馆】积分表{season.name}（{day.month}月{day.day}日）"
+        f"【炉石萌友小酒馆】{product_name}{season.name}（{day.month}月{day.day}日）"
         if day is not None
-        else f"【炉石萌友小酒馆】积分表{season.name}"
+        else f"【炉石萌友小酒馆】{product_name}{season.name}"
     )
     columns = len(headers)
     sheet.append([title, *([None] * (columns - 1))])
@@ -2316,14 +2318,20 @@ def _load_captain_config(path: Path) -> tuple[str, Path]:
     return url, output.resolve()
 
 
-def _select_rooms(rows: Sequence[RoomRow], requested: Sequence[str]) -> tuple[RoomRow, ...]:
+def _select_rooms(
+    rows: Sequence[RoomRow],
+    requested: Sequence[str],
+    *,
+    mode: str | None = None,
+) -> tuple[RoomRow, ...]:
+    eligible = tuple(row for row in rows if mode is None or row.mode == mode)
     if not requested:
-        return tuple(rows)
+        return eligible
     selected: list[RoomRow] = []
     for value in requested:
         key = normalize_identifier(value.removesuffix("群"))
         matches = [
-            row for row in rows
+            row for row in eligible
             if key in {normalize_identifier(row.short_name), normalize_identifier(row.room_username)}
         ]
         if len(matches) != 1:
@@ -2374,7 +2382,7 @@ def run(
     configured_url, configured_output = _load_online_config(args.online_config)
     url = args.url or configured_url
     output_path = (args.output or configured_output).resolve()
-    room_rows = _select_rooms(load_room_table(args.rooms), args.room)
+    room_rows = _select_rooms(load_room_table(args.rooms), args.room, mode="single")
     if not room_rows:
         raise ValueError("群组简称表中没有可统计的群")
 

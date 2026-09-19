@@ -98,6 +98,11 @@ class BotCommandParserTests(unittest.TestCase):
         self.assertEqual(parse_bot_command("@萌友小鹿机器人 查询成员"), "collector_member_query")
         self.assertEqual(parse_bot_command("@萌友小鹿机器人 发个车"), "bot_car_invite")
         self.assertEqual(
+            parse_bot_command("@萌友小鹿机器人 随机发车"),
+            "bot_doubles_random_car",
+        )
+        self.assertEqual(parse_bot_command("@萌友小鹿机器人 随机8"), "bot_random_eight")
+        self.assertEqual(
             parse_bot_command_request("@萌友小鹿机器人 发个车 今晚欢乐局"),
             ("bot_car_invite", "今晚欢乐局"),
         )
@@ -139,6 +144,8 @@ class BotCommandParserTests(unittest.TestCase):
             "查詢成員": "collector_member_query",
             "發個車": "bot_car_invite",
             "出發咯": "bot_car_depart",
+            "隨機發車": "bot_doubles_random_car",
+            "隨機8": "bot_random_eight",
         }
         for command, kind in commands.items():
             with self.subTest(command=command):
@@ -182,6 +189,8 @@ class BotCommandParserTests(unittest.TestCase):
         self.assertFalse(is_scoring_candidate_text("", "@萌友小鹿机器人 夸我"))
         self.assertFalse(is_scoring_candidate_text("", "@萌友小鹿机器人 发个车 今晚欢乐局"))
         self.assertFalse(is_scoring_candidate_text("", "@萌友小鹿机器人 出发咯"))
+        self.assertFalse(is_scoring_candidate_text("", "@萌友小鹿机器人 随机发车"))
+        self.assertFalse(is_scoring_candidate_text("", "@萌友小鹿机器人 隨機8"))
         self.assertFalse(is_scoring_candidate_text("", "@萌友小鹿机器人 来一车 今晚欢乐局"))
         self.assertFalse(is_scoring_candidate_text("", "@萌友小鹿机器人 发车"))
         self.assertFalse(is_scoring_candidate_text("", "@萌友小鹿机器人 開一車 午夜场"))
@@ -422,6 +431,19 @@ class BotResponseTests(unittest.TestCase):
         event = RealtimeEvent(**{**event.__dict__, "content": "@所有人"})
         self.assertIn("用法：", self.build(event, state))
 
+    def test_doubles_room_queries_namespaced_leaderboard(self) -> None:
+        state = self.state(leaderboard_row(10, 2))
+        state["leaderboard_snapshots"]["doubles:S3"] = {
+            "玩家#1234": leaderboard_row(42, 7),
+        }
+        event = self.event("bot_summary", key="doubles-query")
+
+        with mock.patch.object(realtime, "_room_mode", return_value="doubles"):
+            response = self.build(event, state)
+
+        self.assertIn("积分：42 分", response)
+        self.assertIn("场次：7 场", response)
+
     def test_car_invite_returns_standalone_relay_template_with_captain(self) -> None:
         state = self.state(leaderboard_row(10, 2))
         event = self.event("bot_car_invite", key="invite")
@@ -435,6 +457,50 @@ class BotResponseTests(unittest.TestCase):
             template,
             "#接龙\n八排内战  今晚欢乐局\n队长 玩家#1234\n\n1.玩家#1234",
         )
+
+    def test_doubles_random_car_uses_complete_relay_and_builds_paired_template(self) -> None:
+        roster = ["玩家#1234", *(f"玩家{index}#20{index:02d}" for index in range(2, 9))]
+        self.connection.executemany(
+            "insert into group_members values (?, ?, ?, '', '', '', 1)",
+            [(ROOM, f"wxid-{index}", name) for index, name in enumerate(roster[1:], start=2)],
+        )
+        relay = "\n".join([
+            "#接龙", "八排双打", "队长 玩家#1234", "",
+            *(f"{index}.{name}" for index, name in enumerate(roster, start=1)),
+        ])
+        self.connection.executemany(
+            "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (ROOM, "double-relay", EVENT_TIME - 20, 1, relay, relay, "wxid-8", 0, 1),
+                (ROOM, "double-random", EVENT_TIME, 1,
+                 "@萌友小鹿机器人 随机发车", "", "wxid-player", 0, 1),
+            ],
+        )
+        event = self.event("bot_doubles_random_car", key="double-random")
+
+        with mock.patch.object(realtime, "_room_mode", return_value="doubles"):
+            response = self.build(event, self.state(leaderboard_row(10, 2)))
+
+        pairing, template = response.split("\n\n", 1)
+        self.assertEqual(pairing.splitlines()[0], "双打随机分组：")
+        self.assertEqual(len(pairing.splitlines()), 5)
+        self.assertEqual(template.splitlines(), [
+            "队长：玩家#1234",
+            "第一名:", "第一名:", "第二名:", "第二名:",
+            "第三名:", "第三名:", "第四名:", "第四名:",
+        ])
+        self.assertTrue(all(name in pairing for name in roster))
+
+    def test_random_eight_is_deterministic_four_pair_message(self) -> None:
+        event = self.event("bot_random_eight", key="random-eight")
+
+        first = self.build(event, self.state(leaderboard_row(10, 2)))
+        second = self.build(event, self.state(leaderboard_row(10, 2)))
+
+        self.assertEqual(first, second)
+        self.assertEqual(first.splitlines()[0], "双打随机分组：")
+        self.assertEqual(len(first.splitlines()), 5)
+        self.assertTrue(all(str(value) in first for value in range(1, 9)))
 
     def test_car_depart_recovers_same_captains_latest_invite_note(self) -> None:
         state = self.state(leaderboard_row(10, 2))

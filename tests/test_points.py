@@ -106,6 +106,48 @@ class PointTemplateTest(unittest.TestCase):
         self.assertEqual((first.points, second.points), (5, 5))
         self.assertEqual(record.entries[2].member.room_nickname, "wpx52#5003")
 
+    def test_doubles_ranking_gives_teammates_shared_points(self):
+        names = [item.room_nickname for item in MEMBERS]
+        content = "\n".join((
+            "队长：新无印#5001",
+            f"第一名：{names[0]}",
+            f"第一名：{names[1]}",
+            f"第二名：{names[2]}",
+            f"第二名：{names[3]}",
+            f"第三名：{names[4]}",
+            f"第三名：{names[5]}",
+            f"第四名：{names[6]}",
+            f"第四名：{names[7]}",
+            "@萌友小鹿机器人",
+        ))
+
+        record = parse_score_message(row("doubles-1", content), self.index)
+
+        self.assertEqual(record.template_type, "doubles_ranking")
+        self.assertEqual([entry.rank for entry in record.entries], [1, 1, 2, 2, 3, 3, 4, 4])
+        self.assertEqual([entry.points for entry in record.entries], [8, 8, 6, 6, 4, 4, 2, 2])
+
+    def test_doubles_allows_one_blank_for_relay_difference_inference(self):
+        names = [item.room_nickname for item in MEMBERS]
+        content = "\n".join((
+            "队长：新无印#5001",
+            f"第一名：{names[0]}",
+            f"第一名：{names[1]}",
+            f"第二名：{names[2]}",
+            f"第二名：{names[3]}",
+            f"第三名：{names[4]}",
+            "第三名：",
+            f"第四名：{names[6]}",
+            f"第四名：{names[7]}",
+            "@萌友小鹿机器人",
+        ))
+
+        record = parse_score_message(row("doubles-x", content), self.index)
+
+        self.assertEqual(record.template_type, "doubles_ranking")
+        self.assertEqual(sum(entry.is_unknown_placeholder for entry in record.entries), 1)
+        self.assertEqual(record.entries[5].points, 4)
+
     def test_short_weekend_header_keeps_captain(self):
         content = (
             "积分叠加日队长新无印\n"

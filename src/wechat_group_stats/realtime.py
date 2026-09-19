@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import shutil
 import signal
@@ -22,7 +23,7 @@ from typing import Any, Mapping, Sequence
 
 from openpyxl import load_workbook
 
-from . import captain_points, online_points
+from . import captain_points, doubles_points, online_points
 from .linux_config import (
     DEFAULT_CONFIG,
     ROOT,
@@ -103,7 +104,7 @@ UPDATE_RANDOM_POOL_RE = re.compile(
 )
 BOT_COMMAND_TOKEN_PATTERN = (
     r"查[询詢][积積]分|查[询詢][场場]次|查[询詢][车車]夫|查[询詢]成[员員]|"
-    r"[发發][个個][车車]|出[发發][咯囉]|[发發][车車][咯囉]|[发發][车車]|"
+    r"[随隨][机機][发發][车車]|[随隨][机機]8|[发發][个個][车車]|出[发發][咯囉]|[发發][车車][咯囉]|[发發][车車]|"
     r"[开開]一[车車]|[车車][来來]|[帮幫]助|查[询詢]|[夸誇]我|[夸誇][夸誇]|哄我|[骂罵]我|"
     r"公告|[随隨]机池"
 )
@@ -118,9 +119,11 @@ BOT_DIRECT_MENTION_RE = re.compile(
 BOT_QUERY_EVENT_KINDS = frozenset({
     "bot_help", "bot_points", "bot_games", "bot_captain", "bot_summary", "bot_praise",
     "bot_scold", "bot_car_invite", "bot_car_depart", "bot_announcement",
-    "bot_random_pool",
+    "bot_random_pool", "bot_doubles_random_car", "bot_random_eight",
 })
-BOT_CAR_EVENT_KINDS = frozenset({"bot_car_invite", "bot_car_depart"})
+BOT_CAR_EVENT_KINDS = frozenset({
+    "bot_car_invite", "bot_car_depart", "bot_doubles_random_car",
+})
 BOT_NOTICE_ADMIN_EVENT_KINDS = frozenset({"bot_announcement", "bot_random_pool"})
 BOT_COMMAND_KINDS = {
     "帮助": "bot_help",
@@ -134,6 +137,8 @@ BOT_COMMAND_KINDS = {
     "骂我": "bot_scold",
     "公告": "bot_announcement",
     "随机池": "bot_random_pool",
+    "随机发车": "bot_doubles_random_car",
+    "随机8": "bot_random_eight",
     "发个车": "bot_car_invite",
     "开一车": "bot_car_invite",
     "车来": "bot_car_invite",
@@ -147,7 +152,7 @@ BOT_COMMAND_KINDS = {
 BOT_COMMAND_TRADITIONAL_TRANSLATION = str.maketrans({
     "詢": "询", "積": "积", "場": "场", "車": "车", "員": "员",
     "發": "发", "個": "个", "開": "开", "誇": "夸", "罵": "骂",
-    "幫": "帮", "頂": "顶", "來": "来", "囉": "咯", "隨": "随",
+    "幫": "帮", "頂": "顶", "來": "来", "囉": "咯", "隨": "随", "機": "机",
 })
 CAR_INVITE_CONTEXT_SECONDS = 12 * 60 * 60
 CAR_NOTE_MAX_LENGTH = 80
@@ -639,6 +644,11 @@ def _validate_scheduled_announcements(payload: Mapping[str, Any]) -> None:
         watermark = checkpoint.get("message_rowid")
         if type(watermark) is not int or int(watermark) < 0:
             raise RuntimeError("实时状态字段损坏：定时公告消息位置")
+        digest = checkpoint.get("content_sha256")
+        if digest is not None and (
+            not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise RuntimeError("实时状态字段损坏：定时公告内容摘要")
 
 
 def _validate_inflight(payload: Any) -> None:
@@ -1573,6 +1583,7 @@ def publish_day(
     database: Path,
     realtime_url: str,
     realtime_output: Path,
+    profiles: Sequence[str] = ("single",),
 ) -> tuple[
     dict[str, Any],
     dict[str, Any],
@@ -1586,13 +1597,27 @@ def publish_day(
 
     def capture(refresh_day: date, results: Sequence[Mapping[str, Any]]) -> None:
         if refresh_day.isoformat() == day:
-            captured[day] = list(results)
+            captured.setdefault(day, []).extend(results)
 
     def capture_leaderboard(
         season: online_points.Season,
         totals: Mapping[str, online_points.PointTotals],
     ) -> None:
         leaderboards[season.name] = {
+            battle_id: {
+                "points": value.points,
+                "games": value.games,
+                "average_points": value.average_points,
+                "average_games": value.average_games,
+            }
+            for battle_id, value in totals.items()
+        }
+
+    def capture_doubles_leaderboard(
+        season: online_points.Season,
+        totals: Mapping[str, online_points.PointTotals],
+    ) -> None:
+        leaderboards[f"doubles:{season.name}"] = {
             battle_id: {
                 "points": value.points,
                 "games": value.games,
@@ -1612,15 +1637,33 @@ def publish_day(
     ]
     if trust:
         arguments.append("--trust")
-    result = online_points.run(
-        online_points.parser().parse_args(arguments),
-        day_result_callback=capture,
-        leaderboard_result_callback=capture_leaderboard,
-    )
+    published_profiles: dict[str, Mapping[str, Any]] = {}
+    if "single" in profiles:
+        result = online_points.run(
+            online_points.parser().parse_args(arguments),
+            day_result_callback=capture,
+            leaderboard_result_callback=capture_leaderboard,
+        )
+        published_profiles["single"] = result
+
+    if "doubles" in profiles:
+        doubles_arguments = [
+            "--date", day,
+            "--database", str(database),
+            "--online-config", str(online_config),
+        ]
+        if trust:
+            doubles_arguments.append("--trust")
+        doubles_result = doubles_points.run(
+            doubles_points.parser().parse_args(doubles_arguments),
+            day_result_callback=capture,
+            leaderboard_result_callback=capture_doubles_leaderboard,
+        )
+        published_profiles["doubles"] = doubles_result
     if day not in captured:
         raise RuntimeError("实时发布没有返回目标日期的分析快照")
-    season = str(result.get("season") or "")
-    if season not in leaderboards:
+    season = str(next(iter(published_profiles.values())).get("season") or "")
+    if not leaderboards:
         raise RuntimeError("实时发布没有返回赛季排行榜快照")
     snapshot_path, snapshot = write_day_snapshot(
         day,
@@ -1629,24 +1672,39 @@ def publish_day(
         database=database,
     )
 
-    captain_url, captain_output = online_points._load_captain_config(online_config)
-    captain_arguments = [
-        "--date", day,
-        "--database", str(database),
-        "--online-config", str(online_config),
-        "--url", captain_url,
-        "--output", str(captain_output),
-        "--no-startup-summary",
-        "--local-authoritative",
-    ]
-    if trust:
-        captain_arguments.append("--trust")
-    captain_result = captain_points.run(
-        captain_points.parser().parse_args(captain_arguments),
-        precomputed_day_results=captured[day],
-        reconcile=False,
+    captain_result: dict[str, Any] = {}
+    if "single" in profiles:
+        captain_url, captain_output = online_points._load_captain_config(online_config)
+        captain_arguments = [
+            "--date", day,
+            "--database", str(database),
+            "--online-config", str(online_config),
+            "--url", captain_url,
+            "--output", str(captain_output),
+            "--no-startup-summary",
+            "--local-authoritative",
+        ]
+        if trust:
+            captain_arguments.append("--trust")
+        single_results = [
+            result for result in captured[day]
+            if _room_mode(str(result.get("room_username") or "")) == "single"
+        ]
+        captain_result = captain_points.run(
+            captain_points.parser().parse_args(captain_arguments),
+            precomputed_day_results=single_results,
+            reconcile=False,
+        )
+    published = (
+        dict(published_profiles["single"])
+        if tuple(profiles) == ("single",)
+        else {
+            "date": day,
+            "season": season,
+            "profiles": published_profiles,
+        }
     )
-    return result, captain_result, captured[day], leaderboards, snapshot_path, snapshot
+    return published, captain_result, captured[day], leaderboards, snapshot_path, snapshot
 
 
 def _event_anomalies(
@@ -2283,10 +2341,19 @@ def _build_car_command_messages(
     *,
     aliases_path: Path = online_points.DEFAULT_ALIASES,
 ) -> tuple[str, str]:
+    is_doubles = _room_mode(event.room_username) == "doubles"
     direct_note = _normalize_car_note(event.content)
     if direct_note is None:
-        usage = _car_invite_usage() if event.kind == "bot_car_invite" else _car_depart_usage()
+        usage = (
+            "用法：@萌友小鹿机器人 随机发车"
+            if event.kind == "bot_doubles_random_car"
+            else _car_invite_usage()
+            if event.kind == "bot_car_invite"
+            else _car_depart_usage()
+        )
         return usage, ""
+    if event.kind == "bot_doubles_random_car" and direct_note:
+        return "用法：@萌友小鹿机器人 随机发车", ""
     note = direct_note
     if event.kind == "bot_car_depart" and not note:
         note = _latest_car_invite_note(connection, event)
@@ -2298,6 +2365,21 @@ def _build_car_command_messages(
 
     header = f"八排内战  {note}" if note else "八排内战"
     seed = f"{event.room_username}\0{event.message_key}\0{event.kind}"
+    if event.kind == "bot_doubles_random_car":
+        if not is_doubles:
+            return "“随机发车”仅在双打群开放。", ""
+        roster = _latest_complete_relay_roster(
+            connection, event, captain, aliases_path=aliases_path,
+        )
+        if roster is None:
+            return "随机发车需要本群同一队长最近接满 8 人的接龙。", ""
+        shuffled = list(roster)
+        random.Random(seed).shuffle(shuffled)
+        pairing = _format_pairing_message(shuffled)
+        ranks = "\n".join(
+            f"第{rank}名:\n第{rank}名:" for rank in "一二三四"
+        )
+        return pairing, f"队长：{captain}\n{ranks}"
     if event.kind == "bot_car_invite":
         intro = _nonrepeating_pool_choice(
             _random_pool("01", CAR_INVITE_POOL), seed, state, "bot-car-invite-intro",
@@ -2327,7 +2409,35 @@ def _build_car_command_messages(
     raise ValueError(f"不支持的开车命令事件：{event.kind}")
 
 
-def _help_menu(*, privileged: bool) -> str:
+def _room_mode(room_username: str) -> str:
+    match = next(
+        (
+            row for row in load_room_table(online_points.DEFAULT_ROOMS)
+            if row.room_username == room_username
+        ),
+        None,
+    )
+    return match.mode if match else "single"
+
+
+def _format_pairing_message(values: Sequence[str]) -> str:
+    if len(values) != 8:
+        raise ValueError("随机分组必须恰好包含 8 个成员")
+    return "\n".join((
+        "双打随机分组：",
+        *(f"第{index // 2 + 1}组：{values[index]} + {values[index + 1]}" for index in range(0, 8, 2)),
+    ))
+
+
+def _random_eight_message(event: RealtimeEvent) -> str:
+    if event.content.strip():
+        return "用法：@萌友小鹿机器人 随机8"
+    values = [str(value) for value in range(1, 9)]
+    random.Random(f"{event.room_username}\0{event.message_key}\0random-eight").shuffle(values)
+    return _format_pairing_message(values)
+
+
+def _help_menu(*, privileged: bool, doubles: bool = False) -> str:
     rows = [
         "可用指令：",
         "• @萌友小鹿机器人 查询：积分、排名、场次、场均分",
@@ -2341,6 +2451,11 @@ def _help_menu(*, privileged: bool) -> str:
         "",
         "报分模板完整 @萌友小鹿机器人 后会自动登记；撤回报分会自动作废并重算。",
     ]
+    if doubles:
+        rows[7:7] = [
+            "• @萌友小鹿机器人 随机发车：按本群最近接满的 8 人接龙随机分组并生成双打报分模板",
+            "• @萌友小鹿机器人 随机8：把数字 1 至 8 随机分为四组",
+        ]
     if privileged:
         rows.extend([
             "",
@@ -2553,11 +2668,13 @@ def build_bot_response(
         intro = _nonrepeating_pool_choice(
             _random_pool("03", HELP_INTRO_POOL), seed, state, "bot-help-intro",
         )
-        return f"{intro}\n\n{_help_menu(privileged=event.room_username == command_room_username)}"
+        return f"{intro}\n\n{_help_menu(privileged=event.room_username == command_room_username, doubles=_room_mode(event.room_username) == 'doubles')}"
     if event.kind == "bot_scold":
         return _nonrepeating_pool_choice(
             _random_pool("16", SCOLD_POOL), seed, state, "bot-scold",
         )
+    if event.kind == "bot_random_eight":
+        return _random_eight_message(event)
     if event.kind in BOT_CAR_EVENT_KINDS:
         intro, template = _build_car_command_messages(
             event, state, connection, aliases_path=aliases_path,
@@ -2612,8 +2729,11 @@ def build_bot_response(
     if not battle_id:
         return identity_error
     normalized = normalize_identifier(battle_id)
+    doubles = _room_mode(event.room_username) == "doubles"
 
     if event.kind == "bot_captain":
+        if doubles:
+            return "双打车夫排行榜尚未启用；积分、场次和综合查询已使用双打数据。"
         captain_snapshot = _load_captain_leaderboard(
             season.name, online_config=online_config,
         )
@@ -2653,7 +2773,8 @@ def build_bot_response(
             ])
         return f"{intro}\n\n" + "\n".join(result_rows)
 
-    leaderboard = _validated_leaderboard(state, season.name)
+    leaderboard_key = f"doubles:{season.name}" if doubles else season.name
+    leaderboard = _validated_leaderboard(state, leaderboard_key)
     if leaderboard is None:
         return f"{season.name} 排行榜正在初始化，请稍后再查。"
     match = next(
@@ -2691,7 +2812,7 @@ def build_bot_response(
         average, eligible_averages,
     )
     captain_record = None
-    if event.kind in {"bot_summary", "bot_praise"}:
+    if event.kind in {"bot_summary", "bot_praise"} and not doubles:
         captain_record = _matching_captain_record(
             _load_captain_leaderboard(season.name, online_config=online_config),
             normalized,
@@ -3803,19 +3924,30 @@ async def send_completion_feedback(
     # shows the cumulative total immediately after its own game.
     feedback_items.sort(key=lambda item: (item[1].created_at, item[0]))
     sequential = len(feedback_items) > 1
-    remaining_deltas: dict[str, dict[str, Any]] = {}
+    remaining_deltas_by_season: dict[str, dict[str, dict[str, Any]]] = {}
     if sequential:
         for _position, event, processed in feedback_items:
+            event_season = (
+                f"doubles:{season}"
+                if _room_mode(event.room_username) == "doubles"
+                else season
+            )
             _merge_feedback_deltas(
-                remaining_deltas,
+                remaining_deltas_by_season.setdefault(event_season, {}),
                 _feedback_delta(event, processed),
             )
 
     for _position, event, processed in feedback_items:
+        event_season = (
+            f"doubles:{season}"
+            if _room_mode(event.room_username) == "doubles"
+            else season
+        )
+        remaining_deltas = remaining_deltas_by_season.setdefault(event_season, {})
         if sequential:
             event_previous_leaderboards = _leaderboards_before_feedback_deltas(
                 current_leaderboards,
-                season,
+                event_season,
                 remaining_deltas,
             )
             _merge_feedback_deltas(
@@ -3825,7 +3957,7 @@ async def send_completion_feedback(
             )
             event_current_leaderboards = _leaderboards_before_feedback_deltas(
                 current_leaderboards,
-                season,
+                event_season,
                 remaining_deltas,
             )
         else:
@@ -3845,7 +3977,7 @@ async def send_completion_feedback(
             event,
             text,
             state,
-            season=season,
+            season=event_season,
             previous_leaderboards=event_previous_leaderboards,
             current_leaderboards=event_current_leaderboards,
             include_average=False,
@@ -3855,7 +3987,7 @@ async def send_completion_feedback(
             event,
             text,
             state,
-            season=season,
+            season=event_season,
             previous_leaderboards=event_previous_leaderboards,
             current_leaderboards=event_current_leaderboards,
             include_average=True,
@@ -3972,6 +4104,77 @@ def _scheduled_marker(base_key: str) -> str:
     return hashlib.sha256(f"marker\0{base_key}".encode()).hexdigest()
 
 
+def _normalize_announcement_body(content: str) -> str:
+    """Compare announcement bodies independent of line endings and trailing blanks."""
+    text = str(content).replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(line.rstrip() for line in text.split("\n")).strip()
+
+
+def _announcement_body_digest(content: str) -> str:
+    return hashlib.sha256(_normalize_announcement_body(content).encode("utf-8")).hexdigest()
+
+
+def _scheduled_announcement_body(message_config: Mapping[str, Any], schedule_id: str) -> str:
+    """Return the configured announcement body for one schedule id."""
+    rows = message_config.get("scheduled", ())
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+        return ""
+    for row in rows:
+        if isinstance(row, Mapping) and str(row.get("id") or "") == schedule_id:
+            return str(row.get("content") or "")
+    return ""
+
+
+def _landed_announcement_matches(
+    connection: sqlite3.Connection, room_username: str, message_rowid: int, body: str,
+) -> bool | None:
+    """Compare the recorded announcement row against ``body``.
+
+    ``None`` means the comparison is not provable, which keeps the previous
+    skip behaviour instead of risking a duplicate broadcast.  Checkpoints
+    written before ``content_sha256`` existed fall back to this lookup: the
+    recorded watermark row is the announcement this service sent, so a foreign
+    or non-self-sent row is treated as unknowable rather than as a change.
+    """
+    columns = _table_columns(connection, "messages")
+    if not {"room_username", "content"} <= columns:
+        return None
+    current = _normalize_announcement_body(body)
+    if not current:
+        return None
+    select = "select content, is_self_sent from messages where room_username = ? and rowid = ?" \
+        if "is_self_sent" in columns else \
+        "select content, 1 from messages where room_username = ? and rowid = ?"
+    row = connection.execute(select, (room_username, message_rowid)).fetchone()
+    if not row or row[0] is None:
+        return None
+    if "is_self_sent" in columns and not int(row[1] or 0):
+        return None
+    return _normalize_announcement_body(str(row[0])).endswith(current)
+
+
+def _scheduled_body_changed(
+    connection: sqlite3.Connection,
+    checkpoint: Mapping[str, Any],
+    row: RoomRow,
+    body: str,
+) -> bool:
+    """True only when the announcement body provably changed since the checkpoint.
+
+    The stored digest covers checkpoints written by the current code.  A random
+    intro changes on every send, so only the configured body is compared; the
+    durable digest keeps that comparison exact and prevents repeat broadcasts.
+    """
+    if not _normalize_announcement_body(body):
+        return False
+    stored = checkpoint.get("content_sha256")
+    if isinstance(stored, str) and stored:
+        return stored != _announcement_body_digest(body)
+    return _landed_announcement_matches(
+        connection, row.room_username, int(checkpoint["message_rowid"]), body,
+    ) is False
+
+
 def _scheduled_message_count_since(
     connection: sqlite3.Connection, room_username: str, sent_at: int, message_rowid: int,
 ) -> int | None:
@@ -4028,16 +4231,23 @@ def _scheduled_activity_rows(
     recipients: Sequence[RoomRow],
     *,
     now: int,
-) -> tuple[tuple[RoomRow, ...], list[str]]:
+    body: str = "",
+) -> tuple[tuple[RoomRow, ...], list[str], tuple[RoomRow, ...]]:
     """Skip a room while its previous announcement remains in the latest 30.
 
     The durable successful-send checkpoint is authoritative even if the
     announcement body or its random intro changes later.  Old backfill rows do
     not push an announcement out of the visible window because their
     ``created_at`` remains before the checkpoint.
+
+    A room still inside the window is sent to anyway when the configured body
+    differs from the announcement recorded in its checkpoint: an edited
+    announcement must not wait for thirty unrelated messages.  Only a provable
+    difference re-sends, so the random intro alone never causes a duplicate.
     """
     checkpoints = state["scheduled_announcements"]
     eligible: list[RoomRow] = []
+    updated: list[RoomRow] = []
     notes: list[str] = []
     for row in recipients:
         key = _scheduled_announcement_key(schedule_id, row.room_username)
@@ -4055,27 +4265,40 @@ def _scheduled_activity_rows(
             continue
         if count >= SCHEDULED_RECENT_MESSAGE_LIMIT:
             eligible.append(row)
-        else:
-            notes.append(
-                f"{row.label} 最近 {SCHEDULED_RECENT_MESSAGE_LIMIT} 条内已有公告"
-                f"（公告后 {count}/{SCHEDULED_RECENT_MESSAGE_LIMIT} 条消息）"
-            )
-    return tuple(eligible), notes
+            continue
+        if _scheduled_body_changed(connection, checkpoint, row, body):
+            eligible.append(row)
+            updated.append(row)
+            continue
+        notes.append(
+            f"{row.label} 最近 {SCHEDULED_RECENT_MESSAGE_LIMIT} 条内已有公告"
+            f"（公告后 {count}/{SCHEDULED_RECENT_MESSAGE_LIMIT} 条消息）"
+        )
+    return tuple(eligible), notes, tuple(updated)
 
 
 def _record_scheduled_announcement(
     state: dict[str, Any], schedule_id: str, room_username: str, database: Path | None,
+    *, body: str = "",
 ) -> None:
     # Record completion time after RPA reports success, not the preflight time.
     # The strict created_at comparison above is therefore immune to historical
     # rows arriving later during a collector backfill.
     watermark = _collector_message_watermark(database)
-    state["scheduled_announcements"][_scheduled_announcement_key(schedule_id, room_username)] = {
+    checkpoint: dict[str, Any] = {
         "sent_at": int(time.time()),
         # The live path has a readable database; retain a valid conservative
         # value if it disappears immediately after RPA reports success.
         "message_rowid": watermark if isinstance(watermark, int) and watermark >= 0 else 0,
     }
+    normalized = _normalize_announcement_body(body)
+    if normalized:
+        # Remember which body was actually broadcast so a later configuration
+        # edit can re-send even while this announcement is still in the window.
+        checkpoint["content_sha256"] = _announcement_body_digest(normalized)
+    state["scheduled_announcements"][
+        _scheduled_announcement_key(schedule_id, room_username)
+    ] = checkpoint
 
 
 async def send_due_scheduled_messages(
@@ -4133,11 +4356,20 @@ async def send_due_scheduled_messages(
         for base_key, content in due:
             # ``id`` cannot contain ':', validated by load_realtime_messages.
             schedule_id = base_key.split(":", 3)[2]
-            eligible, notes = _scheduled_activity_rows(
+            body = _scheduled_announcement_body(message_config, schedule_id)
+            eligible, notes, updated = _scheduled_activity_rows(
                 connection, state, schedule_id, recipients, now=int(now.timestamp()),
+                body=body,
             )
             if notes:
                 print(f"定时公告 {schedule_id}：{'；'.join(notes)}，本次跳过对应群。", flush=True)
+            if updated:
+                print(
+                    f"定时公告 {schedule_id}："
+                    f"{'、'.join(row.label for row in updated)} 公告内容已更新，"
+                    f"虽在最近 {SCHEDULED_RECENT_MESSAGE_LIMIT} 条内仍发送。",
+                    flush=True,
+                )
             sent = 0
             for row in eligible:
                 # Send one recipient at a time so each successful group gets a
@@ -4148,7 +4380,9 @@ async def send_due_scheduled_messages(
                     state=state, state_path=state_path, database=database, call=call,
                 )
                 if statuses and statuses[0] in {"sent", "already-attempted:sent", "already-attempted:confirmed"}:
-                    _record_scheduled_announcement(state, schedule_id, row.room_username, database)
+                    _record_scheduled_announcement(
+                        state, schedule_id, row.room_username, database, body=body,
+                    )
                     sent += 1
             state["feedback_classifications"][_scheduled_marker(base_key)] = (
                 "sent" if sent else "skipped_activity"
@@ -4245,6 +4479,7 @@ async def _send_anomalies(
 
 def _publish_phase(
     day: str,
+    events: Sequence[RealtimeEvent] = (),
     *,
     trust: bool,
     online_config: Path,
@@ -4258,6 +4493,19 @@ def _publish_phase(
         with publishing_lock():
             room_rows = load_room_table(online_points.DEFAULT_ROOMS)
             room_usernames = [room.room_username for room in room_rows]
+            modes_by_room = {room.room_username: room.mode for room in room_rows}
+            event_modes = {
+                modes_by_room.get(event.room_username, "")
+                for event in events
+                if event.room_username
+            }
+            profiles = (
+                ("single", "doubles")
+                if not events or "" in event_modes or any(not event.room_username for event in events)
+                else tuple(mode for mode in ("single", "doubles") if mode in event_modes)
+            )
+            if not profiles:
+                profiles = ("single", "doubles")
             try:
                 # Every batch performs the lightweight bot/database/heartbeat
                 # check first and captures a stable collector restart epoch.
@@ -4307,6 +4555,7 @@ def _publish_phase(
                 database=database,
                 realtime_url=realtime_url,
                 realtime_output=realtime_output,
+                profiles=profiles,
             )
     except RuntimeError as error:
         if str(error) == "已有统计/发布正在运行，本次不并发执行":
@@ -4357,7 +4606,9 @@ def _finalize_phase(
         results, events, datetime.strptime(day, "%Y-%m-%d").date()
     )
     _record_processing_outcomes(results, state)
-    state["leaderboard_snapshots"] = leaderboards
+    merged_leaderboards = dict(previous_leaderboards)
+    merged_leaderboards.update(leaderboards)
+    state["leaderboard_snapshots"] = merged_leaderboards
     state["input_digest"] = str(snapshot["input_digest"])
     state["day_snapshots"][day] = {
         "path": str(snapshot_path),
@@ -4382,7 +4633,7 @@ def _finalize_phase(
                 state_path,
                 season=str(published.get("season") or ""),
                 previous_leaderboards=previous_leaderboards,
-                current_leaderboards=leaderboards,
+                current_leaderboards=merged_leaderboards,
                 prior_outcomes=prior_outcomes,
                 database=database,
             ))
@@ -4421,6 +4672,7 @@ def process_day(
     """The synchronous API used by bootstrap and focused unit callers."""
     artifacts = _publish_phase(
         day,
+        events,
         trust=trust,
         online_config=online_config,
         database=database,
