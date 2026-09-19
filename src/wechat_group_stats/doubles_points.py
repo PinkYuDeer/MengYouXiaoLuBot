@@ -57,15 +57,49 @@ def _slice_matrix(
     }
 
 
-def _game_column_day(column: Any, season: online_points.Season) -> date:
-    match = re.search(r"(\d{2})[-/](\d{2})[_-]\d{2}[-:]\d{2}$", str(column))
+def _game_column_datetime(column: Any, season: online_points.Season) -> datetime:
+    match = re.search(
+        r"(\d{2})[-/](\d{2})[_-](\d{2})[-:](\d{2})$",
+        str(column),
+    )
     if not match:
         raise ValueError(f"双打车次列缺少日期：{column}")
-    month, day = (int(value) for value in match.groups())
+    month, day, hour, minute = (int(value) for value in match.groups())
     candidate = date(season.start.year, month, day)
     if candidate < season.start and season.end.year > season.start.year:
         candidate = date(season.end.year, month, day)
-    return candidate
+    return datetime(candidate.year, candidate.month, candidate.day, hour, minute)
+
+
+def _game_column_day(column: Any, season: online_points.Season) -> date:
+    return _game_column_datetime(column, season).date()
+
+
+def _sort_matrix_game_columns(
+    matrix: Mapping[str, Any], season: online_points.Season,
+) -> dict[str, Any]:
+    """Order mixed-room car columns chronologically before making batches."""
+    source_columns = list(matrix["columns"])
+    game_columns = source_columns[1:-2]
+    ordered_columns = sorted(
+        game_columns,
+        key=lambda column: (_game_column_datetime(column, season), str(column)),
+    )
+    if ordered_columns == game_columns:
+        return dict(matrix)
+    tail_columns = source_columns[-2:]
+    return {
+        "columns": [source_columns[0], *ordered_columns, *tail_columns],
+        "rows": [
+            {
+                "群昵称": row["群昵称"],
+                "member_username": row["member_username"],
+                **{column: row[column] for column in ordered_columns},
+                **{column: row[column] for column in tail_columns},
+            }
+            for row in matrix["rows"]
+        ],
+    }
 
 
 def _detail_sheet_identity(
@@ -94,6 +128,52 @@ def _is_generated_detail(name: str, seasons: Sequence[online_points.Season]) -> 
         name.startswith(f"{season.name}(") or name.startswith(f"{season.name}（")
         for season in seasons
     ) and "排行榜" not in name
+
+
+def _seasons_through(
+    seasons: Sequence[online_points.Season], until: date,
+) -> tuple[online_points.Season, ...]:
+    """Return every configured doubles season that has begun by ``until``."""
+    return tuple(season for season in seasons if season.start <= until)
+
+
+def _existing_scored_game_count(
+    workbook: Workbook,
+    season: online_points.Season,
+) -> int:
+    """Count actual recorded cars; ignore old publisher's blank daily shells."""
+    names = [
+        name for name in workbook.sheetnames
+        if _is_generated_detail(name, (season,))
+    ]
+    count = 0
+    for name in names:
+        headers, rows, _overlay_indexes = online_points._daily_values_from_sheet(workbook[name])
+        game_count = max(0, len(headers) - 6)
+        for index in range(1, game_count + 1):
+            if any(row[index] not in (None, "") for row in rows):
+                count += 1
+    return count
+
+
+def _reject_suspicious_history_drop(
+    workbook: Workbook,
+    season: online_points.Season,
+    game_columns: Sequence[Any],
+) -> None:
+    """Refuse a likely incomplete history read before pruning old detail pages."""
+    existing_count = _existing_scored_game_count(workbook, season)
+    current_count = len(game_columns)
+    if existing_count and not current_count:
+        raise RuntimeError(
+            f"{season.name} 双打赛季分析未发现任何车次；"
+            "为防止意外清空现有明细，已停止发布"
+        )
+    if existing_count >= 4 and current_count * 2 < existing_count:
+        raise RuntimeError(
+            f"{season.name} 双打赛季本次仅识别 {current_count} 车，"
+            f"低于现有 {existing_count} 车的一半；已停止发布以防历史读取不完整"
+        )
 
 
 def _load_config(path: Path) -> tuple[str, Path, date, str]:
@@ -185,6 +265,12 @@ def run(
     )
     if active_season is None:
         raise ValueError(f"{target_day} 不在双打统计日期 {doubles_start} 之后的赛季中")
+    # A historic correction must never trim detail batches already published
+    # for later dates. Rebuild every season that has started by today (or a
+    # deliberately supplied future target), while retaining target_day only
+    # for event feedback and recall reconciliation.
+    analysis_end = max(today, target_day)
+    publication_seasons = _seasons_through(seasons, analysis_end)
     rooms = _select_rooms(args.rooms)
 
     print("Doubles points publisher", flush=True)
@@ -221,65 +307,69 @@ def run(
         )
         if day_result_callback is not None:
             day_result_callback(target_day, day_results)
-        season_results = online_points._analyze_rooms(
-            connection,
-            rooms,
-            active_season.start,
-            target_day,
-            aliases,
-            args.trust,
-            "双打赛季积分",
-            aliases_path=args.aliases,
-        )
-        ranks, points = combine_results(season_results)
-        game_columns = list(points["columns"])[1:-2]
         expected_details: list[str] = []
-        range_occurrences: defaultdict[tuple[date, date], int] = defaultdict(int)
-        for start_index in range(0, len(game_columns), GAMES_PER_SHEET):
-            end_index = min(start_index + GAMES_PER_SHEET, len(game_columns))
-            chunk_columns = game_columns[start_index:end_index]
-            first_day = _game_column_day(chunk_columns[0], active_season)
-            last_day = _game_column_day(chunk_columns[-1], active_season)
-            range_key = (first_day, last_day)
-            range_occurrences[range_key] += 1
-            name, title = _detail_sheet_identity(
-                active_season, chunk_columns, range_occurrences[range_key],
+        for season in publication_seasons:
+            season_end = min(season.end, analysis_end)
+            season_results = online_points._analyze_rooms(
+                connection,
+                rooms,
+                season.start,
+                season_end,
+                aliases,
+                args.trust,
+                f"双打{season.name}赛季积分",
+                aliases_path=args.aliases,
             )
-            chunk_ranks = _slice_matrix(ranks, start_index, end_index)
-            chunk_points = _slice_matrix(points, start_index, end_index)
-            headers, rows, overlay_indexes = online_points.daily_rows(
-                chunk_points,
-                rank_table=chunk_ranks,
-                ordinary_game_columns=set(chunk_columns),
-            )
-            desired = online_points._desired_matrix(title, headers, rows)
-            existing = workbook[name] if name in workbook.sheetnames else None
-            if not online_points._matrix_equal(existing, desired):
-                online_points._replace_daily_sheet(
-                    workbook,
-                    name,
-                    headers,
-                    rows,
-                    seasons,
-                    overlay_indexes,
-                    product_name="双打积分表",
-                    title_override=title,
+            ranks, points = combine_results(season_results)
+            ranks = _sort_matrix_game_columns(ranks, season)
+            points = _sort_matrix_game_columns(points, season)
+            game_columns = list(points["columns"])[1:-2]
+            _reject_suspicious_history_drop(workbook, season, game_columns)
+            range_occurrences: defaultdict[tuple[date, date], int] = defaultdict(int)
+            for start_index in range(0, len(game_columns), GAMES_PER_SHEET):
+                end_index = min(start_index + GAMES_PER_SHEET, len(game_columns))
+                chunk_columns = game_columns[start_index:end_index]
+                first_day = _game_column_day(chunk_columns[0], season)
+                last_day = _game_column_day(chunk_columns[-1], season)
+                range_key = (first_day, last_day)
+                range_occurrences[range_key] += 1
+                name, title = _detail_sheet_identity(
+                    season, chunk_columns, range_occurrences[range_key],
                 )
-                changed = True
-            expected_details.append(name)
-            expected_sheets.append(name)
+                chunk_ranks = _slice_matrix(ranks, start_index, end_index)
+                chunk_points = _slice_matrix(points, start_index, end_index)
+                headers, rows, overlay_indexes = online_points.daily_rows(
+                    chunk_points,
+                    rank_table=chunk_ranks,
+                    ordinary_game_columns=set(chunk_columns),
+                )
+                desired = online_points._desired_matrix(title, headers, rows)
+                existing = workbook[name] if name in workbook.sheetnames else None
+                if not online_points._matrix_equal(existing, desired):
+                    online_points._replace_daily_sheet(
+                        workbook,
+                        name,
+                        headers,
+                        rows,
+                        seasons,
+                        overlay_indexes,
+                        product_name="双打积分表",
+                        title_override=title,
+                    )
+                    changed = True
+                expected_details.append(name)
+                expected_sheets.append(name)
         stale_details = [
             name for name in workbook.sheetnames
-            if _is_generated_detail(name, seasons) and name not in expected_details
+            if _is_generated_detail(name, publication_seasons)
+            and name not in expected_details
         ]
         for name in stale_details:
             del workbook[name]
             changed = True
 
         print("[2/3] 重算双打赛季排行榜...", flush=True)
-        for season in seasons:
-            if season.start > target_day:
-                continue
+        for season in publication_seasons:
             detail_names = [
                 name for name in expected_details
                 if name.startswith(f"{season.name}(")

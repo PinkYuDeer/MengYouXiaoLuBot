@@ -547,9 +547,19 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
     selected = online_points._select_rooms(online_points.load_room_table(online_points.DEFAULT_ROOMS), rooms)
     if not selected:
         raise ValueError("没有可发布的群")
-    points_url, points_output = online_points._load_online_config(online_points.DEFAULT_ONLINE_CONFIG)
-    captain_url, captain_output = online_points._load_captain_config(online_points.DEFAULT_ONLINE_CONFIG)
+    single_selected = [room for room in selected if getattr(room, "mode", "single") == "single"]
     doubles_selected = [room for room in selected if getattr(room, "mode", "single") == "doubles"]
+    points_url = ""
+    captain_url = ""
+    points_output: Path | None = None
+    captain_output: Path | None = None
+    if single_selected:
+        points_url, points_output = online_points._load_online_config(
+            online_points.DEFAULT_ONLINE_CONFIG
+        )
+        captain_url, captain_output = online_points._load_captain_config(
+            online_points.DEFAULT_ONLINE_CONFIG
+        )
     doubles_url = ""
     doubles_output: Path | None = None
     doubles_name = ""
@@ -564,13 +574,19 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
         directory,
         day,
         [
-            points_output.resolve(), captain_output.resolve(), member_output.resolve(),
+            *(
+                [points_output.resolve(), captain_output.resolve()]
+                if single_selected
+                else []
+            ),
+            member_output.resolve(),
             *([doubles_output.resolve()] if doubles_output is not None else []),
         ],
     )
     print(f"Linux 积分发布：{day} / {'Trust' if trust else 'Strict'} / {'仅本地' if local_only else '直接上传'}", flush=True)
-    print(f"  积分：{points_output} → {points_url}", flush=True)
-    print(f"  车夫：{captain_output} → {captain_url or '首次新建'}", flush=True)
+    if single_selected:
+        print(f"  积分：{points_output} → {points_url}", flush=True)
+        print(f"  车夫：{captain_output} → {captain_url or '首次新建'}", flush=True)
     if doubles_output is not None:
         print(f"  双打：{doubles_output} → {doubles_url or '首次新建测试文档'}", flush=True)
     common = ["--date", day, "--local-only"]
@@ -578,8 +594,11 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
         # Generate and verify every local artifact before any upload, while
         # still requiring the cloud document as the cross-machine baseline.
         common.append("--require-cloud-baseline")
-    for room in rooms:
-        common.extend(["--room", room])
+    # The ordinary points and captain workbooks only accept single-mode rooms.
+    # Canonicalize explicit values through the already-validated table so a
+    # mixed `--room 2 --room 3` request remains valid.
+    for room in (single_selected if rooms else ()):
+        common.extend(["--room", room.short_name])
     if trust:
         common.append("--trust")
     report: dict[str, Any] = {"date": day, "local_only": local_only, "trust": trust,
@@ -592,24 +611,25 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
             asyncio.run(require_live_collector(room_usernames=[room.room_username for room in selected]))
             print('采集核对通过：线程心跳正常，所选群最新消息已入库。', flush=True)
         # Finish and verify ALL local artifacts before any cloud write.
-        report["stage"] = "积分工作簿生成"
         precomputed_day_results: list[Mapping[str, Any]] = []
 
         def capture_day_results(refresh_day: Any, results: Sequence[Mapping[str, Any]]) -> None:
             if refresh_day == target_day:
                 precomputed_day_results[:] = list(results)
 
-        report["points"] = online_points.run(
-            online_points.parser().parse_args(common),
-            day_result_callback=capture_day_results,
-        )
-        report['generated_files'].append(str(Path(report['points']['output']).resolve()))
-        points_state = Path(report['points']['output']).with_suffix('.state.json')
-        if points_state.is_file():
-            report['generated_files'].append(str(points_state.resolve()))
-        gc.collect()
         reusable_results: Sequence[Mapping[str, Any]] | None = None
-        if {str(result.get('room_username') or '') for result in precomputed_day_results} == {
+        if single_selected:
+            report["stage"] = "积分工作簿生成"
+            report["points"] = online_points.run(
+                online_points.parser().parse_args(common),
+                day_result_callback=capture_day_results,
+            )
+            report['generated_files'].append(str(Path(report['points']['output']).resolve()))
+            points_state = Path(report['points']['output']).with_suffix('.state.json')
+            if points_state.is_file():
+                report['generated_files'].append(str(points_state.resolve()))
+            gc.collect()
+        if single_selected and {str(result.get('room_username') or '') for result in precomputed_day_results} == {
             room.room_username for room in selected
         } and len(precomputed_day_results) == len(selected):
             reusable_results = tuple(precomputed_day_results)
@@ -618,6 +638,8 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
                 "不再重复分析明细和车夫表。",
                 flush=True,
             )
+        elif not single_selected:
+            print("所选群均为双打：跳过单打积分表和车夫表。", flush=True)
         else:
             print("本次没有可复用的自动日分析快照；明细和车夫表将各自分析。", flush=True)
         report["stage"] = "分群明细生成"
@@ -635,19 +657,20 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
         report["member_changes"] = str(member_output.resolve())
         report["generated_files"].append(str(member_output.resolve()))
         gc.collect()
-        report["stage"] = "车夫工作簿生成"
-        report["captains"] = captain_points.run(
-            captain_points.parser().parse_args(common),
-            precomputed_day_results=reusable_results,
-            # The main points calculation has already completed the stronger
-            # day-wide recall reconciliation above. Repeating it here adds a
-            # second network round-trip without changing the captain results.
-            reconcile=reusable_results is None,
-        )
-        report['generated_files'].append(str(Path(report['captains']['output']).resolve()))
-        report["anomalies"] = list({(row['type'], row['location'], row['detail']): row for row in
-                                    [*report['anomalies'], *report['captains']['anomalies']]}.values())
-        gc.collect()
+        if single_selected:
+            report["stage"] = "车夫工作簿生成"
+            report["captains"] = captain_points.run(
+                captain_points.parser().parse_args(common),
+                precomputed_day_results=reusable_results,
+                # The main points calculation has already completed the stronger
+                # day-wide recall reconciliation above. Repeating it here adds a
+                # second network round-trip without changing the captain results.
+                reconcile=reusable_results is None,
+            )
+            report['generated_files'].append(str(Path(report['captains']['output']).resolve()))
+            report["anomalies"] = list({(row['type'], row['location'], row['detail']): row for row in
+                                        [*report['anomalies'], *report['captains']['anomalies']]}.values())
+            gc.collect()
         if doubles_output is not None:
             report["stage"] = "双打积分工作簿生成"
             doubles_arguments = [
@@ -683,12 +706,20 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
             client = online_points.KdocsClient()
             # Check existing targets/permissions before the first replacement.
             report["stage"] = "云端文档权限检查"
-            point_info = client.file_info(points_url)
-            captain_info = client.file_info(captain_url) if captain_url else None
+            point_info = client.file_info(points_url) if "points" in report else None
+            captain_info = client.file_info(captain_url) if "captains" in report and captain_url else None
             doubles_info = client.file_info(doubles_url) if doubles_url else None
             targets = [
-                ("points", points_output, point_info),
-                ("captains", captain_output, captain_info),
+                *(
+                    [("points", points_output, point_info)]
+                    if "points" in report
+                    else []
+                ),
+                *(
+                    [("captains", captain_output, captain_info)]
+                    if "captains" in report
+                    else []
+                ),
                 *(
                     [("doubles", doubles_output, doubles_info)]
                     if doubles_output is not None

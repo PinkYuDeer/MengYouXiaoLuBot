@@ -235,6 +235,71 @@ class PublishAttachmentsTests(unittest.TestCase):
             self.assertEqual(report['notification'], 'none')
             self.assertNotIn('attachment', report)
 
+    def test_doubles_only_publish_skips_single_workbooks(self):
+        """An explicit 3-group publish must not invoke single-mode generators."""
+        from datetime import date
+
+        from wechat_group_stats import captain_points, doubles_points, linux_pipeline, online_points
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            output = base / 'outputs/online'
+            output.mkdir(parents=True)
+            points = output / '积分.xlsx'
+            captains = output / '队长.xlsx'
+            doubles = output / '双打.xlsx'
+            details = output / 'points-3-2026-09-19.xlsx'
+            member_changes = output / '微信群成员变动.xlsx'
+            room = SimpleNamespace(
+                label='3群', short_name='3', room_username='doubles@chatroom', mode='doubles',
+            )
+
+            def export_details(**kwargs):
+                self.assertEqual(kwargs['rooms'], ['3'])
+                self.assertIsNone(kwargs['precomputed_results'])
+                details.write_bytes(b'details')
+                kwargs['audit']['generated_files'].append(str(details))
+                kwargs['audit']['registration']['complete'] = True
+                return [details]
+
+            def export_members(*, rooms, output):
+                self.assertEqual(rooms, ['3'])
+                output.write_bytes(b'members')
+                return output
+
+            def export_doubles(args, **_kwargs):
+                self.assertEqual(args.date, '2026-09-19')
+                self.assertTrue(args.trust)
+                self.assertTrue(args.local_only)
+                doubles.write_bytes(b'doubles')
+                return {'output': str(doubles)}
+
+            with (
+                patch.object(linux_pipeline, 'ROOT', base),
+                patch.object(online_points, '_load_online_config', return_value=('points-url', points)),
+                patch.object(online_points, '_load_captain_config', return_value=('captains-url', captains)),
+                patch.object(doubles_points, '_load_config', return_value=(
+                    'doubles-url', doubles, date(2026, 9, 12), '双打.xlsx',
+                )),
+                patch.object(online_points, '_select_rooms', return_value=[room]),
+                patch.object(online_points, 'run', side_effect=AssertionError('single points must be skipped')),
+                patch.object(captain_points, 'run', side_effect=AssertionError('captains must be skipped')),
+                patch.object(linux_pipeline, 'export_workbooks', side_effect=export_details),
+                patch.object(linux_pipeline, 'export_member_changes_workbook', side_effect=export_members),
+                patch.object(doubles_points, 'run', side_effect=export_doubles),
+            ):
+                args = linux_pipeline.parser().parse_args([
+                    'publish', '-Date', '2026-09-19', '-Room', '3', '-Trust', '-LocalOnly',
+                ])
+                report = linux_pipeline.publish(args, load_settings())
+
+            self.assertNotIn('points', report)
+            self.assertNotIn('captains', report)
+            self.assertEqual(report['doubles']['output'], str(doubles))
+            self.assertEqual(report['details'], [str(details)])
+            self.assertEqual(report['member_changes'], str(member_changes.resolve()))
+            self.assertEqual(report['notification'], 'none')
+
     def test_upload_mode_passes_generated_zip_and_registration_to_notifier(self):
         with tempfile.TemporaryDirectory() as directory:
             report = self.run_fake(directory, local_only=False)
