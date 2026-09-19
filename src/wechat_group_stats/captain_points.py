@@ -382,7 +382,12 @@ def _sync_captain_daily_from_cloud(
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description="生成并推送队长开车统计表")
     root.add_argument("--date", help="要更新的日期，默认昨天（Asia/Shanghai）")
-    root.add_argument("--room", action="append", default=[], help="群简称；可重复，默认全部群")
+    root.add_argument(
+        "--room",
+        action="append",
+        default=[],
+        help="兼容保留；车夫表固定汇总全部积分群",
+    )
     root.add_argument("--trust", action="store_true", help="采用中高可信度匹配")
     root.add_argument("--local-only", action="store_true", help="只生成本地文件，不上传")
     root.add_argument("--force", action="store_true", help="即使内容相同也重新上传")
@@ -415,7 +420,13 @@ def run(
     configured_url, configured_output = _load_config(args.online_config)
     url = str(args.url or configured_url).strip()
     output = (args.output or configured_output).resolve()
-    rooms = _select_rooms(load_room_table(args.rooms), args.room, mode="single")
+    # A captain starts a car irrespective of whether that car is a single or
+    # doubles match.  This is one shared board, so accepting a room filter
+    # would silently replace a daily total with a partial result.  Always
+    # analyse every configured scoring room (including pending cars).
+    if args.room:
+        print("  车夫表固定汇总全部积分群；已忽略 --room 筛选。", flush=True)
+    rooms = _select_rooms(load_room_table(args.rooms), ())
     aliases = load_aliases(args.aliases)
 
     if args.no_startup_summary:

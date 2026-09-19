@@ -1673,7 +1673,7 @@ def publish_day(
     )
 
     captain_result: dict[str, Any] = {}
-    if "single" in profiles:
+    if profiles:
         captain_url, captain_output = online_points._load_captain_config(online_config)
         captain_arguments = [
             "--date", day,
@@ -1686,13 +1686,22 @@ def publish_day(
         ]
         if trust:
             captain_arguments.append("--trust")
-        single_results = [
-            result for result in captured[day]
-            if _room_mode(str(result.get("room_username") or "")) == "single"
-        ]
+        # The captain workbook aggregates both formats.  A mode-specific
+        # realtime event only captured one side of the board, so reuse the
+        # snapshot only when every configured scoring mode was published in
+        # this pass.  Otherwise let captain_points reanalyse all rooms rather
+        # than overwriting a daily sheet with a partial result.
+        configured_modes = {
+            row.mode for row in load_room_table(online_points.DEFAULT_ROOMS)
+        }
+        captain_results = (
+            captured[day]
+            if configured_modes.issubset(set(profiles))
+            else None
+        )
         captain_result = captain_points.run(
             captain_points.parser().parse_args(captain_arguments),
-            precomputed_day_results=single_results,
+            precomputed_day_results=captain_results,
             reconcile=False,
         )
     published = (
@@ -2732,8 +2741,6 @@ def build_bot_response(
     doubles = _room_mode(event.room_username) == "doubles"
 
     if event.kind == "bot_captain":
-        if doubles:
-            return "双打车夫排行榜尚未启用；积分、场次和综合查询已使用双打数据。"
         captain_snapshot = _load_captain_leaderboard(
             season.name, online_config=online_config,
         )
@@ -2786,6 +2793,16 @@ def build_bot_response(
         None,
     )
     if match is None:
+        # In doubles a player who has not yet scored is still a valid target
+        # for the encouragement command.  Treat it as zero recorded games
+        # instead of reporting an identity/lookup error.
+        if doubles and event.kind == "bot_praise":
+            return _nonrepeating_pool_choice(
+                _random_pool("15", PRAISE_LOW_GAMES_POOL),
+                seed,
+                state,
+                "bot-praise-low-games",
+            )
         return f"{season.name} 中没有找到 {battle_id} 的积分记录。"
     battle_id, totals = match
     points = totals["points"]
@@ -2812,7 +2829,7 @@ def build_bot_response(
         average, eligible_averages,
     )
     captain_record = None
-    if event.kind in {"bot_summary", "bot_praise"} and not doubles:
+    if event.kind in {"bot_summary", "bot_praise"}:
         captain_record = _matching_captain_record(
             _load_captain_leaderboard(season.name, online_config=online_config),
             normalized,

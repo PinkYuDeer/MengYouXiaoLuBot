@@ -444,6 +444,18 @@ class BotResponseTests(unittest.TestCase):
         self.assertIn("积分：42 分", response)
         self.assertIn("场次：7 场", response)
 
+    def test_doubles_praise_for_unscored_player_uses_low_games_pool(self) -> None:
+        state = self.state(leaderboard_row(10, 2))
+        state["leaderboard_snapshots"]["doubles:S3"] = {
+            "其他玩家#4321": leaderboard_row(42, 7),
+        }
+
+        with mock.patch.object(realtime, "_room_mode", return_value="doubles"):
+            response = self.build(self.event("bot_praise", key="doubles-unscored"), state)
+
+        self.assertIn(response, PRAISE_LOW_GAMES_POOL)
+        self.assertNotIn("没有找到", response)
+
     def test_car_invite_returns_standalone_relay_template_with_captain(self) -> None:
         state = self.state(leaderboard_row(10, 2))
         event = self.event("bot_car_invite", key="invite")
@@ -843,6 +855,21 @@ class BotResponseTests(unittest.TestCase):
         self.assertIn("车夫排名：第 1 名", response)
         self.assertIn("数据截至：09-10 11:58", response)
         self.assertTrue(any(text in response for text in HIGH_CAPTAIN_EASTER_EGG_POOL))
+
+    def test_doubles_captain_query_uses_shared_captain_board(self) -> None:
+        state = self.state(leaderboard_row(10, 2))
+        board = {"玩家#1234": 4, "其他队长#4321": 3}
+
+        with mock.patch.object(realtime, "_room_mode", return_value="doubles"):
+            response = self.build(
+                self.event("bot_captain", key="doubles-captain"),
+                state,
+                captain_snapshot=(board, EVENT_TIME),
+            )
+
+        self.assertIn("开车次数：4 次", response)
+        self.assertIn("车夫排名：第 1 名", response)
+        self.assertNotIn("尚未启用", response)
 
     def test_captain_easter_egg_requires_at_least_ten_cars(self) -> None:
         state = self.state(leaderboard_row(10, 2))

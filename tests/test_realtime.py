@@ -151,7 +151,9 @@ class RealtimeEventTests(unittest.TestCase):
             return {"season": "S3"}
 
         def publish_captains(_args, *, precomputed_day_results, reconcile):
-            self.assertEqual(precomputed_day_results, [])
+            # A single-mode realtime pass cannot safely replace the shared
+            # captain day sheet after doubles were added to that board.
+            self.assertIsNone(precomputed_day_results)
             self.assertFalse(reconcile)
             return {"ok": True}
 
@@ -176,6 +178,56 @@ class RealtimeEventTests(unittest.TestCase):
             )
         self.assertEqual(result, {"season": "S3"})
         self.assertEqual(captains, {"ok": True})
+
+    def test_realtime_doubles_publish_rebuilds_shared_captain_board(self) -> None:
+        class SeasonStub:
+            name = "S3"
+
+        captured = [{"room_username": "doubles@chatroom", "car_table": []}]
+
+        def publish_doubles(_args, *, day_result_callback, leaderboard_result_callback):
+            day_result_callback(date(2026, 9, 9), captured)
+            leaderboard_result_callback(SeasonStub(), {})
+            return {"season": "S3"}
+
+        def publish_captains(args, *, precomputed_day_results, reconcile):
+            self.assertTrue(args.local_authoritative)
+            # The actual configured board has both modes, so a doubles-only
+            # pass must rebuild all rooms rather than drop that day's singles.
+            self.assertIsNone(precomputed_day_results)
+            self.assertFalse(reconcile)
+            return {"ok": "doubles"}
+
+        with mock.patch(
+            "wechat_group_stats.realtime.doubles_points.run", side_effect=publish_doubles,
+        ), mock.patch(
+            "wechat_group_stats.realtime.online_points._load_captain_config",
+            return_value=("https://example.invalid/captains", Path("captains.xlsx")),
+        ), mock.patch(
+            "wechat_group_stats.realtime.captain_points.run", side_effect=publish_captains,
+        ), mock.patch(
+            "wechat_group_stats.realtime.load_room_table",
+            return_value=(
+                RoomRow("单打群", "2", "single@chatroom", "single"),
+                RoomRow("双打群", "3", "doubles@chatroom", "doubles"),
+            ),
+        ), mock.patch(
+            "wechat_group_stats.realtime.write_day_snapshot",
+            return_value=(Path("snapshot.json"), {"input_digest": "test"}),
+        ):
+            result, captains, results, _, _, _ = publish_day(
+                "2026-09-09",
+                trust=True,
+                online_config=Path("online.json"),
+                database=Path("messages.db"),
+                realtime_url="https://example.invalid/points",
+                realtime_output=Path("points.xlsx"),
+                profiles=("doubles",),
+            )
+
+        self.assertEqual(result["profiles"]["doubles"]["season"], "S3")
+        self.assertEqual(captains, {"ok": "doubles"})
+        self.assertEqual(results, captured)
 
     def test_poll_detects_score_and_its_later_recall_and_advances_all_rows(self) -> None:
         score = "第一名:甲\n第二名:乙\n第三名:丙\n第四名:丁\n@萌友小鹿机器人"

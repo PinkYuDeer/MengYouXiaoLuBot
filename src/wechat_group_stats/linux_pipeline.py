@@ -557,6 +557,7 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
         points_url, points_output = online_points._load_online_config(
             online_points.DEFAULT_ONLINE_CONFIG
         )
+    if selected:
         captain_url, captain_output = online_points._load_captain_config(
             online_points.DEFAULT_ONLINE_CONFIG
         )
@@ -574,11 +575,8 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
         directory,
         day,
         [
-            *(
-                [points_output.resolve(), captain_output.resolve()]
-                if single_selected
-                else []
-            ),
+            *([points_output.resolve()] if points_output is not None else []),
+            *([captain_output.resolve()] if captain_output is not None else []),
             member_output.resolve(),
             *([doubles_output.resolve()] if doubles_output is not None else []),
         ],
@@ -586,6 +584,7 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
     print(f"Linux 积分发布：{day} / {'Trust' if trust else 'Strict'} / {'仅本地' if local_only else '直接上传'}", flush=True)
     if single_selected:
         print(f"  积分：{points_output} → {points_url}", flush=True)
+    if selected:
         print(f"  车夫：{captain_output} → {captain_url or '首次新建'}", flush=True)
     if doubles_output is not None:
         print(f"  双打：{doubles_output} → {doubles_url or '首次新建测试文档'}", flush=True)
@@ -594,13 +593,20 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
         # Generate and verify every local artifact before any upload, while
         # still requiring the cloud document as the cross-machine baseline.
         common.append("--require-cloud-baseline")
-    # The ordinary points and captain workbooks only accept single-mode rooms.
-    # Canonicalize explicit values through the already-validated table so a
-    # mixed `--room 2 --room 3` request remains valid.
+    # The ordinary points workbook only accepts single-mode rooms.  Canonicalize
+    # explicit values through the already-validated table so a mixed
+    # `--room 2 --room 3` request remains valid.
     for room in (single_selected if rooms else ()):
         common.extend(["--room", room.short_name])
     if trust:
         common.append("--trust")
+    captain_common = ["--date", day, "--local-only"]
+    if not local_only:
+        captain_common.append("--require-cloud-baseline")
+    # The shared captain workbook always covers every configured scoring room;
+    # a per-room request must not overwrite its daily total with a subset.
+    if trust:
+        captain_common.append("--trust")
     report: dict[str, Any] = {"date": day, "local_only": local_only, "trust": trust,
                                "anomalies": [], "uploads": {}, "error": None,
                                'registration': {'rooms': [], 'complete': False}, 'generated_files': []}
@@ -639,7 +645,7 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
                 flush=True,
             )
         elif not single_selected:
-            print("所选群均为双打：跳过单打积分表和车夫表。", flush=True)
+            print("所选群均为双打：跳过单打积分表；车夫表仍统计本次双打车次。", flush=True)
         else:
             print("本次没有可复用的自动日分析快照；明细和车夫表将各自分析。", flush=True)
         report["stage"] = "分群明细生成"
@@ -657,10 +663,10 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
         report["member_changes"] = str(member_output.resolve())
         report["generated_files"].append(str(member_output.resolve()))
         gc.collect()
-        if single_selected:
+        if selected:
             report["stage"] = "车夫工作簿生成"
             report["captains"] = captain_points.run(
-                captain_points.parser().parse_args(common),
+                captain_points.parser().parse_args(captain_common),
                 precomputed_day_results=reusable_results,
                 # The main points calculation has already completed the stronger
                 # day-wide recall reconciliation above. Repeating it here adds a

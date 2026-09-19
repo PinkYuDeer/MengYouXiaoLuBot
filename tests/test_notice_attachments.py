@@ -235,8 +235,8 @@ class PublishAttachmentsTests(unittest.TestCase):
             self.assertEqual(report['notification'], 'none')
             self.assertNotIn('attachment', report)
 
-    def test_doubles_only_publish_skips_single_workbooks(self):
-        """An explicit 3-group publish must not invoke single-mode generators."""
+    def test_doubles_only_publish_skips_single_points_but_updates_captains(self):
+        """An explicit 3-group publish still updates the shared captain board."""
         from datetime import date
 
         from wechat_group_stats import captain_points, doubles_points, linux_pipeline, online_points
@@ -274,6 +274,15 @@ class PublishAttachmentsTests(unittest.TestCase):
                 doubles.write_bytes(b'doubles')
                 return {'output': str(doubles)}
 
+            def export_captains(args, *, precomputed_day_results, reconcile):
+                self.assertEqual(args.room, [])
+                self.assertTrue(args.trust)
+                self.assertTrue(args.local_only)
+                self.assertIsNone(precomputed_day_results)
+                self.assertTrue(reconcile)
+                captains.write_bytes(b'captains')
+                return {'output': str(captains), 'anomalies': []}
+
             with (
                 patch.object(linux_pipeline, 'ROOT', base),
                 patch.object(online_points, '_load_online_config', return_value=('points-url', points)),
@@ -283,7 +292,7 @@ class PublishAttachmentsTests(unittest.TestCase):
                 )),
                 patch.object(online_points, '_select_rooms', return_value=[room]),
                 patch.object(online_points, 'run', side_effect=AssertionError('single points must be skipped')),
-                patch.object(captain_points, 'run', side_effect=AssertionError('captains must be skipped')),
+                patch.object(captain_points, 'run', side_effect=export_captains),
                 patch.object(linux_pipeline, 'export_workbooks', side_effect=export_details),
                 patch.object(linux_pipeline, 'export_member_changes_workbook', side_effect=export_members),
                 patch.object(doubles_points, 'run', side_effect=export_doubles),
@@ -294,7 +303,7 @@ class PublishAttachmentsTests(unittest.TestCase):
                 report = linux_pipeline.publish(args, load_settings())
 
             self.assertNotIn('points', report)
-            self.assertNotIn('captains', report)
+            self.assertEqual(report['captains']['output'], str(captains))
             self.assertEqual(report['doubles']['output'], str(doubles))
             self.assertEqual(report['details'], [str(details)])
             self.assertEqual(report['member_changes'], str(member_changes.resolve()))

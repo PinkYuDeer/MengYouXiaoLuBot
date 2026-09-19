@@ -160,6 +160,7 @@ def test_realtime_captain_build_reuses_precomputed_points_snapshot() -> None:
         }]
         args = parser().parse_args([
             "--date", "2026-09-09",
+            "--room", "3",
             "--database", str(database),
             "--rooms", str(rooms),
             "--aliases", str(aliases),
@@ -179,5 +180,72 @@ def test_realtime_captain_build_reuses_precomputed_points_snapshot() -> None:
             self_sheet = workbook["S3(9.9)"]
             assert self_sheet["B3"].value == "队长#1234"
             assert self_sheet["C3"].value == 1
+        finally:
+            workbook.close()
+
+
+def test_captain_build_accepts_doubles_room_snapshot() -> None:
+    """The shared captain workbook must retain double-match captains too."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        database = root / "stats.db"
+        sqlite3.connect(database).close()
+        rooms = root / "rooms.csv"
+        rooms.write_text(
+            "群名,简称,房间ID,模式\n双打群,3,doubles@chatroom,双打\n",
+            encoding="utf-8",
+        )
+        aliases = root / "aliases.csv"
+        aliases.write_text("模板中ID,群昵称ID,战网ID\n", encoding="utf-8")
+        seasons = root / "seasons.csv"
+        seasons.write_text(
+            "赛季,开始日期,结束日期,自动统计开始日期,历史积分工作表,封档\n"
+            "S3,2026-09-09,2026-09-09,2026-09-09,,否\n",
+            encoding="utf-8",
+        )
+        online = root / "online.json"
+        online.write_text(
+            json.dumps({"captain_url": "", "captain_output": str(root / "captains.xlsx")}),
+            encoding="utf-8",
+        )
+        results = [{
+            "room_username": "doubles@chatroom",
+            "room_short_name": "3",
+            "car_table": [
+                {
+                    "scoring_status": "已记分",
+                    "pending_ids": [],
+                    "captain_id": "双打队长",
+                    "captain_battle_id": "双打队长#3000",
+                    "final_message": {"message_key": "scored"},
+                },
+                {
+                    "scoring_status": "待确认：选手甲",
+                    "pending_ids": ["选手甲"],
+                    "captain_id": "双打队长",
+                    "captain_battle_id": "双打队长#3000",
+                    "final_message": {"message_key": "pending"},
+                },
+            ],
+            "valid_messages": [],
+            "pending_messages": [],
+        }]
+        args = parser().parse_args([
+            "--date", "2026-09-09",
+            "--database", str(database),
+            "--rooms", str(rooms),
+            "--aliases", str(aliases),
+            "--seasons", str(seasons),
+            "--online-config", str(online),
+            "--local-only",
+        ])
+        with patch("wechat_group_stats.captain_points._analyze_rooms") as analyze:
+            result = run(args, precomputed_day_results=results, reconcile=False)
+            analyze.assert_not_called()
+        workbook = load_workbook(result["output"], read_only=True, data_only=True)
+        try:
+            sheet = workbook["S3(9.9)"]
+            assert sheet["B3"].value == "双打队长#3000"
+            assert sheet["C3"].value == 2
         finally:
             workbook.close()
