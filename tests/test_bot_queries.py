@@ -40,6 +40,7 @@ from wechat_group_stats.realtime import (
     parse_bot_command_request,
     read_new_events,
     _load_captain_leaderboard,
+    _current_season_for_event,
 )
 
 
@@ -73,6 +74,23 @@ def leaderboard_row(points: int, games: int, average_points: int | None = None) 
 
 
 class BotCommandParserTests(unittest.TestCase):
+    def test_realtime_season_switches_at_beijing_midnight(self) -> None:
+        before = RealtimeEvent(
+            "bot_summary", ROOM, "before-s4",
+            int(datetime(2026, 9, 20, 23, 59, 59, tzinfo=TZ).timestamp()),
+        )
+        after = RealtimeEvent(
+            "bot_summary", ROOM, "after-s4",
+            int(datetime(2026, 9, 21, 0, 0, 0, tzinfo=TZ).timestamp()),
+        )
+
+        before_season = _current_season_for_event(before)
+        after_season = _current_season_for_event(after)
+        self.assertIsNotNone(before_season)
+        self.assertIsNotNone(after_season)
+        self.assertEqual(before_season.name, "S3")
+        self.assertEqual(after_season.name, "S4")
+
     def test_car_invite_pool_uses_relay_preparation_copy(self) -> None:
         self.assertEqual(CAR_INVITE_POOL, EXPECTED_CAR_INVITE_POOL)
 

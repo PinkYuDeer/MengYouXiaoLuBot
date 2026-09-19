@@ -15,6 +15,7 @@ from unittest.mock import patch
 from openpyxl import Workbook, load_workbook
 
 from wechat_group_stats.online_points import (
+    DEFAULT_SEASONS,
     PointTotals,
     Season,
     _cloud_daily_matrices,
@@ -50,6 +51,19 @@ from wechat_group_stats.online_points import (
 
 
 class SeasonConfigTest(unittest.TestCase):
+    def test_production_config_switches_from_s3_to_s4_on_september_21(self) -> None:
+        seasons = load_seasons(DEFAULT_SEASONS)
+        s3 = next(item for item in seasons if item.name == "S3")
+        s4 = next(item for item in seasons if item.name == "S4")
+
+        self.assertEqual(s3.end, date(2026, 9, 20))
+        self.assertEqual(s4.start, date(2026, 9, 21))
+        self.assertEqual(s4.automatic_start, date(2026, 9, 21))
+        self.assertEqual(s4.end, date(2026, 10, 25))
+        self.assertEqual(s4.legacy_sheets, ())
+        self.assertFalse(s3.archived)
+        self.assertFalse(s4.archived)
+
     def test_loads_cutover_and_selects_season_by_date(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "seasons.csv"
