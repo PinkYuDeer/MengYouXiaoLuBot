@@ -2399,6 +2399,15 @@ def _build_car_command_messages(
         intro = _nonrepeating_pool_choice(
             _random_pool("02", CAR_DEPART_POOL), seed, state, "bot-car-depart-intro",
         )
+        # Doubles use four shared placements every day.  In particular, do
+        # not let a Sunday route fall through to the single-mode overlay
+        # template: it would award pair sums instead of 8/6/4/2 per player.
+        if is_doubles:
+            doubles_header = f"八排双打  {note}" if note else "八排双打"
+            ranks = "\n".join(
+                f"第{rank}名:\n第{rank}名:" for rank in "一二三四"
+            )
+            return intro, f"{doubles_header}\n队长：{captain}\n{ranks}"
         if _is_sunday(event):
             roster = _latest_complete_relay_roster(
                 connection, event, captain, aliases_path=aliases_path,

@@ -456,6 +456,32 @@ class BotResponseTests(unittest.TestCase):
         self.assertIn(response, PRAISE_LOW_GAMES_POOL)
         self.assertNotIn("没有找到", response)
 
+    def test_doubles_praise_uses_doubles_scores_and_shared_captain_board(self) -> None:
+        # The ordinary board deliberately makes this player a triple-easter-egg
+        # candidate.  A doubles command must ignore it, use the modest doubles
+        # scores below, and still use the universal captain board.
+        state = self.state({
+            "points": 500, "games": 20, "average_points": 140, "average_games": 20,
+        }, others=19)
+        state["leaderboard_snapshots"]["doubles:S3"] = {
+            "玩家#1234": leaderboard_row(10, 20, average_points=20),
+            **{
+                f"双打对手{index}#7{index:03d}": leaderboard_row(100, 20, average_points=200)
+                for index in range(19)
+            },
+        }
+        captain_board = {"玩家#1234": 10}
+        captain_board.update({f"队长{index}#8{index:03d}": 9 for index in range(19)})
+
+        with mock.patch.object(realtime, "_room_mode", return_value="doubles"):
+            response = self.build(
+                self.event("bot_praise", key="doubles-shared-captain"),
+                state,
+                captain_snapshot=(captain_board, EVENT_TIME),
+            )
+
+        self.assertIn(response, PRAISE_HIGH_CAPTAIN_POOL)
+
     def test_car_invite_returns_standalone_relay_template_with_captain(self) -> None:
         state = self.state(leaderboard_row(10, 2))
         event = self.event("bot_car_invite", key="invite")
@@ -502,6 +528,27 @@ class BotResponseTests(unittest.TestCase):
             "第三名:", "第三名:", "第四名:", "第四名:",
         ])
         self.assertTrue(all(name in pairing for name in roster))
+
+    def test_doubles_depart_uses_paired_template_even_on_sunday(self) -> None:
+        sunday = int(datetime(2026, 9, 13, 20, 0, tzinfo=TZ).timestamp())
+        event = RealtimeEvent(
+            "bot_car_depart", ROOM, "doubles-sunday-depart", sunday,
+            content="周日双打", sender_mention_name="玩家#1234",
+            sender_username="wxid-player", sender_room_nickname="玩家#1234",
+        )
+
+        with mock.patch.object(realtime, "_room_mode", return_value="doubles"):
+            response = self.build(event, self.state(leaderboard_row(10, 2)))
+
+        self.assertTrue(any(response.startswith(text) for text in CAR_DEPART_POOL))
+        template = response.split("\n\n", 1)[1]
+        self.assertEqual(template.splitlines(), [
+            "八排双打  周日双打",
+            "队长：玩家#1234",
+            "第一名:", "第一名:", "第二名:", "第二名:",
+            "第三名:", "第三名:", "第四名:", "第四名:",
+        ])
+        self.assertNotIn("积分叠加日模板", template)
 
     def test_random_eight_is_deterministic_four_pair_message(self) -> None:
         event = self.event("bot_random_eight", key="random-eight")
