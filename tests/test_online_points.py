@@ -38,6 +38,7 @@ from wechat_group_stats.online_points import (
     _sheet_day,
     _sync_points_daily_from_cloud,
     _hide_leaderboard_total_column,
+    _seasons_started_through,
     apply_game_adjustments,
     daily_rows,
     leaderboard_rows,
@@ -63,6 +64,21 @@ class SeasonConfigTest(unittest.TestCase):
         self.assertEqual(s4.legacy_sheets, ())
         self.assertFalse(s3.archived)
         self.assertFalse(s4.archived)
+
+    def test_future_season_stays_dormant_until_its_start(self) -> None:
+        seasons = (
+            Season("S3", date(2026, 8, 3), date(2026, 9, 20), date(2026, 8, 31), ()),
+            Season("S4", date(2026, 9, 21), date(2026, 10, 25), date(2026, 9, 21), ()),
+        )
+
+        self.assertEqual(
+            [item.name for item in _seasons_started_through(seasons, date(2026, 9, 20))],
+            ["S3"],
+        )
+        self.assertEqual(
+            [item.name for item in _seasons_started_through(seasons, date(2026, 9, 21))],
+            ["S3", "S4"],
+        )
 
     def test_loads_cutover_and_selects_season_by_date(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

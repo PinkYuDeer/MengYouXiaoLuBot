@@ -233,6 +233,13 @@ def load_seasons(path: Path) -> tuple[Season, ...]:
     return tuple(seasons)
 
 
+def _seasons_started_through(
+    seasons: Sequence[Season], cutoff: date,
+) -> tuple[Season, ...]:
+    """Keep future season configuration dormant until its calendar start."""
+    return tuple(season for season in seasons if season.start <= cutoff)
+
+
 def load_historical_baseline(path: Path) -> dict[str, dict[str, PointTotals]]:
     if not path.is_file():
         return {}
@@ -2389,6 +2396,7 @@ def run(
     today = datetime.now(TIMEZONE).date()
     target_day = _parse_date(args.date, "--date") if args.date else today - timedelta(days=1)
     seasons = load_seasons(args.seasons)
+    publication_seasons = _seasons_started_through(seasons, max(today, target_day))
     game_adjustments = load_game_adjustments(args.game_adjustments, seasons)
     active_season = next((season for season in seasons if season.start <= target_day <= season.end), None)
     if active_season is None:
@@ -2498,7 +2506,7 @@ def run(
     fixed_baseline = load_historical_baseline(args.historical_baseline)
     unfixed_seasons = {
         season.name
-        for season in seasons
+        for season in publication_seasons
         if not season.archived and season.name not in fixed_baseline
     }
     legacy = load_legacy_scores(args.legacy_workbook, seasons) if unfixed_seasons else {}
@@ -2654,7 +2662,16 @@ def run(
         if day_name not in expected_sheets:
             expected_sheets.append(day_name)
 
+        publication_names = {season.name for season in publication_seasons}
         for season in seasons:
+            if season.name in publication_names:
+                continue
+            future_ranking = f"{season.name}排行榜"
+            if future_ranking in workbook.sheetnames:
+                del workbook[future_ranking]
+                changed = True
+
+        for season in publication_seasons:
             name = f"{season.name}排行榜"
             if season.archived:
                 if name not in workbook.sheetnames:

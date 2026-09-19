@@ -535,6 +535,30 @@ def _new_state(message_rowid: int = 0, recall_rowid: int = 0) -> dict[str, Any]:
     }
 
 
+def _ensure_configured_leaderboard_snapshots(
+    state: dict[str, Any],
+    *,
+    seasons_path: Path = online_points.DEFAULT_SEASONS,
+) -> tuple[str, ...]:
+    """Predeclare empty single/doubles boards for clean season cutovers.
+
+    A configured future season must not be visible in the published workbook,
+    but its in-memory query namespace needs to exist at midnight before the
+    first car is scored. Existing (including invalid) snapshots are never
+    overwritten, so normal validation still fails closed on corrupt data.
+    """
+    snapshots = state.setdefault("leaderboard_snapshots", {})
+    if not isinstance(snapshots, dict):
+        raise RuntimeError("实时状态字段损坏：leaderboard_snapshots")
+    added: list[str] = []
+    for season in online_points.load_seasons(seasons_path):
+        for key in (season.name, f"doubles:{season.name}"):
+            if key not in snapshots:
+                snapshots[key] = {}
+                added.append(key)
+    return tuple(added)
+
+
 def _pending_batch_key(day: str, room_username: str) -> str:
     """A stable state key; NUL cannot occur in a WeChat room username."""
     return f"{day}\0{room_username}"
@@ -4743,6 +4767,7 @@ def bootstrap(
     finally:
         connection.close()
     state = _new_state(message_cursor, recall_cursor)
+    _ensure_configured_leaderboard_snapshots(state)
     write_json(state_path, state)
     day = datetime.now(online_points.TIMEZONE).date().isoformat()
     try:
@@ -4788,6 +4813,13 @@ def serve(
     if not realtime_url:
         raise RuntimeError("实时在线文档尚未建立；请先运行 realtime bootstrap")
     state = load_state(state_path)
+    initialized_boards = _ensure_configured_leaderboard_snapshots(state)
+    if initialized_boards:
+        write_json(state_path, state)
+        print(
+            "已预置赛季查询快照：" + "、".join(initialized_boards),
+            flush=True,
+        )
     room_rows = load_room_table(online_points.DEFAULT_ROOMS)
     room_usernames = [room.room_username for room in room_rows]
     if not room_usernames:
@@ -4838,6 +4870,7 @@ def serve(
             room_usernames = [room.room_username for room in room_rows]
             if not room_usernames:
                 raise RuntimeError("群组简称表中没有群")
+            _ensure_configured_leaderboard_snapshots(state)
             observed_input_digest = current_input_digest
             enqueue_events(
                 state,

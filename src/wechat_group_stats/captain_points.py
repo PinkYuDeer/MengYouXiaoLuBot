@@ -413,6 +413,7 @@ def run(
 ) -> dict[str, Any]:
     today = datetime.now(TIMEZONE).date()
     target_day = _parse_date(args.date, "--date") if args.date else today - timedelta(days=1)
+    publication_day = max(today, target_day)
     seasons = load_seasons(args.seasons)
     active = next((item for item in seasons if item.start <= target_day <= item.end), None)
     if active is None:
@@ -537,7 +538,12 @@ def run(
                 day = _sheet_day(name, seasons)
                 if day is not None and season.start <= day <= season.end and day >= CAPTAIN_START:
                     counts.update(_sheet_counts(workbook[name]))
-            if not counts:
+            # At the exact season cutover the midnight job still rebuilds the
+            # preceding day. Publish an empty current-season board so captain
+            # queries say "没有开车记录" instead of "正在初始化" before the
+            # first new-season car. Older seasons without captain data remain
+            # absent.
+            if not counts and not (season.start <= publication_day <= season.end):
                 continue
             name = f"{season.name}排行榜"
             rows = _competition_rows(counts)

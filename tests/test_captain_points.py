@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import tempfile
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -247,5 +247,57 @@ def test_captain_build_accepts_doubles_room_snapshot() -> None:
             sheet = workbook["S3(9.9)"]
             assert sheet["B3"].value == "双打队长#3000"
             assert sheet["C3"].value == 2
+        finally:
+            workbook.close()
+
+
+def test_midnight_previous_day_publish_creates_empty_new_season_ranking() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        database = root / "stats.db"
+        sqlite3.connect(database).close()
+        rooms = root / "rooms.csv"
+        rooms.write_text(
+            "群名,简称,房间ID\n测试群,2,123456789@chatroom\n",
+            encoding="utf-8",
+        )
+        aliases = root / "aliases.csv"
+        aliases.write_text("模板中ID,群昵称ID,战网ID\n", encoding="utf-8")
+        seasons = root / "seasons.csv"
+        seasons.write_text(
+            "赛季,开始日期,结束日期,自动统计开始日期,历史积分工作表,封档\n"
+            "S3,2026-09-20,2026-09-20,2026-09-20,,否\n"
+            "S4,2026-09-21,2026-10-25,2026-09-21,,否\n",
+            encoding="utf-8",
+        )
+        online = root / "online.json"
+        online.write_text(
+            json.dumps({"captain_url": "", "captain_output": str(root / "captains.xlsx")}),
+            encoding="utf-8",
+        )
+        args = parser().parse_args([
+            "--date", "2026-09-20",
+            "--database", str(database),
+            "--rooms", str(rooms),
+            "--aliases", str(aliases),
+            "--seasons", str(seasons),
+            "--online-config", str(online),
+            "--local-only",
+        ])
+        fake_now = type(
+            "FakeDateTime",
+            (),
+            {"now": staticmethod(lambda _timezone: datetime(2026, 9, 21, 0, 0, 1))},
+        )
+        with patch("wechat_group_stats.captain_points.datetime", fake_now), patch(
+            "wechat_group_stats.captain_points._analyze_rooms", return_value=[]
+        ):
+            result = run(args, reconcile=False)
+
+        workbook = load_workbook(result["output"], read_only=True, data_only=True)
+        try:
+            assert "S4排行榜" in workbook.sheetnames
+            assert workbook["S4排行榜"]["A1"].value.endswith("（正在进行）")
+            assert workbook["S4排行榜"].max_row == 2
         finally:
             workbook.close()

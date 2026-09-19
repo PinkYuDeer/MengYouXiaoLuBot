@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from wechat_group_stats.realtime import (
     RealtimeEvent,
     _event_anomalies,
+    _ensure_configured_leaderboard_snapshots,
     _feedback_text_digest,
     _feedback_text_digests,
     _nonrepeating_pool_choice,
@@ -47,6 +48,31 @@ from wechat_group_stats import realtime
 
 ROOM = "123456789@chatroom"
 NOTICE_ROOM = "987654321@chatroom"
+
+
+class RealtimeSeasonCutoverTests(unittest.TestCase):
+    def test_predeclares_single_and_doubles_query_namespaces_without_overwrite(self) -> None:
+        state = _new_state()
+        state["leaderboard_snapshots"]["S3"] = {"保留#1234": {"points": 1}}
+        seasons = (
+            realtime.online_points.Season(
+                "S3", date(2026, 8, 3), date(2026, 9, 20), date(2026, 8, 31), (),
+            ),
+            realtime.online_points.Season(
+                "S4", date(2026, 9, 21), date(2026, 10, 25), date(2026, 9, 21), (),
+            ),
+        )
+
+        with mock.patch.object(realtime.online_points, "load_seasons", return_value=seasons):
+            added = _ensure_configured_leaderboard_snapshots(state)
+
+        self.assertEqual(added, ("doubles:S3", "S4", "doubles:S4"))
+        self.assertEqual(
+            state["leaderboard_snapshots"]["S3"],
+            {"保留#1234": {"points": 1}},
+        )
+        self.assertEqual(state["leaderboard_snapshots"]["S4"], {})
+        self.assertEqual(state["leaderboard_snapshots"]["doubles:S4"], {})
 
 
 class RealtimeMirrorCacheTests(unittest.TestCase):
