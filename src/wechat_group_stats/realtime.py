@@ -528,6 +528,9 @@ def _new_state(message_rowid: int = 0, recall_rowid: int = 0) -> dict[str, Any]:
         "leaderboard_snapshots": {},
         "reported_anomalies": {},
         "day_snapshots": {},
+        # One durable marker per season prevents the midnight rollover refresh
+        # from being enqueued again after a service restart.
+        "season_cutovers": {},
         "input_digest": "",
         # Events remain in pending while a worker runs. This marker makes an
         # interrupted upload recoverable without silently dropping them.
@@ -740,10 +743,11 @@ def load_state(path: Path) -> dict[str, Any]:
     if not isinstance(state.get("pending"), dict):
         raise RuntimeError("实时状态字段损坏：pending")
     scheduled_announcements_missing = "scheduled_announcements" not in state
+    season_cutovers_missing = "season_cutovers" not in state
     for key in (
         "ack_attempts", "feedback_attempts", "feedback_delivery", "feedback_classifications",
         "feedback_pool_choices", "processed_messages", "leaderboard_snapshots", "reported_anomalies",
-        "day_snapshots", "scheduled_announcements",
+        "day_snapshots", "scheduled_announcements", "season_cutovers",
     ):
         state.setdefault(key, {})
         if not isinstance(state[key], dict):
@@ -751,7 +755,7 @@ def load_state(path: Path) -> dict[str, Any]:
     state.setdefault("input_digest", "")
     if not isinstance(state["input_digest"], str):
         raise RuntimeError("实时状态字段损坏：input_digest")
-    changed = scheduled_announcements_missing
+    changed = scheduled_announcements_missing or season_cutovers_missing
     if version == 1:
         state["pending"] = _migrate_pending_v1(state["pending"])
         state["schema_version"] = STATE_SCHEMA_VERSION
@@ -1388,6 +1392,53 @@ def enqueue_events(
                 *([event.room_username] if event.room_username else []),
             })
             _merge_batch_events(batch, [asdict(event)])
+
+
+def _enqueue_due_season_cutover(
+    state: dict[str, Any],
+    now_at: datetime,
+    *,
+    settle_seconds: int,
+    seasons_path: Path = online_points.DEFAULT_SEASONS,
+) -> str | None:
+    """Queue the preceding day once when Beijing time enters a new season."""
+    today = now_at.astimezone(online_points.TIMEZONE).date()
+    season = next(
+        (
+            item for item in online_points.load_seasons(seasons_path)
+            if item.start == today
+        ),
+        None,
+    )
+    if season is None:
+        return None
+    checkpoints = state.setdefault("season_cutovers", {})
+    if not isinstance(checkpoints, dict):
+        raise RuntimeError("实时状态字段损坏：season_cutovers")
+    if season.name in checkpoints:
+        return None
+    boundary = datetime(
+        today.year, today.month, today.day,
+        tzinfo=online_points.TIMEZONE,
+    )
+    event = RealtimeEvent(
+        "config",
+        "",
+        f"season-cutover:{season.name}",
+        int(boundary.timestamp()) - 1,
+    )
+    now = int(now_at.timestamp())
+    enqueue_events(
+        state,
+        [event],
+        now=now,
+        settle_seconds=settle_seconds,
+    )
+    checkpoints[season.name] = {
+        "scheduled_at": now,
+        "source_day": event.day,
+    }
+    return season.name
 
 
 def _due_batches(state: Mapping[str, Any], now: int) -> list[tuple[str, Mapping[str, Any]]]:
@@ -4859,6 +4910,17 @@ def serve(
     )
     while not stopping:
         now = int(time.time())
+        cutover = _enqueue_due_season_cutover(
+            state,
+            datetime.fromtimestamp(now, online_points.TIMEZONE),
+            settle_seconds=int(realtime["settle_seconds"]),
+        )
+        if cutover:
+            write_json(state_path, state)
+            print(
+                f"检测到 {cutover} 赛季零点切换，已安排排行榜换季。",
+                flush=True,
+            )
         current_message_digest = _file_sha256(online_config)
         if current_message_digest != message_config_digest:
             message_config = load_realtime_messages(online_config)

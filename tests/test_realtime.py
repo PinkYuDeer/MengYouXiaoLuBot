@@ -14,6 +14,7 @@ from wechat_group_stats.realtime import (
     RealtimeEvent,
     _event_anomalies,
     _ensure_configured_leaderboard_snapshots,
+    _enqueue_due_season_cutover,
     _feedback_text_digest,
     _feedback_text_digests,
     _nonrepeating_pool_choice,
@@ -73,6 +74,33 @@ class RealtimeSeasonCutoverTests(unittest.TestCase):
         )
         self.assertEqual(state["leaderboard_snapshots"]["S4"], {})
         self.assertEqual(state["leaderboard_snapshots"]["doubles:S4"], {})
+
+    def test_midnight_cutover_queues_previous_day_once(self) -> None:
+        state = _new_state()
+        seasons = (
+            realtime.online_points.Season(
+                "S3", date(2026, 8, 3), date(2026, 9, 20), date(2026, 8, 31), (),
+            ),
+            realtime.online_points.Season(
+                "S4", date(2026, 9, 21), date(2026, 10, 25), date(2026, 9, 21), (),
+            ),
+        )
+        now_at = datetime(2026, 9, 21, 0, 0, 1, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+        with mock.patch.object(realtime.online_points, "load_seasons", return_value=seasons):
+            first = _enqueue_due_season_cutover(state, now_at, settle_seconds=60)
+            second = _enqueue_due_season_cutover(state, now_at, settle_seconds=60)
+
+        self.assertEqual(first, "S4")
+        self.assertIsNone(second)
+        batch = state["pending"]["2026-09-20\0"]
+        self.assertEqual(batch["day"], "2026-09-20")
+        self.assertEqual(batch["due_at"], int(now_at.timestamp()) + 60)
+        self.assertEqual(batch["events"][0]["message_key"], "season-cutover:S4")
+        self.assertEqual(
+            state["season_cutovers"]["S4"]["source_day"],
+            "2026-09-20",
+        )
 
 
 class RealtimeMirrorCacheTests(unittest.TestCase):
