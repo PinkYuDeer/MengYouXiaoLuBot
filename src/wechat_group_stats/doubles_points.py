@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 from dataclasses import replace
@@ -23,6 +25,75 @@ from .workbook_cli import _replace_when_output_is_available, combine_results
 DEFAULT_START = date(2026, 9, 12)
 DEFAULT_OUTPUT = online_points.ROOT / "outputs/online/炉石萌友小酒馆双打积分表-测试发布源.xlsx"
 DEFAULT_NAME = "炉石萌友小酒馆【双打积分表】（小鹿测试版）.xlsx"
+GAMES_PER_SHEET = 50
+
+
+def _slice_matrix(
+    matrix: Mapping[str, Any], start: int, end: int,
+) -> dict[str, Any]:
+    game_columns = list(matrix["columns"])[1:-2][start:end]
+    tail_name = str(matrix["columns"][-1])
+    rows: list[dict[str, Any]] = []
+    for source in matrix["rows"]:
+        values = [source[column] for column in game_columns]
+        present = [value for value in values if value is not None]
+        if not present:
+            continue
+        row = {
+            "群昵称": source["群昵称"],
+            "member_username": source["member_username"],
+            **dict(zip(game_columns, values, strict=True)),
+            "局数": len(present),
+            tail_name: (
+                sum(present)
+                if tail_name == "合计"
+                else round(sum(present) / len(present), 2)
+            ),
+        }
+        rows.append(row)
+    return {
+        "columns": ["群昵称", *game_columns, "局数", tail_name],
+        "rows": rows,
+    }
+
+
+def _game_column_day(column: Any, season: online_points.Season) -> date:
+    match = re.search(r"(\d{2})[-/](\d{2})[_-]\d{2}[-:]\d{2}$", str(column))
+    if not match:
+        raise ValueError(f"双打车次列缺少日期：{column}")
+    month, day = (int(value) for value in match.groups())
+    candidate = date(season.start.year, month, day)
+    if candidate < season.start and season.end.year > season.start.year:
+        candidate = date(season.end.year, month, day)
+    return candidate
+
+
+def _detail_sheet_identity(
+    season: online_points.Season,
+    columns: Sequence[Any],
+    occurrence: int,
+) -> tuple[str, str]:
+    first = _game_column_day(columns[0], season)
+    last = _game_column_day(columns[-1], season)
+    if first == last:
+        range_name = f"{first.month}.{first.day}"
+        range_title = f"{first.month}月{first.day}日"
+    else:
+        range_name = f"{first.month}.{first.day}-{last.month}.{last.day}"
+        range_title = f"{first.month}月{first.day}日-{last.month}月{last.day}日"
+    suffix = f"-{occurrence}" if occurrence > 1 else ""
+    batch = f"（第{occurrence}批）" if occurrence > 1 else ""
+    return (
+        f"{season.name}({range_name}){suffix}",
+        f"【炉石萌友小酒馆】双打积分表{season.name}（{range_title}）{batch}",
+    )
+
+
+def _is_generated_detail(name: str, seasons: Sequence[online_points.Season]) -> bool:
+    return any(
+        name.startswith(f"{season.name}(") or name.startswith(f"{season.name}（")
+        for season in seasons
+    ) and "排行榜" not in name
 
 
 def _load_config(path: Path) -> tuple[str, Path, date, str]:
@@ -137,37 +208,49 @@ def run(
     aliases = load_aliases(args.aliases)
     connection = connect(args.database)
     try:
-        print("[1/3] 生成双打每日表...", flush=True)
-        refresh_days: list[date] = []
-        cursor = active_season.start
-        while cursor <= target_day:
-            name = online_points._daily_sheet_name(active_season, cursor)
-            if cursor == target_day or name not in workbook.sheetnames:
-                refresh_days.append(cursor)
-            cursor += timedelta(days=1)
-        for refresh_day in refresh_days:
-            results = online_points._analyze_rooms(
-                connection,
-                rooms,
-                refresh_day,
-                refresh_day,
-                aliases,
-                args.trust,
-                "双打每日积分",
-                aliases_path=args.aliases,
+        print("[1/3] 按每 50 场生成双打明细表...", flush=True)
+        day_results = online_points._analyze_rooms(
+            connection,
+            rooms,
+            target_day,
+            target_day,
+            aliases,
+            args.trust,
+            "双打当日积分",
+            aliases_path=args.aliases,
+        )
+        if day_result_callback is not None:
+            day_result_callback(target_day, day_results)
+        season_results = online_points._analyze_rooms(
+            connection,
+            rooms,
+            active_season.start,
+            target_day,
+            aliases,
+            args.trust,
+            "双打赛季积分",
+            aliases_path=args.aliases,
+        )
+        ranks, points = combine_results(season_results)
+        game_columns = list(points["columns"])[1:-2]
+        expected_details: list[str] = []
+        range_occurrences: defaultdict[tuple[date, date], int] = defaultdict(int)
+        for start_index in range(0, len(game_columns), GAMES_PER_SHEET):
+            end_index = min(start_index + GAMES_PER_SHEET, len(game_columns))
+            chunk_columns = game_columns[start_index:end_index]
+            first_day = _game_column_day(chunk_columns[0], active_season)
+            last_day = _game_column_day(chunk_columns[-1], active_season)
+            range_key = (first_day, last_day)
+            range_occurrences[range_key] += 1
+            name, title = _detail_sheet_identity(
+                active_season, chunk_columns, range_occurrences[range_key],
             )
-            if day_result_callback is not None:
-                day_result_callback(refresh_day, results)
-            ranks, points = combine_results(results)
+            chunk_ranks = _slice_matrix(ranks, start_index, end_index)
+            chunk_points = _slice_matrix(points, start_index, end_index)
             headers, rows, overlay_indexes = online_points.daily_rows(
-                points,
-                rank_table=ranks,
-                ordinary_game_columns=online_points._combined_ordinary_game_columns(results),
-            )
-            name = online_points._daily_sheet_name(active_season, refresh_day)
-            title = (
-                f"【炉石萌友小酒馆】双打积分表{active_season.name}"
-                f"（{refresh_day.month}月{refresh_day.day}日）"
+                chunk_points,
+                rank_table=chunk_ranks,
+                ordinary_game_columns=set(chunk_columns),
             )
             desired = online_points._desired_matrix(title, headers, rows)
             existing = workbook[name] if name in workbook.sheetnames else None
@@ -180,15 +263,31 @@ def run(
                     seasons,
                     overlay_indexes,
                     product_name="双打积分表",
+                    title_override=title,
                 )
                 changed = True
+            expected_details.append(name)
             expected_sheets.append(name)
+        stale_details = [
+            name for name in workbook.sheetnames
+            if _is_generated_detail(name, seasons) and name not in expected_details
+        ]
+        for name in stale_details:
+            del workbook[name]
+            changed = True
 
         print("[2/3] 重算双打赛季排行榜...", flush=True)
         for season in seasons:
             if season.start > target_day:
                 continue
-            totals = online_points._season_daily_totals(workbook, season, seasons)
+            detail_names = [
+                name for name in expected_details
+                if name.startswith(f"{season.name}(")
+            ]
+            totals = online_points._merge_totals(*(
+                online_points._daily_sheet_totals(workbook[name])
+                for name in detail_names
+            ))
             if leaderboard_result_callback is not None:
                 leaderboard_result_callback(season, totals)
             name = f"{season.name}排行榜"
@@ -213,7 +312,19 @@ def run(
 
     online_points._remove_empty_default_sheet(workbook)
     order_before = list(workbook.sheetnames)
-    online_points._reorder_generated_sheets(workbook, seasons, {})
+    generated_order: list[str] = []
+    for season in reversed(seasons):
+        ranking_name = f"{season.name}排行榜"
+        if ranking_name in workbook.sheetnames:
+            generated_order.append(ranking_name)
+        generated_order.extend(
+            reversed([
+                name for name in expected_sheets
+                if name.startswith(f"{season.name}(")
+            ])
+        )
+    remaining = [name for name in workbook.sheetnames if name not in generated_order]
+    workbook._sheets = [workbook[name] for name in [*generated_order, *remaining]]
     changed = changed or order_before != workbook.sheetnames
     workbook.calculation.fullCalcOnLoad = True
     workbook.calculation.forceFullCalc = True

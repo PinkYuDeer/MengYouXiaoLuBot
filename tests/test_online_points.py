@@ -560,6 +560,25 @@ class LeaderboardTest(unittest.TestCase):
             {"小鹿#1234": PointTotals(23, 2, 16, 2)},
         )
 
+    def test_doubles_total_above_36_is_not_misread_as_weekend_overlay(self) -> None:
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["【炉石萌友小酒馆】双打积分表S3（9月19日）"])
+        sheet.append(
+            ["战网ID", "3群-车01-09/19-20:00", "总分", "分数排名", "参与局数", "局数排名", "场均分"]
+        )
+        for battle_id, score in zip(
+            (f"玩家{index}#{index}" for index in range(1, 9)),
+            (8, 8, 6, 6, 4, 4, 2, 2),
+            strict=True,
+        ):
+            sheet.append([battle_id, score, score, 1, 1, 1, score])
+
+        totals = _daily_sheet_totals(sheet)
+
+        self.assertEqual(totals["玩家1#1"], PointTotals(8, 1, 8, 1))
+        self.assertEqual(totals["玩家8#8"], PointTotals(2, 1, 2, 1))
+
     def test_season_rebuild_includes_overlay_games_from_other_days_in_average(self) -> None:
         seasons = (
             Season("S3", date(2026, 8, 3), date(2026, 9, 15), date(2026, 8, 31), ()),

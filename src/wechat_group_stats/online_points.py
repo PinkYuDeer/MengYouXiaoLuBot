@@ -365,6 +365,11 @@ def _infer_overlay_game_indexes(rows: Sequence[Sequence[Any]], game_count: int) 
     return overlays
 
 
+def _is_doubles_daily_sheet(sheet: Worksheet) -> bool:
+    """Distinguish doubles' legitimate 40-point columns from weekend overlays."""
+    return "双打积分表" in str(sheet.cell(1, 1).value or "")
+
+
 def _legacy_score_cache_key(
     path: Path,
     seasons: Sequence[Season],
@@ -1437,7 +1442,11 @@ def _daily_sheet_totals(sheet: Worksheet) -> dict[str, PointTotals]:
         [sheet.cell(row, column).value for column in range(2, game_end + 1)]
         for row in range(header_row + 1, sheet.max_row + 1)
     ]
-    overlay_indexes = _infer_overlay_game_indexes(game_rows, game_count)
+    overlay_indexes = (
+        set()
+        if _is_doubles_daily_sheet(sheet)
+        else _infer_overlay_game_indexes(game_rows, game_count)
+    )
     overlay_indexes.update(
         index
         for index in range(game_count)
@@ -1542,7 +1551,11 @@ def _refresh_detail_average_column(
         [sheet.cell(row, column).value for column in range(game_start, game_end + 1)]
         for row in range(header_row + 1, sheet.max_row + 1)
     ]
-    overlay_indexes = _infer_overlay_game_indexes(game_rows, game_count)
+    overlay_indexes = (
+        set()
+        if _is_doubles_daily_sheet(sheet)
+        else _infer_overlay_game_indexes(game_rows, game_count)
+    )
     overlay_indexes.update(
         index
         for index in range(game_count)
@@ -1871,6 +1884,7 @@ def _replace_daily_sheet(
     overlay_game_indexes: set[int] | None = None,
     *,
     product_name: str = "积分表",
+    title_override: str | None = None,
 ) -> Worksheet:
     position = workbook.sheetnames.index(name) if name in workbook.sheetnames else len(workbook.sheetnames)
     if name in workbook.sheetnames:
@@ -1881,7 +1895,7 @@ def _replace_daily_sheet(
         (item for item in seasons if day is not None and item.start <= day <= item.end),
         seasons[-1],
     )
-    title = (
+    title = title_override or (
         f"【炉石萌友小酒馆】{product_name}{season.name}（{day.month}月{day.day}日）"
         if day is not None
         else f"【炉石萌友小酒馆】{product_name}{season.name}"
