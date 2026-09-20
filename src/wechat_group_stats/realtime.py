@@ -1394,6 +1394,86 @@ def enqueue_events(
             _merge_batch_events(batch, [asdict(event)])
 
 
+def _collector_backfill_complete(database: Path) -> bool:
+    """Return whether this collector process finished its database catch-up.
+
+    A realtime restart can happen while the bot is logged out. Advancing its
+    own cursor before the collector has replayed the native WeChat gap turns
+    stale commands into a burst of live replies. The collector writes both
+    lifecycle markers durably, so require the completion marker to belong to
+    the current collector lifecycle before resuming business processing.
+    """
+    connection = connect_database(database)
+    try:
+        rows = connection.execute(
+            "select key, value from collector_meta where key in "
+            "('collector_started_at', 'collector_database_ready', 'backfill_completed_at')"
+        ).fetchall()
+    finally:
+        connection.close()
+    values = {str(row[0]): str(row[1]) for row in rows}
+    try:
+        started_at = int(values.get("collector_started_at") or 0)
+        completed_at = int(values.get("backfill_completed_at") or 0)
+    except ValueError:
+        return False
+    return (
+        values.get("collector_database_ready") == "1"
+        and started_at > 0
+        and completed_at >= started_at
+    )
+
+
+def _expire_nonresumable_feedback(state: dict[str, Any], *, now: int) -> int:
+    """Prevent old interactive replies from retrying after a restart.
+
+    Score-result deliveries opt into resume verification. Queries, help, car
+    templates and immediate acknowledgements are useful only near their source
+    message, so an uncertain old send must never reappear after catch-up.
+    """
+    deliveries = state.setdefault("feedback_delivery", {})
+    attempts = state.setdefault("feedback_attempts", {})
+    expired = 0
+    for key, value in list(deliveries.items()):
+        if (
+            not isinstance(value, Mapping)
+            or value.get("status") not in {"pending", "retry_ready"}
+            or bool(value.get("resume_after_restart"))
+        ):
+            continue
+        deliveries[key] = {
+            **value,
+            "status": "expired_on_resume",
+            "verified_at": now,
+        }
+        if key in attempts and isinstance(attempts[key], Mapping):
+            attempts[key] = {**attempts[key], "status": "expired_on_resume"}
+        expired += 1
+    return expired
+
+
+def _resume_from_collector_snapshot(
+    state: dict[str, Any],
+    events: Sequence[RealtimeEvent],
+    *,
+    message_cursor: int,
+    recall_cursor: int,
+    now: int,
+    settle_seconds: int,
+) -> dict[str, int]:
+    """Advance a recovered cursor while replaying score outcomes only."""
+    scoring = [event for event in events if event.kind in {"message", "recall"}]
+    enqueue_events(state, scoring, now=now, settle_seconds=settle_seconds)
+    state["message_rowid"] = int(message_cursor)
+    state["recall_rowid"] = int(recall_cursor)
+    return {
+        "observed": len(events),
+        "scoring": len(scoring),
+        "expired_commands": len(events) - len(scoring),
+        "expired_deliveries": _expire_nonresumable_feedback(state, now=now),
+    }
+
+
 def _enqueue_due_season_cutover(
     state: dict[str, Any],
     now_at: datetime,
@@ -3402,6 +3482,8 @@ async def _retry_unverified_feedback(
                 at_user_name=str(original.get("at_user_name") or ""),
                 retry_count=1,
                 retry_of=original_key,
+                resume_after_restart=bool(original.get("resume_after_restart")),
+                delivery_kind=str(original.get("delivery_kind") or "interactive"),
             )
         except Exception as error:
             current_deliveries = state.setdefault("feedback_delivery", {})
@@ -3441,6 +3523,8 @@ async def _send_text_attempt(
     at_user_name: str = "",
     retry_count: int = 0,
     retry_of: str = "",
+    resume_after_restart: bool = False,
+    delivery_kind: str = "interactive",
 ) -> str:
     attempts = state["feedback_attempts"]
     if attempt_key in attempts:
@@ -3469,6 +3553,8 @@ async def _send_text_attempt(
         "attempted_at": int(time.time()),
         "retry_count": int(retry_count),
         "retry_of": str(retry_of or ""),
+        "resume_after_restart": bool(resume_after_restart),
+        "delivery_kind": str(delivery_kind or "interactive"),
     }
     write_json(state_path, state)
     result = await call("send_text_msg", {**args, "dry_run": False})
@@ -3503,6 +3589,8 @@ async def _send_text_attempt(
         "message_kind": "原生接龙" if is_native_relay else "文本",
         "retry_count": int(retry_count),
         "retry_of": str(retry_of or ""),
+        "resume_after_restart": bool(resume_after_restart),
+        "delivery_kind": str(delivery_kind or "interactive"),
         "dispatch_status": str(result.get("status") or ""),
         "dispatch_completed": bool(result.get("completed")),
         **({"verified_at": completed_at} if is_native_relay else {}),
@@ -3536,6 +3624,8 @@ async def _send_configured_text(
     call: Any = mcp_call,
     database: Path | None = None,
     at_user_name: str = "",
+    resume_after_restart: bool = False,
+    delivery_kind: str = "interactive",
 ) -> list[str]:
     if destination == "notice_room":
         recipient, is_chatroom = notification_target(notice_settings)
@@ -3604,6 +3694,8 @@ async def _send_configured_text(
                 if annotation is False and recipient == source_room
                 else ""
             ),
+            resume_after_restart=resume_after_restart,
+            delivery_kind=delivery_kind,
         ))
     return statuses
 
@@ -4120,6 +4212,8 @@ async def send_completion_feedback(
                 state_path=state_path,
                 database=database,
                 call=call,
+                resume_after_restart=True,
+                delivery_kind="score_result",
             )
 
 
@@ -4906,6 +5000,75 @@ def serve(
     wakeup_mode = "WAL inotify" if collector_wakeup.available else "定时轮询"
     print(
         f"采集库唤醒模式：{wakeup_mode}（{realtime['poll_seconds']} 秒兜底轮询）",
+        flush=True,
+    )
+
+    # Do not interpret rows restored by the collector's native-database
+    # backfill as fresh commands.  First wait for the current collector
+    # lifecycle to finish, then require one full source-to-collector check and
+    # take a durable cursor snapshot.  Only score/recall events survive this
+    # boundary; help/query/car/admin commands have already lost their useful
+    # response window and must not flood rooms after a restart.
+    recovery_error = ""
+    while not stopping:
+        try:
+            if not _collector_backfill_complete(database):
+                raise RuntimeError("采集器正在补齐微信数据库")
+            asyncio.run(require_live_collector(
+                room_usernames=room_usernames,
+                database_path=database,
+                verify_mirror=True,
+            ))
+        except Exception as error:
+            detail = f"{type(error).__name__}: {' '.join(str(error).split())[:200]}"
+            if detail != recovery_error:
+                print(f"断点续传等待：{detail}", flush=True)
+                recovery_error = detail
+            collector_wakeup.update_directories([database.parent])
+            collector_wakeup.wait(max(1.0, float(realtime["poll_seconds"])))
+            continue
+        break
+    if stopping:
+        collector_wakeup.close()
+        print("实时分析已停止。", flush=True)
+        return
+
+    score_rooms = set(room_usernames)
+    recovery_extra_bot_replies = {
+        str(row.get("room_username") or ""): str(row.get("bot_reply") or "").strip()
+        for row in message_config.get("scheduled_extra_rooms", [])
+        if (
+            isinstance(row, Mapping)
+            and str(row.get("room_username") or "") not in score_rooms
+            and str(row.get("bot_reply") or "").strip()
+        )
+    }
+    connection = connect_database(database)
+    try:
+        recovery_events, recovery_message_cursor, recovery_recall_cursor = read_new_events(
+            connection,
+            state,
+            room_usernames,
+            command_room_username=command_room,
+            bot_room_usernames=tuple(recovery_extra_bot_replies),
+        )
+    finally:
+        connection.close()
+    recovery = _resume_from_collector_snapshot(
+        state,
+        recovery_events,
+        message_cursor=recovery_message_cursor,
+        recall_cursor=recovery_recall_cursor,
+        now=int(time.time()),
+        settle_seconds=int(realtime["settle_seconds"]),
+    )
+    write_json(state_path, state)
+    print(
+        "断点续传完成：微信数据库与采集库已追平；"
+        f"扫描 {recovery['observed']} 个积压事件，"
+        f"保留 {recovery['scoring']} 个报分/撤回，"
+        f"跳过 {recovery['expired_commands']} 个过期交互，"
+        f"终止 {recovery['expired_deliveries']} 个旧回复重发。",
         flush=True,
     )
     while not stopping:

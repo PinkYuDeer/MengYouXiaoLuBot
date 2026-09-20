@@ -173,6 +173,92 @@ class RealtimeMirrorCacheTests(unittest.TestCase):
         ))
 
 
+class RealtimeResumeTests(unittest.TestCase):
+    def test_collector_backfill_marker_must_belong_to_current_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "stats.db"
+            connection = sqlite3.connect(database)
+            connection.executescript(
+                """
+                create table collector_meta (key text primary key, value text);
+                insert into collector_meta values ('collector_started_at', '200');
+                insert into collector_meta values ('collector_database_ready', '1');
+                insert into collector_meta values ('backfill_completed_at', '199');
+                """
+            )
+            connection.close()
+
+            self.assertFalse(realtime._collector_backfill_complete(database))
+            connection = sqlite3.connect(database)
+            connection.execute(
+                "update collector_meta set value='200' where key='backfill_completed_at'"
+            )
+            connection.commit()
+            connection.close()
+            self.assertTrue(realtime._collector_backfill_complete(database))
+
+    def test_resume_keeps_only_scoring_events_and_expires_interactive_retry(self) -> None:
+        state = _new_state(message_rowid=10, recall_rowid=3)
+        state["feedback_attempts"] = {
+            "old-query": {"status": "sent"},
+            "score-result": {"status": "sent"},
+        }
+        state["feedback_delivery"] = {
+            "old-query": {
+                "status": "pending",
+                "delivery_kind": "interactive",
+                "resume_after_restart": False,
+            },
+            "score-result": {
+                "status": "pending",
+                "delivery_kind": "score_result",
+                "resume_after_restart": True,
+            },
+        }
+        events = [
+            RealtimeEvent("bot_summary", ROOM, "query", 100),
+            RealtimeEvent("bot_car_invite", ROOM, "car", 101),
+            RealtimeEvent("message", ROOM, "score", 102),
+            RealtimeEvent("recall", ROOM, "score", 103),
+        ]
+
+        result = realtime._resume_from_collector_snapshot(
+            state,
+            events,
+            message_cursor=25,
+            recall_cursor=8,
+            now=200,
+            settle_seconds=30,
+        )
+
+        self.assertEqual(result, {
+            "observed": 4,
+            "scoring": 2,
+            "expired_commands": 2,
+            "expired_deliveries": 1,
+        })
+        self.assertEqual(state["message_rowid"], 25)
+        self.assertEqual(state["recall_rowid"], 8)
+        pending_events = [
+            row
+            for batch in state["pending"].values()
+            for row in batch["events"]
+        ]
+        self.assertEqual(
+            {(row["kind"], row["message_key"]) for row in pending_events},
+            {("message", "score"), ("recall", "score")},
+        )
+        self.assertEqual(
+            state["feedback_delivery"]["old-query"]["status"],
+            "expired_on_resume",
+        )
+        self.assertEqual(
+            state["feedback_attempts"]["old-query"]["status"],
+            "expired_on_resume",
+        )
+        self.assertEqual(state["feedback_delivery"]["score-result"]["status"], "pending")
+
+
 class RealtimeEventTests(unittest.TestCase):
     def setUp(self) -> None:
         self.connection = sqlite3.connect(":memory:")
@@ -1091,6 +1177,8 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
             "message_preview": "查询结果：10分",
             "at_user_name": "查询者",
             "retry_count": 0,
+            "resume_after_restart": True,
+            "delivery_kind": "score_result",
         }
         anomaly = {"_retry": "1", "_delivery_key": "missing"}
         with tempfile.TemporaryDirectory() as directory:
@@ -1108,6 +1196,11 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["feedback_delivery"]["missing"]["status"], "retried")
         retry_key = state["feedback_delivery"]["missing"]["retry_attempt_key"]
         self.assertEqual(state["feedback_delivery"][retry_key]["retry_count"], 1)
+        self.assertTrue(state["feedback_delivery"][retry_key]["resume_after_restart"])
+        self.assertEqual(
+            state["feedback_delivery"][retry_key]["delivery_kind"],
+            "score_result",
+        )
 
     async def test_immediate_and_completion_feedback_use_configured_text(self) -> None:
         sent = []
@@ -1168,6 +1261,12 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("场均分", sent[1]["message"])
         self.assertTrue(sent[1]["message"].endswith("10(+8)  玩家#5678"))
         self.assertEqual(len(sent), 2)
+        completion_deliveries = [
+            value for value in state["feedback_delivery"].values()
+            if value.get("delivery_kind") == "score_result"
+        ]
+        self.assertEqual(len(completion_deliveries), 1)
+        self.assertTrue(completion_deliveries[0]["resume_after_restart"])
 
     async def test_batched_score_feedback_advances_totals_one_game_at_a_time(self) -> None:
         sent = []
