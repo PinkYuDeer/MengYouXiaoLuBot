@@ -19,6 +19,7 @@ from wechat_group_stats.linux_bot import (
     native_session_title_matches,
     native_window_manager_class,
     parse_native_relay_template,
+    path_is_on_readonly_mount,
     mention_unique_candidate_pixel_changed,
     mention_unique_candidate_from_caret,
     _UnknownMessageNoiseFilter,
@@ -970,6 +971,40 @@ class NativeScannerTests(unittest.TestCase):
 
 
 class NativeSnapshotTests(unittest.TestCase):
+    def test_mountinfo_uses_longest_readonly_mount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            database = root / "account" / "db_storage" / "message" / "message_0.db"
+            parent = root.parent
+            text = (
+                f"10 1 8:1 / {parent} rw,relatime - ext4 /dev/root rw\n"
+                f"11 10 8:1 / {root} ro,relatime - ext4 /dev/root rw\n"
+            )
+            self.assertTrue(path_is_on_readonly_mount(database, mountinfo_text=text))
+
+    def test_required_readonly_mount_fails_closed_before_sqlite_open(self):
+        import os, sqlite3, threading
+        from wechat_group_stats.linux_bot import native_database_service_class
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "message.db"
+            sqlite3.connect(path).close()
+
+            class Upstream:
+                def __init__(self, user_info):
+                    self._driver = sqlite3
+                    self._connections = {}
+                    self._keys = {path: "00"}
+                    self._lock = threading.RLock()
+
+            with patch.dict(os.environ, {"WECHAT_REQUIRE_READONLY_DB_MOUNT": "1"}), patch(
+                "wechat_group_stats.linux_bot.path_is_on_readonly_mount", return_value=False
+            ):
+                reader = native_database_service_class(Upstream)(SimpleNamespace(account=""))
+                with self.assertRaisesRegex(RuntimeError, "read-only mount namespace"):
+                    reader._connection(path)
+                self.assertEqual(reader._connections, {})
+
     def test_type_filtered_native_history_query_is_ordered_and_bounded(self):
         import sqlite3, tempfile, threading
         from wechat_group_stats.linux_bot import native_database_service_class
@@ -1006,9 +1041,7 @@ class NativeSnapshotTests(unittest.TestCase):
                 def _q(self, value): return f'\"{value}\"'
                 def _normalize_message_row(self, row, db_path): return tuple(row) + (str(db_path),)
 
-            reader = native_database_service_class(Upstream)(
-                SimpleNamespace(account=""), mirror_root=Path(directory) / "mirror"
-            )
+            reader = native_database_service_class(Upstream)(SimpleNamespace(account=""))
             # The adapter intentionally owns execute_query; isolate this test
             # to the type-filter query builder with a live SQLite fixture.
             reader.execute_query = lambda db_path, query, params=(): list(
@@ -1021,7 +1054,7 @@ class NativeSnapshotTests(unittest.TestCase):
             self.assertEqual(rows[0][17], str(path))
             connection.close()
 
-    def test_message_queries_use_incremental_private_mirror_and_preserve_cursor(self):
+    def test_readonly_namespace_connection_stays_cached_and_preserves_cursor(self):
         import os, sqlite3, tempfile, threading
         from wechat_group_stats.linux_bot import native_database_service_class
         with tempfile.TemporaryDirectory() as directory:
@@ -1049,50 +1082,48 @@ class NativeSnapshotTests(unittest.TestCase):
                                             (self._table_sequences[path],))
                     if rows:self._table_sequences[path]=max(r[0] for r in rows)
                     return rows
-            mirror_root=Path(directory)/'mirror'
-            reader=native_database_service_class(Upstream)(
-                SimpleNamespace(account=''), mirror_root=mirror_root
-            )
+            reader=native_database_service_class(Upstream)(SimpleNamespace(account=''))
             self.assertEqual(reader.check_new_messages(),[])
             self.assertIsNone(reader._connections[path].isolation_level)
             opened_path=Path(reader._connections[path].execute('pragma database_list').fetchone()[2])
-            self.assertNotEqual(opened_path.resolve(),path.resolve())
-            self.assertTrue(opened_path.is_relative_to(mirror_root))
+            self.assertEqual(opened_path.resolve(),path.resolve())
             self.assertEqual(reader.execute_query(contact_path,'select * from contacts'),[(1,)])
             contact_connection=reader._connections[contact_path]
             first_message_connection=reader._connections[path]
             writer.execute('insert into messages values (2)');writer.commit()
             self.assertEqual(reader.check_new_messages(),[(2,)])
-            # An external commit advances only the private WAL and safely
-            # rotates only its private SQLite reader.
-            self.assertIsNot(first_message_connection,reader._connections[path])
+            self.assertIs(first_message_connection,reader._connections[path])
             self.assertIs(contact_connection,reader._connections[contact_path])
-            second_message_connection=reader._connections[path]
             writer.execute('insert into messages values (3)');writer.commit()
             self.assertEqual(reader.check_new_messages(),[(3,)])
-            self.assertIsNot(second_message_connection,reader._connections[path])
+            self.assertIs(first_message_connection,reader._connections[path])
             self.assertEqual(reader._table_sequences[path],3)
             self.assertGreater(reader.get_status()['last_message_poll_at'],0)
-            self.assertEqual(reader.get_status()['message_connection_reopens'],2)
-            self.assertEqual(reader.get_status()['source_sqlite_connections'],0)
-            self.assertEqual(reader.get_status()['private_mirror_incremental_count'],2)
+            self.assertEqual(reader.get_status()['message_connection_reopens'],0)
 
-            # The source is not held by SQLite, so even Windows can replace it.
-            # A new inode/WAL generation causes one full private rebuild.
+            # DB/WAL/SHM replacement rotates the cached source reader.
             writer.close()
-            replacement=message_dir/'message_0.new'
-            other=sqlite3.connect(replacement)
-            other.execute('create table messages(local_id integer)')
-            other.execute('insert into messages values (1)');other.commit();other.close()
-            os.replace(replacement,path)
-            for suffix in ('-wal','-shm'):
-                sidecar=Path(str(path)+suffix)
-                if sidecar.exists():
-                    sidecar.unlink()
             previous_connection=reader._connections[path]
-            self.assertEqual(reader.execute_query(path,'select local_id from messages'),[(1,)])
+            if os.name == 'posix':
+                replacement=message_dir/'message_0.new'
+                other=sqlite3.connect(replacement)
+                other.execute('create table messages(local_id integer)')
+                other.execute('insert into messages values (1)');other.commit();other.close()
+                os.replace(replacement,path)
+                for suffix in ('-wal','-shm'):
+                    sidecar=Path(str(path)+suffix)
+                    if sidecar.exists():
+                        sidecar.unlink()
+                self.assertEqual(reader.execute_query(path,'select local_id from messages'),[(1,)])
+            else:
+                from wechat_group_stats import linux_bot as linux_bot_module
+                generation=((123456789,987654321),None,None)
+                with patch.object(linux_bot_module,'_database_generation',return_value=generation):
+                    self.assertEqual(
+                        reader.execute_query(path,'select local_id from messages'),[(1,),(2,),(3,)]
+                    )
             self.assertIsNot(previous_connection,reader._connections[path])
-            self.assertEqual(reader.get_status()['message_connection_reopens'],3)
+            self.assertEqual(reader.get_status()['message_connection_reopens'],1)
             self.assertGreater(reader.get_status()['last_read_connection_rotation_at'],0)
 
             reader._drop_connection(path);reader._drop_connection(contact_path)
@@ -1124,9 +1155,7 @@ class NativeSnapshotTests(unittest.TestCase):
                 def get_status(self):
                     return {"available": True}
 
-            reader = native_database_service_class(Upstream)(
-                SimpleNamespace(account=""), mirror_root=Path(directory) / "mirror"
-            )
+            reader = native_database_service_class(Upstream)(SimpleNamespace(account=""))
             self.assertEqual(reader.execute_query(contact_path, "select * from contacts"), [(1,)])
             original_connection = reader._connections[contact_path]
             self.assertTrue(reader.refresh_contact_snapshot())

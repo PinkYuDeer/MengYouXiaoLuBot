@@ -47,8 +47,10 @@
 
 ### 3.1 连接缓存（解决 2 秒重连）
 
-> **已被后续私有 WAL 镜像取代。** 本节保留为 2026-09-20 中间实验记录；生产目标实现见
-> `docs/db-access/README.md` §3.1。当前 SQLite/SQLCipher 不再打开微信源库。
+> **最终方案是只读 mount namespace 下的源库缓存连接。** 私有 WAL 镜像曾作为中间方案，
+> 后经严格只读 bind-mount 实验证实没有必要。最终实现与证据见
+> `docs/db-access/README.md`；SQLCipher 直接读取源库及微信维护的 WAL/SHM，但内核层禁止
+> bot 对整个数据树执行任何写入。
 
 `src/wechat_group_stats/linux_bot.py`：
 
@@ -112,8 +114,8 @@ Toolkit 作为方法参考仍然有用（`.runtime/wechat-db-toolkit/wechat-db-t
 ## 6. 硬约束
 
 1. **禁止修改 `lib/wechat-ai`**（上游只读参考）。
-2. **禁止就地打开线上库**：要开就先复制 `db` + `-wal` 到 `/tmp` 的私有目录；
-   唯一例外是 Lead 已做的 `mode=ro` 长连接实测（用户明确要求）。
+2. **生产只允许在 bot 的只读 mount namespace 内打开线上库**；应用必须校验最长匹配挂载为
+   `ro` 后才能开库。诊断脚本若不在该 namespace 内，仍须复制到 `/tmp` 后再打开。
 3. **密钥只在本机进程内使用**：不得打印、不得写入仓库、不得出现在回复/日志/文档里。
    报告只写"命中/未命中、数量、耗时"。
 4. 不碰生产服务器（无 ssh、无 server_ops.py），不重启本机微信。

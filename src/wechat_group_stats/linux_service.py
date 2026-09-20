@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
 from .linux_config import DEFAULT_CONFIG, ROOT, installed_service_account, load_runtime_environment, load_settings, write_json
@@ -46,7 +46,14 @@ def quote(value: str | Path) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
 
 
-def build_units(root: Path, user: str, uid: int, settings: dict[str, Any]) -> dict[str, str]:
+def build_units(
+    root: Path,
+    user: str,
+    uid: int,
+    settings: dict[str, Any],
+    *,
+    user_home: Path | None = None,
+) -> dict[str, str]:
     if not root.is_absolute() or re.search(r"[\s:%]", str(root)):
         raise ValueError("Native project path must be absolute, without whitespace, colon or percent")
     if not re.fullmatch(r"[a-z_][a-z0-9_-]*[$]?", user):
@@ -55,6 +62,13 @@ def build_units(root: Path, user: str, uid: int, settings: dict[str, Any]) -> di
         raise ValueError("Run WeChat as a dedicated non-root user")
     runtime = root / ".runtime/linux"
     python = root / ".venv/bin/python"
+    configured_data_root = str(settings["runtime"].get("wechat_data_root", "")).strip()
+    if configured_data_root:
+        wechat_data_root = PurePosixPath(configured_data_root)
+    else:
+        wechat_data_root = PurePosixPath(str(user_home or PurePosixPath("/home") / user)) / "xwechat_files"
+    if not wechat_data_root.is_absolute():
+        raise ValueError("wechat_data_root must be an absolute path")
     env = "\n".join([
         f"EnvironmentFile={runtime / 'service.env'}",
         f"Environment={quote('DISPLAY=' + settings['runtime']['display'])}",
@@ -81,8 +95,12 @@ def build_units(root: Path, user: str, uid: int, settings: dict[str, Any]) -> di
         extra = ""
         if component == "bot":
             # Upstream absolute /config paths are mapped only in this service's
-            # mount namespace. No host /config symlink and no upstream edits.
+            # mount namespace. The live WeChat database tree is independently
+            # remounted read-only in that namespace: SQLite 3.22+ can consume
+            # existing WAL/SHM files, while the kernel rejects every mutation.
             extra = (f"BindPaths={root / 'data/wechat-ai'}:/config\n"
+                     f"ReadOnlyPaths={wechat_data_root}\n"
+                     "Environment=WECHAT_REQUIRE_READONLY_DB_MOUNT=1\n"
                      "AmbientCapabilities=CAP_SYS_PTRACE\nCapabilityBoundingSet=CAP_SYS_PTRACE\n")
         if component == "vnc":
             extra += f"ExecStartPre=/usr/bin/test -f {quote(runtime / 'vnc.pass')}\n"
@@ -177,9 +195,7 @@ def prepare(root: Path, user: str, uid: int, user_home: Path,
     runtime = root / ".runtime/linux"
     runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
     data = root / "data/wechat-ai"
-    private_db_mirror = root / "data/linux/private-db-mirror"
-    for path in (data, data / "logs", data / "runtime_images", data / "group_stats",
-                 private_db_mirror, runtime / "ultralytics"):
+    for path in (data, data / "logs", data / "runtime_images", data / "group_stats", runtime / "ultralytics"):
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
     configured = settings["runtime"]["wechat_data_root"]
     data_root = Path(configured).expanduser() if configured else user_home / "xwechat_files"
@@ -242,7 +258,6 @@ def prepare(root: Path, user: str, uid: int, user_home: Path,
     values.update({"WECHAT_AI_MCP_ADMIN_ENABLED": "false", "WECHAT_AI_MCP_WRITE_ENABLED": "true",
                    "WECHAT_AI_MCP_URL": f"http://127.0.0.1:{settings['runtime']['mcp_port']}/mcp",
                    "MCP_PORT": str(settings["runtime"]["mcp_port"]),
-                   "WECHAT_DB_MIRROR_DIR": str(private_db_mirror),
                    "KDOCS_CLI": str(runtime / "bin/kdocs-cli")})
     for key, value in values.items():
         if not re.fullmatch(r"[A-Z0-9_]+", key) or any(char in value for char in '\r\n"'):
@@ -253,7 +268,9 @@ def prepare(root: Path, user: str, uid: int, user_home: Path,
     os.chmod(env_path, 0o600)
     unit_directory = runtime / "units"
     unit_directory.mkdir(exist_ok=True)
-    for name, content in build_units(root, user, uid, settings).items():
+    for name, content in build_units(
+        root, user, uid, settings, user_home=user_home
+    ).items():
         (unit_directory / name).write_text(content, encoding="utf-8", newline="\n")
     write_json(runtime / "installation.json", {"user": user, "uid": uid, "root": str(root)})
     return unit_directory

@@ -16,7 +16,6 @@ from queue import Empty
 from typing import Any, Iterable
 from xml.etree import ElementTree
 
-from .private_db_mirror import PrivateWalMirror
 from .wal_wakeup import InotifyDirectoryWakeup, wechat_message_wal_event
 
 
@@ -1882,40 +1881,101 @@ def native_scanner_class(base: type) -> type:
     return NativeSqlCipherKeyScanner
 
 
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return int(info.st_dev), int(info.st_ino)
+
+
+def _database_generation(path: Path) -> tuple[tuple[int, int] | None, ...]:
+    """Identify the main file and WAL sidecars held by a cached reader."""
+    return tuple(_file_identity(Path(f"{path}{suffix}")) for suffix in ("", "-wal", "-shm"))
+
+
+_MOUNTINFO_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+
+
+def _mountinfo_path(value: str) -> str:
+    return _MOUNTINFO_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 8)), value)
+
+
+def path_is_on_readonly_mount(
+    path: Path,
+    *,
+    mountinfo_text: str | None = None,
+) -> bool:
+    """Return whether the longest matching Linux mount is read-only."""
+    try:
+        resolved = path.resolve(strict=False)
+        text = (
+            mountinfo_text
+            if mountinfo_text is not None
+            else Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+        )
+    except OSError:
+        return False
+    best_length = -1
+    readonly = False
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        mount_point = Path(_mountinfo_path(fields[4]))
+        try:
+            resolved.relative_to(mount_point)
+        except ValueError:
+            continue
+        length = len(mount_point.parts)
+        if length > best_length:
+            best_length = length
+            readonly = "ro" in fields[5].split(",")
+    return best_length >= 0 and readonly
+
+
 def native_database_service_class(base: type) -> type:
     class NativeCurrentAccountDatabaseService(base):
         def __init__(self, user_info: Any, **kwargs: Any):
-            mirror_root = kwargs.pop(
-                "mirror_root",
-                os.environ.get(
-                    "WECHAT_DB_MIRROR_DIR",
-                    "/opt/wechat-points/data/linux/private-db-mirror",
-                ),
-            )
             self._configured_user_account = user_info.account
             self._native_last_poll_at = 0
             self._native_last_rotation_at = 0
             self._native_message_connection_reopens = 0
             self._native_contact_connection_reopens = 0
-            self._native_mirror = PrivateWalMirror(mirror_root)
+            self._native_file_generations: dict[
+                Path, tuple[tuple[int, int] | None, ...]
+            ] = {}
+            self._native_verified_readonly_mounts: set[Path] = set()
+            self._native_require_readonly_mount = os.environ.get(
+                "WECHAT_REQUIRE_READONLY_DB_MOUNT", ""
+            ).strip().lower() in {"1", "true", "yes", "on"}
             super().__init__(user_info=user_info, **kwargs)
 
         def _connection(self, db_path: Path) -> Any:
             db_path = Path(db_path)
+            if (
+                self._native_require_readonly_mount
+                and db_path not in self._native_verified_readonly_mounts
+            ):
+                if not path_is_on_readonly_mount(db_path):
+                    raise RuntimeError(
+                        f"Refusing to open live database outside read-only mount namespace: {db_path}"
+                    )
+                self._native_verified_readonly_mounts.add(db_path)
+            if db_path in self._connections:
+                if self._native_file_generations.get(db_path) == _database_generation(db_path):
+                    return self._connections[db_path]
+                self._rotate_connection(db_path)
             key = self._keys.get(db_path)
             if not key:
                 raise RuntimeError('SQLCipher key unavailable for requested database')
-            sync = self._native_mirror.sync(
-                db_path,
-                before_change=lambda: self._close_reader_for_mirror_update(db_path),
-            )
-            if db_path in self._connections:
-                return self._connections[db_path]
-            # SQLite opens only the private copy.  It may create/map a private
-            # -shm file, but never participates in WeChat WCDB's shared-memory
-            # coordination.  Autocommit + explicit cursor closure still keeps
-            # every read snapshot bounded to one statement.
-            uri = sync.path.resolve().as_uri() + '?mode=ro'
+            # The production systemd unit bind-mounts xwechat_files read-only
+            # inside only this service's mount namespace. SQLite 3.22+ can read
+            # WAL mode when existing -wal/-shm files are readable, and the
+            # kernel rejects every write/truncate attempt. The writer's shared
+            # wal-index remains visible, so an autocommit long connection sees
+            # new commits without a copied database or per-event reconnect.
+            uri = db_path.resolve().as_uri() + '?mode=ro'
             conn = self._driver.connect(uri, uri=True, check_same_thread=False,
                                         isolation_level=None, cached_statements=0)
             try:
@@ -1930,14 +1990,16 @@ def native_database_service_class(base: type) -> type:
                 conn.close()
                 raise
             self._connections[db_path] = conn
+            self._native_file_generations[db_path] = _database_generation(db_path)
             return conn
 
-        def _close_reader_for_mirror_update(self, db_path: Path) -> None:
-            """Close a private reader before its WAL generation is updated."""
-            db_path = Path(db_path)
-            if db_path not in self._connections:
-                return
-            super()._drop_connection(db_path)
+        def _drop_connection(self, db_path: Path) -> None:
+            self._native_file_generations.pop(Path(db_path), None)
+            super()._drop_connection(Path(db_path))
+
+        def _rotate_connection(self, db_path: Path) -> None:
+            """Reopen only when the DB/WAL/SHM inode generation changes."""
+            self._drop_connection(db_path)
             self._native_last_rotation_at = int(time.time())
             if db_path in {Path(path) for path, _table, _username in self._message_tables()}:
                 self._native_message_connection_reopens += 1
@@ -1960,11 +2022,10 @@ def native_database_service_class(base: type) -> type:
 
         def check_new_messages(self) -> list:
             with self._lock:
-                # inotify merely wakes this method.  _connection then copies
-                # checksum-valid frames through the newest commit into a
-                # private WAL.  A normal commit copies only the delta and
-                # reopens only that private reader; source SQLite/WCDB files are
-                # never opened by SQLite and their -shm is never mapped here.
+                # inotify wakes a cached, autocommit read connection. The
+                # service's read-only mount namespace lets it share WeChat's
+                # current WAL index but makes source mutation impossible at
+                # the VFS layer. DB/WAL/SHM replacement is detected by inode.
                 messages = super().check_new_messages()
                 self._native_last_poll_at = int(time.time())
                 return messages
@@ -2022,9 +2083,8 @@ def native_database_service_class(base: type) -> type:
         def refresh_contact_snapshot(self) -> bool:
             """Discard the cached contact.db reader before a score preflight.
 
-            This narrow hook is called only for a candidate points message.
-            The next query first advances the private contact mirror to the
-            newest complete commit and then opens that private snapshot.
+            This narrow hook is called only for a candidate points message so
+            a newly replaced contact DB/WAL generation is opened immediately.
             """
             with self._lock:
                 database_path = self._db("contact/contact.db")
@@ -2039,16 +2099,13 @@ def native_database_service_class(base: type) -> type:
         def get_status(self) -> dict:
             return {**super().get_status(),
                     'last_message_poll_at': self._native_last_poll_at,
-                    'last_private_reader_rotation_at': self._native_last_rotation_at,
-                    'private_message_reader_reopens': self._native_message_connection_reopens,
-                    'private_contact_reader_reopens': self._native_contact_connection_reopens,
-                    # Backward-compatible status names for existing health
-                    # tooling; these now count private-reader rotations only.
                     'last_read_connection_rotation_at': self._native_last_rotation_at,
                     'message_connection_reopens': self._native_message_connection_reopens,
                     'contact_connection_reopens': self._native_contact_connection_reopens,
-                    'source_sqlite_connections': 0,
-                    **self._native_mirror.get_status()}
+                    'readonly_mount_required': self._native_require_readonly_mount,
+                    'readonly_mount_verified_databases': len(
+                        self._native_verified_readonly_mounts
+                    )}
 
         def _select_primary_account(self) -> None:
             configured = self.active_account or self._configured_user_account

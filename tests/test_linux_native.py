@@ -73,6 +73,8 @@ class NativeConfigurationTests(unittest.TestCase):
         self.assertIn('EnvironmentFile=/opt/wechat-points/.runtime/linux/service.env\n', bot)
         self.assertIn('AmbientCapabilities=CAP_SYS_PTRACE', bot)
         self.assertIn('BindPaths=/opt/wechat-points/data/wechat-ai:/config\n', bot)
+        self.assertIn('ReadOnlyPaths=/home/wechatpoints/xwechat_files\n', bot)
+        self.assertIn('Environment=WECHAT_REQUIRE_READONLY_DB_MOUNT=1\n', bot)
         self.assertIn('PYTHONPATH=/opt/wechat-points/src', bot)
         self.assertNotIn('docker', bot.lower())
         timer = units['wechat-points-publish.timer']
@@ -113,6 +115,29 @@ class NativeConfigurationTests(unittest.TestCase):
             build_units(Path('/opt/wechat-points'), 'root', 0, load_settings())
         with self.assertRaises(ValueError):
             build_units(PurePosixPath('/opt/has space'), 'wechatpoints', 1001, load_settings())
+
+    def test_native_bot_readonly_mount_uses_configured_wechat_data_root(self):
+        settings = load_settings()
+        settings['runtime']['wechat_data_root'] = '/srv/wechat-live-data'
+        units = build_units(
+            PurePosixPath('/opt/wechat-points'),
+            'wechatpoints',
+            1001,
+            settings,
+            user_home=PurePosixPath('/custom/home'),
+        )
+        self.assertIn(
+            'ReadOnlyPaths=/srv/wechat-live-data\n',
+            units['wechat-points-bot.service'],
+        )
+        settings['runtime']['wechat_data_root'] = 'relative/data'
+        with self.assertRaisesRegex(ValueError, 'absolute path'):
+            build_units(
+                PurePosixPath('/opt/wechat-points'),
+                'wechatpoints',
+                1001,
+                settings,
+            )
 
     def test_login_only_passes_known_one_time_link(self):
         url = 'https://mcp-center.wps.cn/kdocs-auth/auth-guide?auth_code=abc-123'

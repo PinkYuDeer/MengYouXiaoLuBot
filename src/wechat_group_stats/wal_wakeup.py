@@ -28,15 +28,22 @@ WATCH_MASK = (
     IN_MODIFY | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF
 )
 _EVENT_HEADER = struct.Struct("iIII")
-_MESSAGE_DATABASE = re.compile(r"^message_\d+\.db(?:-wal)?$")
+_MESSAGE_DATABASE = re.compile(r"^message_\d+\.db(?:-wal|-shm)?$")
 
 
 def wechat_message_wal_event(name: str, mask: int) -> bool:
-    """Accept durable message DB/WAL changes, never reader-generated SHM noise."""
+    """Accept durable DB/WAL changes and SHM generation changes.
+
+    Ordinary SHM writes are coordination noise and must not spin the polling
+    loop.  Creation, replacement or deletion can change the wal-index inode,
+    so those events wake the reader and let its generation check reconnect.
+    """
     if mask & IN_Q_OVERFLOW:
         return True
     if not _MESSAGE_DATABASE.fullmatch(name):
         return False
+    if name.endswith("-shm"):
+        return bool(mask & (IN_CREATE | IN_MOVED_TO | IN_DELETE))
     if name.endswith("-wal"):
         return bool(mask & (IN_MODIFY | IN_CREATE | IN_MOVED_TO | IN_DELETE))
     # The main database changes on checkpoints and is also the fallback for a

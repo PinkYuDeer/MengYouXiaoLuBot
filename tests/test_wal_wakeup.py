@@ -9,6 +9,7 @@ from unittest.mock import patch
 from wechat_group_stats.linux_bot import native_message_service_class
 from wechat_group_stats.wal_wakeup import (
     IN_CREATE,
+    IN_DELETE,
     IN_MODIFY,
     IN_MOVED_TO,
     InotifyDirectoryWakeup,
@@ -28,6 +29,9 @@ class WalEventMatcherTests(unittest.TestCase):
         self.assertTrue(wechat_message_wal_event("message_0.db-wal", IN_MODIFY))
         self.assertTrue(wechat_message_wal_event("message_12.db-wal", IN_CREATE))
         self.assertTrue(wechat_message_wal_event("message_3.db", IN_MOVED_TO))
+        self.assertTrue(wechat_message_wal_event("message_3.db-shm", IN_CREATE))
+        self.assertTrue(wechat_message_wal_event("message_3.db-shm", IN_MOVED_TO))
+        self.assertTrue(wechat_message_wal_event("message_3.db-shm", IN_DELETE))
 
     def test_collector_matcher_is_exact(self) -> None:
         matches = sqlite_database_wal_event("group_stats.db")
