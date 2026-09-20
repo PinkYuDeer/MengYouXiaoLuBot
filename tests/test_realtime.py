@@ -1202,6 +1202,49 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
             "score_result",
         )
 
+    async def test_failed_score_send_keeps_complete_resumable_delivery(self) -> None:
+        calls = 0
+
+        async def call(_name, args):
+            nonlocal calls
+            calls += 1
+            if args.get("dry_run"):
+                return {
+                    "status": "dry_run",
+                    "resolved": {
+                        "username": ROOM,
+                        "is_chatroom": True,
+                        "display_name": "测试2群",
+                    },
+                }
+            raise RuntimeError("RPA interrupted")
+
+        state = _new_state()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            with self.assertRaisesRegex(RuntimeError, "RPA interrupted"):
+                await _send_text_attempt(
+                    ROOM,
+                    "积分结果",
+                    "score-send",
+                    state,
+                    path,
+                    call=call,
+                    resume_after_restart=True,
+                    delivery_kind="score_result",
+                )
+            saved = json.loads(path.read_text(encoding="utf-8"))
+
+        self.assertEqual(calls, 2)  # dry run followed by the interrupted send
+        self.assertEqual(saved["feedback_attempts"]["score-send"]["status"], "uncertain")
+        delivery = saved["feedback_delivery"]["score-send"]
+        self.assertEqual(delivery["status"], "pending")
+        self.assertEqual(delivery["message"], "积分结果")
+        self.assertEqual(delivery["recipient_display"], "测试2群")
+        self.assertTrue(delivery["resume_after_restart"])
+        self.assertEqual(delivery["delivery_kind"], "score_result")
+        self.assertFalse(delivery["dispatch_completed"])
+
     async def test_immediate_and_completion_feedback_use_configured_text(self) -> None:
         sent = []
 

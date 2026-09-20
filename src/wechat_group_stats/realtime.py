@@ -3544,42 +3544,26 @@ async def _send_text_attempt(
         raise RuntimeError("实时消息发送预检目标不一致")
     await _preflight_stable_room_search(recipient, resolved, call=call)
     watermark = _collector_message_watermark(database)
+    attempted_at = int(time.time())
+    recipient_display = str(
+        resolved.get("display_name") or resolved.get("target") or recipient
+    )
+    is_native_relay = parse_native_relay_template(message) is not None
     attempts[attempt_key] = {
         "status": "uncertain",
         "recipient": recipient,
-        "recipient_display": str(
-            resolved.get("display_name") or resolved.get("target") or recipient
-        ),
-        "attempted_at": int(time.time()),
+        "recipient_display": recipient_display,
+        "attempted_at": attempted_at,
         "retry_count": int(retry_count),
         "retry_of": str(retry_of or ""),
         "resume_after_restart": bool(resume_after_restart),
         "delivery_kind": str(delivery_kind or "interactive"),
     }
-    write_json(state_path, state)
-    result = await call("send_text_msg", {**args, "dry_run": False})
-    if not (
-        result.get("status") == "executed"
-        and result.get("completed")
-        and (result.get("result") or {}).get("ok")
-    ):
-        raise RuntimeError("实时消息未得到明确成功回执")
-    completed_at = int(time.time())
-    attempts[attempt_key]["status"] = "sent"
-    attempts[attempt_key]["completed_at"] = completed_at
-    is_native_relay = parse_native_relay_template(message) is not None
-    state.setdefault("feedback_delivery", {})[attempt_key] = {
-        # Native relay cards are stored by WeChat as an unsupported non-text
-        # application type (currently 227633266737), so the text mirror cannot
-        # confirm them. The native handler itself verifies that the relay editor
-        # closed after submit; its completed OK result is the authoritative ack.
-        "status": "confirmed_native" if is_native_relay else "pending",
+    delivery = {
+        "status": "pending",
         "recipient": recipient,
-        "recipient_display": str(
-            resolved.get("display_name") or resolved.get("target") or recipient
-        ),
-        "attempted_at": int(attempts[attempt_key]["attempted_at"]),
-        "completed_at": completed_at,
+        "recipient_display": recipient_display,
+        "attempted_at": attempted_at,
         "message_rowid": watermark,
         "text_digest": _feedback_text_digest(message),
         "accepted_text_digests": sorted(_feedback_text_digests(message, at_user_name)),
@@ -3591,6 +3575,34 @@ async def _send_text_attempt(
         "retry_of": str(retry_of or ""),
         "resume_after_restart": bool(resume_after_restart),
         "delivery_kind": str(delivery_kind or "interactive"),
+        "dispatch_status": "dispatching",
+        "dispatch_completed": False,
+    }
+    # Score results are the only replies allowed to survive a service
+    # restart. Persist their complete verification/retry contract *before*
+    # entering RPA: a timeout or process interruption is precisely the case in
+    # which post-send reconstruction is impossible.
+    if resume_after_restart:
+        state.setdefault("feedback_delivery", {})[attempt_key] = delivery
+    write_json(state_path, state)
+    result = await call("send_text_msg", {**args, "dry_run": False})
+    if not (
+        result.get("status") == "executed"
+        and result.get("completed")
+        and (result.get("result") or {}).get("ok")
+    ):
+        raise RuntimeError("实时消息未得到明确成功回执")
+    completed_at = int(time.time())
+    attempts[attempt_key]["status"] = "sent"
+    attempts[attempt_key]["completed_at"] = completed_at
+    state.setdefault("feedback_delivery", {})[attempt_key] = {
+        **delivery,
+        # Native relay cards are stored by WeChat as an unsupported non-text
+        # application type (currently 227633266737), so the text mirror cannot
+        # confirm them. The native handler itself verifies that the relay editor
+        # closed after submit; its completed OK result is the authoritative ack.
+        "status": "confirmed_native" if is_native_relay else "pending",
+        "completed_at": completed_at,
         "dispatch_status": str(result.get("status") or ""),
         "dispatch_completed": bool(result.get("completed")),
         **({"verified_at": completed_at} if is_native_relay else {}),
