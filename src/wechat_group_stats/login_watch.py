@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import imaplib
 import json
 import os
 import re
@@ -10,7 +11,11 @@ import ssl
 import subprocess
 import sys
 import time
+from email import policy
+from email.header import decode_header, make_header
 from email.message import EmailMessage
+from email.parser import BytesParser
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -30,31 +35,51 @@ def mail_credentials(path: Path) -> dict[str, Any]:
             if not separator:
                 raise ValueError("Invalid SMTP configuration line")
             values[key.strip()] = value.strip()
-    required = ("SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM")
+    required = (
+        "SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM",
+        "IMAP_HOST", "IMAP_PORT", "IMAP_SECURITY",
+    )
     if any(not values.get(key) for key in required):
-        raise ValueError("Incomplete SMTP configuration; host, port, security, username, password and from are required")
-    if not re.fullmatch(r"[a-zA-Z0-9.-]+", values["SMTP_HOST"]):
-        raise ValueError("Invalid SMTP host")
+        raise ValueError("Incomplete SMTP/IMAP configuration")
+    values.setdefault("IMAP_USERNAME", values["SMTP_USERNAME"])
+    values.setdefault("IMAP_PASSWORD", values["SMTP_PASSWORD"])
+    for key in ("SMTP_HOST", "IMAP_HOST"):
+        if not re.fullmatch(r"[a-zA-Z0-9.-]+", values[key]):
+            raise ValueError(f"Invalid mail host: {key}")
     if not re.fullmatch(r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+", values["SMTP_FROM"]):
         raise ValueError("Invalid SMTP sender address")
-    if values["SMTP_SECURITY"].upper() not in ("SSL", "STARTTLS"):
-        raise ValueError("SMTP requires SSL or STARTTLS")
-    port = int(values["SMTP_PORT"])
-    if not 1 <= port <= 65535:
-        raise ValueError("Invalid SMTP port")
-    return {**values, "SMTP_PORT": port}
+    for prefix in ("SMTP", "IMAP"):
+        if values[f"{prefix}_SECURITY"].upper() not in ("SSL", "STARTTLS"):
+            raise ValueError(f"{prefix} requires SSL or STARTTLS")
+        port = int(values[f"{prefix}_PORT"])
+        if not 1 <= port <= 65535:
+            raise ValueError(f"Invalid {prefix} port")
+        values[f"{prefix}_PORT"] = port
+    return values
 
 
 def send_mail(credentials: dict[str, Any], recipient: str, status: str, qr: Path | None) -> None:
     message = EmailMessage()
     message["From"] = credentials["SMTP_FROM"]
     message["To"] = recipient
-    message["Subject"] = "微信积分机器人需要重新登录"
-    body = "服务器微信需要重新登录，期间可能无法采集新消息。\n"
-    if qr:
-        body += "请用正式微信扫描附件二维码，并在手机上确认登录。二维码短时有效；过期后请刷新，不要转发给他人。\n"
+    if status == "offline_alert":
+        if qr is not None:
+            raise ValueError("Offline alert must not contain a QR code")
+        message["Subject"] = "微信积分机器人已掉线，等待登录许可"
+        body = (
+            "服务器微信需要重新登录，期间无法继续采集新消息。\n"
+            "确认现在方便扫码后，请回复本邮件，并把正文第一行写为：可以登录\n"
+            "在收到这句明确许可前，服务器不会刷新或发送登录二维码。\n"
+        )
+    elif status == "login_qr" and qr is not None:
+        message["Subject"] = "微信积分机器人登录二维码"
+        body = (
+            "已收到“可以登录”的明确许可。\n"
+            "请用正式微信扫描附件二维码，并在手机上确认登录。"
+            "二维码短时有效，请勿转发给他人。\n"
+        )
     else:
-        body += "未取得可验证的登录二维码（窗口未打开、已过期或界面未就绪），请检查服务器微信或手动刷新二维码。\n"
+        raise ValueError("Unsupported login email stage")
     message.set_content(body)
     if qr:
         message.add_attachment(qr.read_bytes(), maintype="image", subtype="png", filename="wechat-login-qr.png")
@@ -72,6 +97,139 @@ def send_mail(credentials: dict[str, Any], recipient: str, status: str, qr: Path
         rejected = client.send_message(message)
         if rejected:
             raise RuntimeError("SMTP recipient rejected")
+
+
+def _imap_client(credentials: dict[str, Any]) -> imaplib.IMAP4:
+    context = ssl.create_default_context()
+    if credentials["IMAP_SECURITY"].upper() == "SSL":
+        client = imaplib.IMAP4_SSL(
+            credentials["IMAP_HOST"], credentials["IMAP_PORT"],
+            ssl_context=context, timeout=20,
+        )
+    else:
+        client = imaplib.IMAP4(
+            credentials["IMAP_HOST"], credentials["IMAP_PORT"], timeout=20,
+        )
+        client.starttls(ssl_context=context)
+    client.login(credentials["IMAP_USERNAME"], credentials["IMAP_PASSWORD"])
+    status, _ = client.select("INBOX", readonly=True)
+    if status != "OK":
+        client.logout()
+        raise RuntimeError("IMAP inbox is unavailable")
+    return client
+
+
+def mailbox_uid_watermark(credentials: dict[str, Any]) -> int:
+    """Return the current highest inbox UID before an offline alert is sent."""
+    client = _imap_client(credentials)
+    try:
+        status, rows = client.uid("search", None, "ALL")
+        if status != "OK":
+            raise RuntimeError("IMAP UID search failed")
+        values = [int(value) for row in rows for value in row.split()]
+        return max(values, default=0)
+    finally:
+        try:
+            client.logout()
+        except imaplib.IMAP4.error:
+            pass
+
+
+def _decoded_subject(message: Any) -> str:
+    try:
+        return str(make_header(decode_header(str(message.get("Subject") or "")))).strip()
+    except (LookupError, UnicodeError):
+        return ""
+
+
+def _first_plain_text_line(message: Any) -> str:
+    parts = message.walk() if message.is_multipart() else (message,)
+    for part in parts:
+        if part.get_content_type() != "text/plain" or part.get_content_disposition() == "attachment":
+            continue
+        try:
+            content = part.get_content()
+        except (LookupError, UnicodeError):
+            continue
+        for line in str(content).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            normalized = line.strip().strip("\ufeff")
+            if normalized:
+                return normalized
+    return ""
+
+
+def _is_login_approval(message: Any, sender: str) -> bool:
+    if parseaddr(str(message.get("From") or ""))[1].casefold() != sender.casefold():
+        return False
+    # Only an exact subject or the first nonempty plain-text line authorizes a
+    # login. Quoted copies of the alert therefore cannot approve themselves.
+    return _decoded_subject(message) == "可以登录" or _first_plain_text_line(message) == "可以登录"
+
+
+def approved_login_uid(
+    credentials: dict[str, Any], sender: str, after_uid: int,
+) -> int | None:
+    """Return the newest explicit approval newer than one incident's UID floor."""
+    client = _imap_client(credentials)
+    try:
+        status, rows = client.uid("search", None, f"UID {max(1, after_uid + 1)}:*")
+        if status != "OK":
+            raise RuntimeError("IMAP approval search failed")
+        values = [int(value) for row in rows for value in row.split()][-100:]
+        for uid in reversed(values):
+            status, payload = client.uid("fetch", str(uid), "(RFC822)")
+            if status != "OK":
+                continue
+            raw = next(
+                (item[1] for item in payload if isinstance(item, tuple) and isinstance(item[1], bytes)),
+                None,
+            )
+            if raw is None:
+                continue
+            message = BytesParser(policy=policy.default).parsebytes(raw)
+            if _is_login_approval(message, sender):
+                return uid
+        return None
+    finally:
+        try:
+            client.logout()
+        except imaplib.IMAP4.error:
+            pass
+
+
+def clear_other_wechat_windows(root: Path) -> int:
+    """Close stale WeChat windows while preserving the one login window."""
+    from .linux_service import session_environment
+    env = session_environment()
+    output = subprocess.check_output(
+        ["wmctrl", "-l", "-G", "-x"], env=env, text=True,
+        stderr=subprocess.DEVNULL, timeout=5,
+    )
+    windows: list[tuple[str, int, int]] = []
+    for line in output.splitlines():
+        fields = line.split(None, 8)
+        if len(fields) >= 8 and fields[6].casefold() == "wechat.wechat":
+            windows.append((fields[0], int(fields[4]), int(fields[5])))
+    login = [window for window in windows if window[1:] == (280, 380)]
+    if len(login) != 1:
+        raise RuntimeError("Cannot identify one WeChat login window")
+    keep = login[0][0]
+    closed = 0
+    for window, _width, _height in windows:
+        if window == keep:
+            continue
+        subprocess.run(
+            ["wmctrl", "-ic", window], env=env, check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        )
+        closed += 1
+    subprocess.run(
+        ["wmctrl", "-ia", keep], env=env, check=True,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+    )
+    if closed:
+        time.sleep(0.5)
+    return closed
 
 
 def valid_login_qr(value: str) -> bool:
@@ -163,7 +321,10 @@ def probe_subprocess(root: Path, refresh: bool = False) -> dict[str, str]:
 
 def check_once(root: Path, settings: dict[str, Any], *, now: float | None = None,
                probe: Callable[..., dict[str, str]] = probe_subprocess,
-               sender: Callable[..., None] = send_mail) -> str:
+               sender: Callable[..., None] = send_mail,
+               uid_watermark: Callable[[dict[str, Any]], int] = mailbox_uid_watermark,
+               approval_reader: Callable[[dict[str, Any], str, int], int | None] = approved_login_uid,
+               window_cleaner: Callable[[Path], int] = clear_other_wechat_windows) -> str:
     mail = settings["login_email"]
     if not mail["enabled"]:
         return "disabled"
@@ -174,10 +335,22 @@ def check_once(root: Path, settings: dict[str, Any], *, now: float | None = None
     observation = probe(root, False)
     status = observation["status"]
     if status == "online":
-        write_json(path, {**state, "status": status, "offline_checks": 0})
+        write_json(path, {
+            **state,
+            "status": status,
+            "offline_checks": 0,
+            "incident_active": False,
+            "phase": "online",
+        })
         return "online"
     if status not in ("login_required", "client_absent"):
-        write_json(path, {**state, "status": status, "offline_checks": 0})
+        write_json(path, {
+            **state,
+            "status": status,
+            "offline_checks": 0,
+            "incident_active": False,
+            "phase": "unknown",
+        })
         return "unknown"
     if timestamp - float(state.get("last_check", -1e20)) < mail["interval_seconds"]:
         return "too_soon"
@@ -186,28 +359,86 @@ def check_once(root: Path, settings: dict[str, Any], *, now: float | None = None
     write_json(path, state)
     if checks < 2:
         return "confirming_offline"
-    if timestamp - float(state.get("last_attempt", -1e20)) < mail["cooldown_seconds"]:
+
+    phase = str(state.get("phase") or "")
+    if not bool(state.get("incident_active")) or phase == "alert_failed":
+        if timestamp - float(state.get("last_alert_attempt", -1e20)) < mail["cooldown_seconds"]:
+            return "cooldown"
+        # Establish the incident-specific boundary before SMTP. Only messages
+        # arriving after this point can authorize a QR refresh.
+        floor = uid_watermark(credentials)
+        state.update(
+            incident_active=True,
+            phase="alert_attempting",
+            approval_uid_floor=int(floor),
+            last_alert_attempt=timestamp,
+            delivery="attempting",
+        )
+        write_json(path, state)
+        try:
+            sender(credentials, mail["recipient"], "offline_alert", None)
+        except Exception:
+            state.update(phase="alert_failed", delivery="failed_or_uncertain")
+            write_json(path, state)
+            raise RuntimeError(
+                "Login alert delivery failed or uncertain; retry suppressed until cooldown"
+            ) from None
+        state.update(phase="awaiting_approval", delivery="alert_sent")
+        write_json(path, state)
+        return "alert_sent"
+
+    approved_pending = phase in {"approved_waiting_qr", "qr_delivery_failed"}
+    if phase == "qr_delivery_failed" and (
+        timestamp - float(state.get("last_qr_attempt", -1e20)) < mail["cooldown_seconds"]
+    ):
         return "cooldown"
-    observation = probe(root, True) if status == "login_required" else observation
+    if not approved_pending:
+        approved_uid = approval_reader(
+            credentials,
+            mail["recipient"],
+            int(state.get("approval_uid_floor") or 0),
+        )
+        if approved_uid is None:
+            return "qr_sent" if phase == "qr_sent" else "awaiting_approval"
+        state.update(
+            approval_uid_floor=int(approved_uid),
+            approval_uid=int(approved_uid),
+            approved_at=timestamp,
+            phase="approved_waiting_qr",
+        )
+        write_json(path, state)
+
+    # Explicit approval is durable. If the GUI is temporarily not ready, keep
+    # trying on later timer ticks without asking for another approval.
+    window_cleaner(root)
+    observation = probe(root, True)
     if observation["status"] not in ("login_required", "client_absent"):
+        state["phase"] = "online" if observation["status"] == "online" else "approved_waiting_qr"
+        write_json(path, state)
         return "state_changed"
     qr = Path(observation["qr"]) if observation.get("qr") else None
+    if qr is None:
+        state["phase"] = "approved_waiting_qr"
+        write_json(path, state)
+        return "qr_unavailable"
     if qr and (qr.is_symlink() or qr.resolve() != (root / ".runtime/linux/login-qr.png").resolve()):
         raise ValueError("Refusing unexpected QR attachment")
     if qr and (not qr.is_file() or qr.stat().st_size > 2_000_000 or time.time() - qr.stat().st_mtime > 30):
         raise ValueError("Refusing stale or invalid QR attachment")
-    # Persist before SMTP: an uncertain delivery must not send every minute.
-    state.update(last_attempt=timestamp, delivery="attempting")
+    # Persist before SMTP: an uncertain QR delivery must not send every minute.
+    state.update(last_qr_attempt=timestamp, phase="qr_delivery_attempting", delivery="attempting")
     write_json(path, state)
     try:
-        sender(credentials, mail["recipient"], observation["status"], qr)
+        sender(credentials, mail["recipient"], "login_qr", qr)
     except Exception:
-        state["delivery"] = "failed_or_uncertain"
+        state.update(phase="qr_delivery_failed", delivery="failed_or_uncertain")
         write_json(path, state)
-        raise RuntimeError("Login email delivery failed or uncertain; retry suppressed until cooldown") from None
-    state["delivery"] = "sent"
+        raise RuntimeError(
+            "Login QR delivery failed or uncertain; retry suppressed until cooldown"
+        ) from None
+    state.update(phase="qr_sent", delivery="qr_sent", qr_sent_at=timestamp)
     write_json(path, state)
-    return "sent_with_qr" if qr else "sent_without_qr"
+    return "qr_sent"
 
 
 def main() -> None:

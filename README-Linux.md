@@ -71,7 +71,7 @@ journalctl -u wechat-points-realtime.service -n 100 --no-pager
 
 ## 登录掉线邮件
 
-收件人：`356929932@qq.com`。发件邮箱建议使用专用账号的 SMTP 授权码，不使用邮箱登录密码。
+收件人：`356929932@qq.com`。使用专用邮箱的 SMTP/IMAP 授权码，不使用邮箱登录密码。
 
 在服务器 `.runtime/linux/login-mail.env` 填写以下字段；文件仅允许服务用户读取（权限 `600`），不要提交或打包：
 
@@ -82,11 +82,14 @@ SMTP_SECURITY=SSL
 SMTP_USERNAME=发件账号
 SMTP_PASSWORD=SMTP授权码
 SMTP_FROM=发件邮箱
+IMAP_HOST=收件服务的IMAP地址
+IMAP_PORT=加密端口
+IMAP_SECURITY=SSL
 ```
 
-加密支持 `SSL` 或 `STARTTLS`。资料填写并测试后，将 `config/linux_service.toml` 的 `[login_email].enabled` 改为 `true`，执行 `bash scripts/linux/run.sh install-services` 安装监控。注意此命令也按 `[schedule].enabled` 更新定时发布状态。
+IMAP 默认复用 SMTP 的账号和授权码；也可另填 `IMAP_USERNAME`、`IMAP_PASSWORD`。两种协议都只允许 `SSL` 或 `STARTTLS`。资料填写并测试后，将 `config/linux_service.toml` 的 `[login_email].enabled` 改为 `true`，执行 `bash scripts/linux/run.sh install-services` 安装监控。注意此命令也按 `[schedule].enabled` 更新定时发布状态。
 
-每分钟检查一次，连续两次发现退出/登录界面后提醒；一小时内最多尝试一次。微信在线时不截取聊天内容；只发送识别为微信登录链接的二维码区域。窗口未打开或无法取得二维码时发送文字提醒。二维码可能在邮件打开前过期，不代表登录链接永久有效。邮件监控独立于微信采集服务，SMTP 未配置时默认关闭。
+每分钟检查一次，连续两次发现退出/登录界面后先发送纯文字告警，不生成二维码。值班人从指定邮箱回复，且主题或正文第一行严格等于“可以登录”后，服务器才关闭登录窗口以外的微信窗口、刷新二维码，并发送只包含二维码区域的截图。授权只接受本次告警建立的邮箱 UID 水位之后的新邮件；旧邮件、其他发件人和引用正文不会触发。二维码过期时可再次回复“可以登录”刷新。邮件监控独立于微信采集服务，SMTP/IMAP 未配置时默认关闭。
 
 ## 报分对象切换
 

@@ -51,7 +51,7 @@ max_items = 8
 
 [login_email]
 # Enable only after configuring .runtime/linux/login-mail.env (mode 600).
-enabled = false
+enabled = true
 recipient = "356929932@qq.com"
 interval_seconds = 60
 cooldown_seconds = 3600
