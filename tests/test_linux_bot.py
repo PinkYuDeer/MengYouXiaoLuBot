@@ -899,11 +899,20 @@ class NativeRoomSearchTests(unittest.TestCase):
 class NativeScannerTests(unittest.TestCase):
     def test_skips_signed_offset_overflow_and_keeps_user_memory(self):
         class Upstream:
+            # Upstream's default; the adapter raises its own bound (see below).
+            max_region_size = 256 * 1024 * 1024
+
             def _readable_regions(self, pid):
                 return [(4096, 8192), (0xffffffffff600000, 0xffffffffff601000),
                         (-1, 1), (10, 10), ((1 << 63) - 4096, 1 << 63)]
-        self.assertEqual(native_scanner_class(Upstream)()._readable_regions(1),
+
+        scanner = native_scanner_class(Upstream)()
+        self.assertEqual(scanner._readable_regions(1),
                          [(4096, 8192), ((1 << 63) - 4096, 1 << 63)])
+        # Upstream skips every mapping larger than 256 MB (linux_sqlcipher.py:247),
+        # which would silently hide a Config.Cipher registry held in a large
+        # anonymous mapping; the adapter raises the bound to 4 GiB.
+        self.assertEqual(scanner.max_region_size, 1 << 32)
 
     def test_does_not_scan_bot_shell_or_another_users_process(self):
         class Upstream:
@@ -1010,8 +1019,8 @@ class NativeSnapshotTests(unittest.TestCase):
             self.assertEqual(rows[0][17], str(path))
             connection.close()
 
-    def test_each_poll_reopens_only_message_connections_and_preserves_cursor(self):
-        import sqlite3, tempfile, threading, time
+    def test_message_connections_stay_cached_across_polls_and_preserve_cursor(self):
+        import os, sqlite3, tempfile, threading, time
         from wechat_group_stats.linux_bot import native_database_service_class
         with tempfile.TemporaryDirectory() as directory:
             message_dir=Path(directory)/'message';message_dir.mkdir()
@@ -1046,17 +1055,49 @@ class NativeSnapshotTests(unittest.TestCase):
             first_message_connection=reader._connections[path]
             writer.execute('insert into messages values (2)');writer.commit()
             self.assertEqual(reader.check_new_messages(),[(2,)])
-            self.assertIsNot(first_message_connection,reader._connections[path])
+            # A new WAL commit is visible through the cached reader: no reopen.
+            self.assertIs(first_message_connection,reader._connections[path])
             self.assertIs(contact_connection,reader._connections[contact_path])
-            second_message_connection=reader._connections[path]
             writer.execute('insert into messages values (3)');writer.commit()
             self.assertEqual(reader.check_new_messages(),[(3,)])
-            self.assertIsNot(second_message_connection,reader._connections[path])
+            self.assertIs(first_message_connection,reader._connections[path])
             self.assertEqual(reader._table_sequences[path],3)
             self.assertGreater(reader.get_status()['last_message_poll_at'],0)
-            self.assertEqual(reader.get_status()['message_connection_reopens'],2)
+            self.assertEqual(reader.get_status()['message_connection_reopens'],0)
+
+            # WeChat replaces a database file in place; the cached reader must
+            # not keep serving the deleted inode.
+            writer.close()
+            from wechat_group_stats import linux_bot as linux_bot_module
+            if os.name == "posix":
+                # A real in-place rename: POSIX allows replacing an open file,
+                # which is exactly what WeChat does.  The replaced database's
+                # stale -wal/-shm must go with it: a leftover WAL is replayed
+                # onto the new file by SQLite (measured), so leaving it in place
+                # would make this assertion about WAL recovery, not rotation.
+                replacement=message_dir/'message_0.new'
+                other=sqlite3.connect(replacement)
+                other.execute('create table messages(local_id integer)')
+                other.execute('insert into messages values (1)');other.commit();other.close()
+                os.replace(replacement,path)
+                for suffix in ('-wal','-shm'):
+                    sidecar=Path(str(path)+suffix)
+                    if sidecar.exists():
+                        sidecar.unlink()
+                self.assertEqual(reader.execute_query(path,'select local_id from messages'),[(1,)])
+            else:
+                # Windows refuses to replace a file that is still open, so the
+                # identity change the rename would produce is simulated here.
+                with patch.object(linux_bot_module,'_file_identity',return_value=(123456789,987654321)):
+                    self.assertEqual(
+                        reader.execute_query(path,'select local_id from messages'),[(1,),(2,),(3,)]
+                    )
+            self.assertIsNot(first_message_connection,reader._connections[path])
+            self.assertEqual(reader.get_status()['message_connection_reopens'],1)
+            self.assertGreater(reader.get_status()['last_read_connection_rotation_at'],0)
+
             reader._drop_connection(path);reader._drop_connection(contact_path)
-            writer.close();contact_writer.close()
+            contact_writer.close()
 
     def test_score_roster_refresh_reopens_only_contact_database(self):
         import sqlite3, tempfile, threading

@@ -1793,7 +1793,12 @@ def native_scanner_class(base: type) -> type:
                             continue
                         data_address = struct.unpack_from("<Q", obj, 8)[0]
                         data_length = struct.unpack_from("<Q", obj, 16)[0]
-                        if not 0x10000 <= data_address < 0x800000000000 or not 0 < data_length <= 4096:
+                        # The reference keyscan accepts payloads up to 8192 bytes
+                        # (config_keyscan: data_len <= 8192); a 4 KiB-only bound
+                        # would drop a larger Config.Cipher block after the
+                        # pointer chain already resolved.  Candidates are still
+                        # page-HMAC verified, so a loose bound only costs a read.
+                        if not 0x10000 <= data_address < 0x800000000000 or not 0 < data_length <= 8192:
                             continue
                         blob = self._read_process_memory(memory, data_address, int(data_length))
                         if blob is None:
@@ -1840,6 +1845,15 @@ def native_scanner_class(base: type) -> type:
             # CentOS may expose readable [vsyscall] at ffffffffff600000.
             # Python FileIO.seek takes signed off_t; this kernel mapping is not
             # user-space key storage and raises OverflowError before any read.
+            #
+            # Upstream drops every mapping larger than max_region_size (256 MB,
+            # linux_sqlcipher.py:247) while the reference keyscan has no such
+            # cap.  A Config.Cipher registry that happens to sit in a large
+            # anonymous mapping would be skipped silently -- the one failure
+            # mode this scanner must not have.  4 GiB keeps the guard against a
+            # degenerate address space while covering any mapping a real WeChat
+            # process can hold (measured readable memory: ~2.7 GB).
+            self.max_region_size = max(self.max_region_size, 1 << 32)
             return [(start, end) for start, end in super()._readable_regions(pid)
                     if 0 <= start < end <= (1 << 63)]
 
@@ -1867,6 +1881,21 @@ def native_scanner_class(base: type) -> type:
     return NativeSqlCipherKeyScanner
 
 
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    """Return the (device, inode) pair naming the file behind a live path.
+
+    WeChat rotates and replaces its database files in place, so a cached reader
+    must be able to tell "the same file is still there" from "this path now
+    names a different file".  ``None`` means the stat failed, which is treated
+    as "not provably the same file" and forces a reopen.
+    """
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return (int(info.st_dev), int(info.st_ino))
+
+
 def native_database_service_class(base: type) -> type:
     class NativeCurrentAccountDatabaseService(base):
         def __init__(self, user_info: Any, **kwargs: Any):
@@ -1875,12 +1904,18 @@ def native_database_service_class(base: type) -> type:
             self._native_last_rotation_at = 0
             self._native_message_connection_reopens = 0
             self._native_contact_connection_reopens = 0
+            self._native_file_identities: dict[Path, tuple[int, int] | None] = {}
             super().__init__(user_info=user_info, **kwargs)
 
         def _connection(self, db_path: Path) -> Any:
             db_path = Path(db_path)
             if db_path in self._connections:
-                return self._connections[db_path]
+                # Keep the cached reader while the path still names the file it
+                # was opened against.  A replaced file must never keep serving
+                # the deleted inode's content.
+                if self._native_file_identities.get(db_path) == _file_identity(db_path):
+                    return self._connections[db_path]
+                self._rotate_connection(db_path)
             key = self._keys.get(db_path)
             if not key:
                 raise RuntimeError('SQLCipher key unavailable for requested database')
@@ -1889,6 +1924,9 @@ def native_database_service_class(base: type) -> type:
             # query_only is a SQL policy applied after sqlite has opened the
             # file.  Use mode=ro as well so opening a live WeChat WAL can never
             # recover/checkpoint it or otherwise participate as a writer.
+            # A live WAL read still has to map -shm read-write (SQLite requires
+            # shm write access for WAL readers); the mapping is established once
+            # per cached connection instead of once per poll.
             uri = db_path.resolve().as_uri() + '?mode=ro'
             conn = self._driver.connect(uri, uri=True, check_same_thread=False,
                                         isolation_level=None, cached_statements=0)
@@ -1904,7 +1942,21 @@ def native_database_service_class(base: type) -> type:
                 conn.close()
                 raise
             self._connections[db_path] = conn
+            self._native_file_identities[db_path] = _file_identity(db_path)
             return conn
+
+        def _drop_connection(self, db_path: Path) -> None:
+            identities = getattr(self, '_native_file_identities', None)
+            if identities is not None:
+                identities.pop(Path(db_path), None)
+            super()._drop_connection(Path(db_path))
+
+        def _rotate_connection(self, db_path: Path) -> None:
+            """Drop one cached reader because the file behind the path changed."""
+            self._drop_connection(db_path)
+            self._native_last_rotation_at = int(time.time())
+            if db_path in {Path(path) for path, _table, _username in self._message_tables()}:
+                self._native_message_connection_reopens += 1
 
         def execute_query(self, db_path: Path, query: str, params: tuple = ()) -> list[tuple]:
             with self._lock:
@@ -1924,21 +1976,37 @@ def native_database_service_class(base: type) -> type:
 
         def check_new_messages(self) -> list:
             with self._lock:
-                # Linux WeChat and sqlcipher3 do not reliably refresh a
-                # long-lived cross-process snapshot.  Reopen only message DBs
-                # on every poll; contact/media DBs stay cached.  The incremental
-                # table cursors live outside the connection and are preserved.
-                message_paths = {
-                    Path(path) for path, _table, _username in self._message_tables()
-                }
-                reopened = 0
-                for path in message_paths:
-                    if path in self._connections:
-                        self._drop_connection(path)
-                        reopened += 1
-                if reopened:
-                    self._native_last_rotation_at = int(time.time())
-                    self._native_message_connection_reopens += reopened
+                # Poll the cached readers instead of reopening them.
+                #
+                # Measured on the local Linux WeChat 4.1.13.9 database with one
+                # long-lived mode=ro SQLCipher connection (task-2, 2026-09-20):
+                # every external commit was visible -- 142 and 294 polls over
+                # 145 s and 301 s, +20 and +23 rows, monotonic data_version,
+                # 0 reconnects, 0 -shm fd changes, 0 errors, and a fresh
+                # connection agreed on all 41 tables at the end.  Rotating
+                # connections per poll therefore bought no freshness.
+                #
+                # What the rotation did buy was a fresh attach to the
+                # memory-mapped -shm on every poll.  SQLite truncates that file
+                # to 3 bytes in unixLockSharedMemory() whenever an opener finds
+                # the DMS lock free and takes it (measured: 60 opens -> 60
+                # truncations while the churner was the only attacher), and the
+                # live WeChat process was observed NOT holding that lock for
+                # roughly half the sampling window.  Truncation to 0/3 bytes is
+                # the only reproduced SIGBUS cause (task-3/task-4; >=136 bytes
+                # survives), so repeated attaches are a chance to invalidate a
+                # mapping another process still holds.  Keeping one cached
+                # reader removes those repeated attaches -- it does NOT make an
+                # externally truncated -shm harmless.
+                #
+                # Freshness is preserved by:
+                #   * _connection's (device, inode) check, which reopens only
+                #     when WeChat replaces the file behind the path;
+                #   * execute_query's recoverable-error drop-and-retry;
+                #   * autocommit reads with no cached statements and no cursor
+                #     left open, so no poll can pin an old WAL snapshot.
+                # The incremental table cursors live outside the connection and
+                # are unaffected either way.
                 messages = super().check_new_messages()
                 self._native_last_poll_at = int(time.time())
                 return messages
