@@ -61,6 +61,59 @@ class _FakeImage:
 
 
 class NativeMessageSenderTests(unittest.TestCase):
+    def test_mention_focuses_the_calibrated_lower_composer(self):
+        calls = []
+
+        class Upstream:
+            logger = SimpleNamespace(warning=lambda *args: None)
+
+            def __init__(self):
+                self.window_manager = SimpleNamespace(
+                    size_config=SimpleNamespace(width=1008, height=1820),
+                    MSG_TOP_X=301,
+                    MSG_TOP_Y=52,
+                    MSG_WIDTH=707,
+                    MSG_HEIGHT=1408,
+                    activate_input_box=lambda: False,
+                )
+
+        sender = native_message_sender_class(Upstream)()
+        xfce = SimpleNamespace(_xdotool=lambda *args: calls.append(args))
+        with patch(
+            "wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce
+        ), patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(sender._focus_mention_composer())
+
+        self.assertEqual(calls[-1], ("click", "1"))
+        self.assertIn(("mousemove", "--sync", "536", "1730"), calls)
+
+    def test_failed_native_mention_degrades_to_a_visible_prefix(self):
+        events = []
+
+        class Upstream:
+            logger = SimpleNamespace(error=lambda *args: None, warning=lambda *args: None)
+
+            @staticmethod
+            def _normalize_mention_name(value):
+                return str(value).strip().lstrip("@")
+
+        sender = native_message_sender_class(Upstream)()
+        sender._focus_mention_composer = lambda: True
+        sender._capture_mention_caret_probe = lambda: None
+        sender._select_mention_candidate_with_enter = lambda *_args, **_kwargs: False
+        mouse = SimpleNamespace(
+            press=lambda key: events.append(("press", key)),
+            hotkey=lambda *keys: events.append(("hotkey", *keys)),
+        )
+        with patch(
+            "wechat_group_stats.linux_bot._native_relay_modules",
+            return_value=(mouse, lambda value: events.append(("clipboard", value)) or True),
+        ), patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(sender.mention_user("玩家#1234"))
+
+        self.assertIn(("clipboard", "玩家#1234"), events)
+        self.assertIn(("clipboard", "@玩家#1234 "), events)
+
     def test_one_pixel_proves_only_the_bottom_aligned_unique_candidate(self):
         background = (250, 250, 250)
         selected = (213, 213, 215)
@@ -577,8 +630,6 @@ class NativeRoomSearchTests(unittest.TestCase):
         title = _FakeImage(48, 15).with_rectangle(2, 2, 45, 13)
         screenshots = [
             search,
-            search,
-            search,
             title,
             _FakeImage(730, 96),
             search,
@@ -678,6 +729,56 @@ class NativeRoomSearchTests(unittest.TestCase):
 
         self.assertIn(("clear",), calls)
         self.assertFalse(any(call[:4] == ("mousemove", "--sync", "153", "135") for call in calls))
+
+    def test_exact_recent_row_retries_once_after_transient_cleanup(self):
+        calls = []
+        title_labels = iter((["萌友4群"], ["萌友2群（493）"]))
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.last_switch_session = None
+                self.last_switch_session_time = None
+                self.current_session_name = ""
+                self.image_processor = SimpleNamespace(
+                    take_screenshot=lambda **_kwargs: object(),
+                )
+                self.ocr_processor = SimpleNamespace(
+                    process_image=lambda **_kwargs: [{
+                        "label": "萌友2群（493）",
+                        "pixel_bbox": [20, 10, 150, 40],
+                    }],
+                )
+
+        manager = native_window_manager_class(Upstream)()
+        manager._current_session_title_labels = lambda: next(title_labels)
+        manager._dismiss_in_window_transient = (
+            lambda: calls.append(("cleanup",)) or True
+        )
+        xfce = SimpleNamespace(_xdotool=lambda *args: calls.append(args))
+        with patch(
+            "wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce
+        ), patch("wechat_group_stats.linux_bot.time.sleep"):
+            result = manager._switch_visible_session_by_ocr(
+                "萌友2群",
+                sidebar=60,
+                sessions=210,
+                title_height=75,
+                height=900,
+                row_height=72,
+                first_y=100,
+                visible_rows=8,
+                delay=0.6,
+            )
+
+        self.assertTrue(result)
+        self.assertEqual(calls.count(("click", "1")), 2)
+        self.assertIn(("cleanup",), calls)
 
     def test_original_tavern_scans_recent_sessions_before_unreliable_search(self):
         clicks = []

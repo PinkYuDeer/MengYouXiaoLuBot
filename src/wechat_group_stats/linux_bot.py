@@ -289,6 +289,47 @@ def native_message_sender_class(base: type) -> type:
     """Select an operator-calibrated unique @ candidate without OCR."""
 
     class NativeFastMessageSender(base):
+        def _focus_mention_composer(self) -> bool:
+            """Focus the lower composer directly before typing an @ name.
+
+            Upstream's send-button-derived activation can report success while
+            focus remains in the conversation after a room switch.  Use the
+            same production-calibrated lower text area as native relays, with
+            the upstream method retained as a geometry fallback.
+            """
+            size = getattr(self.window_manager, "size_config", None)
+            width = int(getattr(size, "width", 0) or 0)
+            height = int(getattr(size, "height", 0) or 0)
+            left = int(getattr(self.window_manager, "MSG_TOP_X", 0) or 0)
+            message_width = int(getattr(self.window_manager, "MSG_WIDTH", 0) or 0)
+            top = int(getattr(self.window_manager, "MSG_TOP_Y", 0) or 0) + int(
+                getattr(self.window_manager, "MSG_HEIGHT", 0) or 0
+            )
+            if width < 700 or height < 900 or message_width <= 0 or top <= 0:
+                return bool(self.window_manager.activate_input_box())
+            x = left + max(60, message_width // 3)
+            y = max(top + 60, height - 90)
+            try:
+                xfce = _native_xfce_module()
+                xfce._xdotool("mousemove", "--sync", str(x), str(y))
+                xfce._xdotool("click", "1")
+                time.sleep(0.1)
+                return True
+            except Exception as exc:
+                self.logger.warning("直接聚焦 @ 输入框失败: %s", exc)
+                return bool(self.window_manager.activate_input_box())
+
+        def _set_plain_mention_prefix(self, mention_name: str) -> bool:
+            """Fail soft to a visible prefix when WeChat has no native candidate."""
+            pyautogui, set_clipboard_text = _native_relay_modules()
+            pyautogui.hotkey("ctrl", "a")
+            pyautogui.press("backspace")
+            if not set_clipboard_text(f"@{mention_name} "):
+                return False
+            pyautogui.hotkey("ctrl", "v")
+            time.sleep(0.15)
+            return True
+
         def _mention_candidate_region(self, send_button: list[int]) -> list[int] | None:
             region = super()._mention_candidate_region(send_button)
             if not region or len(region) != 4:
@@ -347,10 +388,15 @@ def native_message_sender_class(base: type) -> type:
             if not at_str:
                 return False
             mention_name = self._normalize_mention_name(at_str)
-            if not mention_name or not self.window_manager.activate_input_box():
+            if not mention_name or not self._focus_mention_composer():
                 return False
-            baseline = self._capture_mention_caret_probe()
             pyautogui, set_clipboard_text = _native_relay_modules()
+            # The upstream pre-clear can have run before focus reached the
+            # composer.  This message path never preserves caller text, so
+            # clear once more at the now-proven focus point.
+            pyautogui.hotkey("ctrl", "a")
+            pyautogui.press("backspace")
+            baseline = self._capture_mention_caret_probe()
             pyautogui.press("at")
             time.sleep(0.3)
             if not set_clipboard_text(mention_name):
@@ -362,8 +408,10 @@ def native_message_sender_class(base: type) -> type:
                 mention_name,
                 baseline=baseline,
             ):
-                self.logger.warning("未能确认 @ 候选: %s", mention_name)
-                return False
+                self.logger.warning(
+                    "未能确认原生 @ 候选，降级为可见昵称前缀: %s", mention_name
+                )
+                return self._set_plain_mention_prefix(mention_name)
             time.sleep(0.3)
             return True
 
@@ -1033,6 +1081,20 @@ def native_window_manager_class(base: type) -> type:
                     exc,
                 )
 
+        def _forget_room_route_reference(self, target: str, area: str) -> None:
+            """Discard a stale pixel calibration so the next route can relearn it."""
+            self._room_route_references[(target, area)] = None
+            try:
+                self._room_route_reference_path(target, area).unlink(missing_ok=True)
+            except OSError as exc:
+                self.logger.warning(
+                    "Unable to remove stale room-route reference: "
+                    "target=%s area=%s error=%s",
+                    target,
+                    area,
+                    exc,
+                )
+
         def _wait_for_room_route_reference(
             self,
             target: str,
@@ -1295,7 +1357,11 @@ def native_window_manager_class(base: type) -> type:
             result_difference = -1.0
             search_x = sidebar + min(75, max(40, sessions - 40))
             search_y = max(40, min(55, title_height - 8))
-            for search_attempt in range(1, 4):
+            # The inner reference wait already samples four frames. Re-pasting
+            # the same query three times only adds about two seconds and cannot
+            # repair a stale calibration.
+            search_attempts = 1
+            for search_attempt in range(1, search_attempts + 1):
                 xfce_window_manager._xdotool(
                     "mousemove", "--sync", str(search_x), str(search_y),
                     "click", "1", "key", "ctrl+a", "key", "Delete", "key",
@@ -1311,11 +1377,12 @@ def native_window_manager_class(base: type) -> type:
                 )
                 self.logger.info(
                     "Sidebar room-route result pixel match: %s difference=%.2f%% "
-                    "target=%s attempt=%s/3",
+                    "target=%s attempt=%s/%s",
                     result_matched,
                     result_difference * 100 if result_difference >= 0 else -1.0,
                     search_target,
                     search_attempt,
+                    search_attempts,
                 )
                 if result_matched:
                     break
@@ -1326,6 +1393,7 @@ def native_window_manager_class(base: type) -> type:
                     search_target,
                     result_difference * 100 if result_difference >= 0 else -1.0,
                 )
+                self._forget_room_route_reference(search_target, "search")
                 self._clear_session_search()
                 return False
             first_x, first_y = _ROOM_ROUTE_RESULT_CLICK
@@ -1438,7 +1506,7 @@ def native_window_manager_class(base: type) -> type:
             first_y: int,
             visible_rows: int,
             delay: float,
-        ) -> bool:
+        ) -> bool | None:
             """Select one exact visible room from a single sidebar OCR pass.
 
             The old fallback OCRed the header after clicking every visible row,
@@ -1461,7 +1529,7 @@ def native_window_manager_class(base: type) -> type:
                     save_path="/config/runtime_images/session_list_fast.png",
                 )
                 if screenshot is None:
-                    return False
+                    return None
                 results = self.ocr_processor.process_image(image=screenshot)
                 self.logger.info(
                     "Recent-session OCR completed in %.3fs (%sx%s)",
@@ -1471,7 +1539,7 @@ def native_window_manager_class(base: type) -> type:
                 )
             except Exception as exc:
                 self.logger.warning("Failed to OCR visible WeChat sessions: %s", exc)
-                return False
+                return None
 
             matched_rows: set[int] = set()
             for item in results or []:
@@ -1487,7 +1555,7 @@ def native_window_manager_class(base: type) -> type:
                 if 0 <= row_index < visible_rows:
                     matched_rows.add(row_index)
             if len(matched_rows) != 1:
-                return False
+                return None
 
             row_index = matched_rows.pop()
             xfce_window_manager = _native_xfce_module()
@@ -1499,12 +1567,27 @@ def native_window_manager_class(base: type) -> type:
             labels = self._current_session_title_labels()
             if not native_session_title_matches(target, labels):
                 self.logger.warning(
-                    "Sidebar OCR selected the wrong session; falling back: target=%s row=%s labels=%s",
+                    "Sidebar OCR target click was blocked; cleaning one transient: "
+                    "target=%s row=%s labels=%s",
                     target,
                     row_index + 1,
                     labels,
                 )
-                return False
+                if not self._dismiss_in_window_transient():
+                    return False
+                xfce_window_manager._xdotool("mousemove", "--sync", str(x), str(y))
+                xfce_window_manager._xdotool("click", "1")
+                time.sleep(delay)
+                labels = self._current_session_title_labels()
+                if not native_session_title_matches(target, labels):
+                    self.logger.warning(
+                        "Sidebar OCR target still did not switch after cleanup: "
+                        "target=%s row=%s labels=%s",
+                        target,
+                        row_index + 1,
+                        labels,
+                    )
+                    return False
             self.logger.info(
                 "Selected managed room from one sidebar OCR: row=%s title_labels=%s",
                 row_index + 1,
@@ -1556,7 +1639,7 @@ def native_window_manager_class(base: type) -> type:
                 self.last_switch_session_time = time.time()
                 self.current_session_name = target
                 return True
-            if self._switch_visible_session_by_ocr(
+            ocr_switch = self._switch_visible_session_by_ocr(
                 target,
                 sidebar=sidebar,
                 sessions=sessions,
@@ -1566,8 +1649,14 @@ def native_window_manager_class(base: type) -> type:
                 first_y=first_y,
                 visible_rows=visible_rows,
                 delay=delay,
-            ):
+            )
+            if ocr_switch is True:
                 return True
+            if ocr_switch is False:
+                # OCR proved the exact target row, but even a focused Escape
+                # cleanup could not activate it. Clicking every other row only
+                # wastes seconds and risks moving farther from the target.
+                return False
             if native_session_title_matches(target, self._current_session_title_labels()):
                 return True
 
