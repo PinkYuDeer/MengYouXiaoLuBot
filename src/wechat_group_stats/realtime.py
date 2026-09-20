@@ -15,7 +15,9 @@ import sqlite3
 import sys
 import time
 import unicodedata
+import uuid
 from collections import Counter, defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -4982,6 +4984,16 @@ def serve(
     if not room_usernames:
         raise RuntimeError("群组简称表中没有群")
     stopping = False
+    # Workbook generation and KDocs upload can take minutes on the 2-core
+    # production host.  They must never stop the collector cursor or bot
+    # command loop.  The worker only builds immutable artifacts; all durable
+    # state changes and WeChat feedback stay on this main thread.
+    publish_executor = ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix="realtime-publisher",
+    )
+    publish_future: Future[PublishArtifacts] | None = None
+    publish_request: PublishRequest | None = None
 
     def stop(_signum: int, _frame: Any) -> None:
         nonlocal stopping
@@ -5280,51 +5292,14 @@ def serve(
             except Exception as error:
                 print(f"实时定时消息失败：{type(error).__name__}", flush=True)
 
-        due_batches = sorted(
-            (
-                (key, batch)
-                for key, batch in state["pending"].items()
-                if int(batch.get("due_at") or 0) <= now
-            ),
-            key=lambda item: (
-                int(item[1].get("due_at") or 0),
-                str(item[1].get("day") or ""),
-                str(item[1].get("room_username") or ""),
-            ),
-        )
-        minimum = int(realtime["minimum_publish_interval_seconds"])
-        if due_batches and now - int(state["last_published_at"]) >= minimum:
-            _first_key, first_batch = due_batches[0]
-            day = str(first_batch["day"])
-            # A daily workbook covers every managed room.  Merge all current
-            # batches for that day and make their feedback/anomaly handling one
-            # coherent publication transaction.
-            active_keys = [
-                key for key, batch in state["pending"].items()
-                if str(batch.get("day") or "") == day
-            ]
-            event_rows: list[Mapping[str, Any]] = []
-            for key in active_keys:
-                event_rows.extend(state["pending"][key].get("events", []))
-            merged = {
-                (
-                    str(row.get("kind") or ""),
-                    str(row.get("room_username") or ""),
-                    str(row.get("message_key") or ""),
-                ): row
-                for row in event_rows
-                if isinstance(row, Mapping)
-            }
-            batch_events = [RealtimeEvent(**dict(row)) for row in merged.values()]
-            print(
-                f"实时重算：{day} / {len(batch_events)} 个事件 / {len(active_keys)} 个独立批次",
-                flush=True,
-            )
+        if publish_future is not None and publish_request is not None and publish_future.done():
+            request = publish_request
             try:
-                process_day(
-                    day,
-                    batch_events,
-                    trust=bool(realtime["trust"]),
+                artifacts = publish_future.result()
+                _finalize_phase(
+                    request.day,
+                    request.events,
+                    artifacts,
                     send_ack=bool(realtime["send_ack"]),
                     settings=settings,
                     online_config=online_config,
@@ -5333,18 +5308,32 @@ def serve(
                     state_path=state_path,
                 )
             except PublishBusy:
-                for key in active_keys:
-                    state["pending"][key]["due_at"] = now + int(realtime["retry_seconds"])
+                _retry_request_events(
+                    state,
+                    request,
+                    now=now,
+                    retry_seconds=int(realtime["retry_seconds"]),
+                    settle_seconds=int(realtime["settle_seconds"]),
+                )
                 print("正式发布正在运行，实时重算已顺延。", flush=True)
             except Exception as error:
-                for key in active_keys:
-                    batch = state["pending"][key]
-                    batch["attempts"] = int(batch.get("attempts") or 0) + 1
-                    batch["due_at"] = now + int(realtime["retry_seconds"])
-                anomaly = _error_anomaly(day, batch_events, "实时重算", error)
+                _retry_request_events(
+                    state,
+                    request,
+                    now=now,
+                    retry_seconds=int(realtime["retry_seconds"]),
+                    settle_seconds=int(realtime["settle_seconds"]),
+                )
+                anomaly = _error_anomaly(
+                    request.day, request.events, "实时重算", error,
+                )
                 try:
                     asyncio.run(_send_anomalies(
-                        day, [anomaly], settings["notifications"], state, state_path,
+                        request.day,
+                        [anomaly],
+                        settings["notifications"],
+                        state,
+                        state_path,
                     ))
                 except Exception as notice_error:
                     print(f"实时异常通知失败：{type(notice_error).__name__}", flush=True)
@@ -5355,18 +5344,70 @@ def serve(
                     flush=True,
                 )
             else:
-                for key in active_keys:
-                    state["pending"].pop(key, None)
+                _finish_request_events(
+                    state,
+                    request,
+                    now=now,
+                    settle_seconds=int(realtime["settle_seconds"]),
+                )
                 state["last_published_at"] = int(time.time())
-                observed_input_digest = str(state.get("input_digest") or observed_input_digest)
-                print(f"实时重算完成：{day}", flush=True)
+                observed_input_digest = str(
+                    state.get("input_digest") or observed_input_digest
+                )
+                print(f"实时重算完成：{request.day}", flush=True)
+            finally:
+                publish_future = None
+                publish_request = None
+                write_json(state_path, state)
+
+        due_batches = _due_batches(state, now)
+        minimum = int(realtime["minimum_publish_interval_seconds"])
+        if (
+            publish_future is None
+            and due_batches
+            and now - int(state["last_published_at"]) >= minimum
+        ):
+            _first_key, first_batch = due_batches[0]
+            day = str(first_batch["day"])
+            request = _new_publish_request(state, day, now=now)
+            _mark_inflight(state, request)
             write_json(state_path, state)
+            print(
+                f"实时重算已交给后台：{day} / {len(request.events)} 个事件 / "
+                f"{len(request.batch_keys)} 个独立批次；消息接收与查询继续运行。",
+                flush=True,
+            )
+            try:
+                publish_future = publish_executor.submit(
+                    _publish_phase,
+                    request.day,
+                    request.events,
+                    trust=bool(realtime["trust"]),
+                    online_config=online_config,
+                    database=database,
+                )
+            except Exception as error:
+                _retry_request_events(
+                    state,
+                    request,
+                    now=now,
+                    retry_seconds=int(realtime["retry_seconds"]),
+                    settle_seconds=int(realtime["settle_seconds"]),
+                )
+                write_json(state_path, state)
+                publish_request = None
+                raise RuntimeError("无法启动实时发布工作线程") from error
+            publish_request = request
         collector_wakeup.update_directories([database.parent])
         if collector_wakeup.wait(float(realtime["poll_seconds"])):
             # inotify can observe an early WAL frame just before its commit
             # marker. A tiny debounce keeps the next read deterministic; the
             # ordinary timeout remains a fail-safe for coalesced/missed events.
             time.sleep(0.02)
+    # systemd normally stops between batches.  Do not abandon a KDocs upload
+    # halfway through a workbook write; the durable inflight marker makes a
+    # forced timeout recoverable on the next start.
+    publish_executor.shutdown(wait=True, cancel_futures=False)
     collector_wakeup.close()
     print("实时分析已停止。", flush=True)
 

@@ -548,6 +548,51 @@ class RealtimeEventTests(unittest.TestCase):
         )
         self.assertEqual(new_batch["due_at"], 1090)
 
+    def test_background_publish_snapshot_keeps_events_that_arrive_while_building(self) -> None:
+        state = _new_state()
+        first = RealtimeEvent("message", ROOM, "first", 1788883200)
+        later = RealtimeEvent("message", ROOM, "later", 1788883260)
+        enqueue_events(state, [first], now=1000, settle_seconds=60)
+
+        request = realtime._new_publish_request(state, first.day, now=1060)
+        realtime._mark_inflight(state, request)
+        enqueue_events(state, [later], now=1061, settle_seconds=60)
+        realtime._finish_request_events(
+            state, request, now=1120, settle_seconds=60,
+        )
+
+        self.assertIsNone(state["inflight"])
+        self.assertEqual(len(state["pending"]), 1)
+        batch = next(iter(state["pending"].values()))
+        self.assertEqual([row["message_key"] for row in batch["events"]], ["later"])
+        self.assertEqual(batch["due_at"], 1180)
+
+    def test_failed_background_publish_retries_snapshot_without_delaying_later_event(self) -> None:
+        state = _new_state()
+        first = RealtimeEvent("message", ROOM, "first", 1788883200)
+        later = RealtimeEvent("message", ROOM, "later", 1788883260)
+        enqueue_events(state, [first], now=1000, settle_seconds=60)
+        request = realtime._new_publish_request(state, first.day, now=1060)
+        realtime._mark_inflight(state, request)
+        enqueue_events(state, [later], now=1061, settle_seconds=60)
+
+        realtime._retry_request_events(
+            state,
+            request,
+            now=1120,
+            retry_seconds=300,
+            settle_seconds=60,
+        )
+
+        batch = next(iter(state["pending"].values()))
+        self.assertIsNone(state["inflight"])
+        self.assertEqual(batch["due_at"], 1180)
+        self.assertEqual(batch["attempts"], 0)
+        self.assertEqual(
+            {row["message_key"] for row in batch["events"]},
+            {"first", "later"},
+        )
+
     def test_load_state_migrates_legacy_day_wide_batch_without_dropping_events(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"

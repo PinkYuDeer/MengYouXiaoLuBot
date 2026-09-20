@@ -640,6 +640,45 @@ class NativeRoomSearchTests(unittest.TestCase):
         self.assertTrue(any(call[:4] == ("mousemove", "--sync", "153", "135") for call in calls))
         self.assertEqual(manager.current_session_name, "萌友2群")
 
+    def test_stale_room_route_reference_never_clicks_the_wrong_first_result(self):
+        calls = []
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+                debug=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.action_delay = 0
+                self.switch_contact_delay = 0
+                self.SIDE_BAR_WIDTH = 60
+                self.SESSION_LIST_WIDTH = 210
+                self.TITLE_BAR_HEIGHT = 75
+                self.MSG_TOP_X = 270
+                self.MSG_WIDTH = 730
+                self.size_config = SimpleNamespace(height=900)
+
+        manager = native_window_manager_class(Upstream)()
+        manager._load_room_route_reference = lambda *_args: (1, 1, b"\0\0\0")
+        manager._wait_for_room_route_reference = (
+            lambda *_args, **_kwargs: (False, _FakeImage(1, 1), 1.0)
+        )
+        manager._clear_session_search = lambda: calls.append(("clear",))
+        xfce = SimpleNamespace(_xdotool=lambda *args: calls.append(args))
+        with patch(
+            "wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce
+        ), patch(
+            "wechat_group_stats.linux_bot._native_relay_modules",
+            return_value=(SimpleNamespace(), lambda _value: True),
+        ), patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertFalse(manager._switch_sidebar_search("萌友0群"))
+
+        self.assertIn(("clear",), calls)
+        self.assertFalse(any(call[:4] == ("mousemove", "--sync", "153", "135") for call in calls))
+
     def test_original_tavern_scans_recent_sessions_before_unreliable_search(self):
         clicks = []
 

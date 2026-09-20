@@ -904,20 +904,22 @@ def native_send_text_handler_class(base: type) -> type:
                 else:
                     self.logger.info("Using cached native relay submit coordinate")
                 self.ui_helper.click_element(submit_bbox)
-                time.sleep(max(1.2, float(self.window_manager.action_delay)))
+                time.sleep(max(0.6, float(self.window_manager.action_delay)))
                 remaining = self._find_text("发起接龙", self._relay_editor_region(), fuzzy=90)
                 if remaining:
                     # Cached/fixed clicks are optimistic. A current OCR result
-                    # is the safe fallback before declaring the send failed.
+                    # is the safe fallback.  Once that unique live button has
+                    # been clicked, do not OCR the modal yet again: WeChat
+                    # 4.1.13 can keep the editor painted briefly even though
+                    # the native relay row is already committed, which used to
+                    # turn a successful send into a 7-second false failure.
                     if len(remaining) == 1:
                         bbox = remaining[0]["pixel_bbox"]
                         self._remember_relay_bbox("submit", bbox)
                         self.ui_helper.click_element(bbox)
-                        time.sleep(max(1.2, float(self.window_manager.action_delay)))
-                        remaining = self._find_text(
-                            "发起接龙", self._relay_editor_region(), fuzzy=90
-                        )
-                    if remaining:
+                        time.sleep(max(0.6, float(self.window_manager.action_delay)))
+                        remaining = []
+                    else:
                         self.logger.error("Native relay editor remained open after submit")
                         return False
                 editor_open = False
@@ -1279,6 +1281,15 @@ def native_window_manager_class(base: type) -> type:
             delay = max(0.25, min(float(getattr(self, "switch_contact_delay", 0.8)), 0.5))
             if not set_clipboard_text(search_target):
                 return False
+            # A persisted reference means calibration has already proved the
+            # unique first result for this exact remark.  If that result does
+            # not appear now, do not click a stale/wrong search row and then
+            # spend several seconds OCR-verifying the inevitable mismatch.
+            # Clear the filter and let the fail-closed recent-session path try
+            # the incoming command's newly active room instead.
+            has_result_reference = (
+                self._load_room_route_reference(search_target, "search") is not None
+            )
             result_matched = False
             result_image = None
             result_difference = -1.0
@@ -1308,6 +1319,15 @@ def native_window_manager_class(base: type) -> type:
                 )
                 if result_matched:
                     break
+            if has_result_reference and not result_matched:
+                self.logger.warning(
+                    "Sidebar room-route reference did not appear; "
+                    "skipping stale first result: target=%s difference=%.2f%%",
+                    search_target,
+                    result_difference * 100 if result_difference >= 0 else -1.0,
+                )
+                self._clear_session_search()
+                return False
             first_x, first_y = _ROOM_ROUTE_RESULT_CLICK
             xfce_window_manager._xdotool(
                 "mousemove", "--sync", str(first_x), str(first_y), "click", "1",
@@ -1354,6 +1374,7 @@ def native_window_manager_class(base: type) -> type:
                     title_difference * 100 if title_difference >= 0 else -1.0,
                     labels,
                 )
+                self._clear_session_search()
                 return False
             self.logger.info(
                 "Selected exact group remark from first sidebar search result: "
@@ -2244,6 +2265,16 @@ def main() -> Any:
         xfce_window_manager.XFCEWindowManager
     )
     from wechat_ai_bot.rpa import controller as rpa_controller, message_sender
+    # Upstream inserts 0.5..1.5 seconds of random sleep before *every* send,
+    # even though this deployment already has a token-bucket limiter and a
+    # serial action queue.  Keep those real safeguards, but remove the pure
+    # jitter so a verified same-room reply starts immediately.
+    class _ImmediatePreSendJitter:
+        @staticmethod
+        def uniform(_lower: float, _upper: float) -> float:
+            return 0.0
+
+    rpa_controller.random = _ImmediatePreSendJitter()
     native_message_sender = native_message_sender_class(message_sender.MessageSender)
     message_sender.MessageSender = native_message_sender
     rpa_controller.MessageSender = native_message_sender
