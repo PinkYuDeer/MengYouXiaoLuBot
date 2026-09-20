@@ -12,9 +12,9 @@
 2. **长连接在真机上保持新鲜**（task-2，436 轮）：缓存读取器 0 次重连、0 个 `-shm` fd 变化、
    0 错误，看到全部新行，结束时与全新连接 **41/41 表**完全一致。**每轮重连对新鲜度零贡献**，
    只把 `-shm` 映射"释放→重建"从 0 拉到每轮 1 次（每轮 ≈2.7 ms vs 缓存 1.4 ms）。
-3. **已改代码**：连接缓存 + 文件身份（`st_dev`/`st_ino`）检查；取钥扫描器两处健壮性加固。
-   Windows 全量 **467 passed / 8 skipped / 510 subtests**，Linux `test_linux_bot.py` **38 passed**，
-   真机取钥仍命中（6.39 s）。
+3. **最终读路径已改为私有 WAL 镜像**：事件只负责唤醒；连续事件先合并，源文件只用普通
+   `open(2)` 读取；校验 WAL checksum 并只发布到最后一个 commit frame。正常提交只增量复制
+   WAL，WAL salt/inode 改变或主库替换时才全量重建。SQLite/SQLCipher 仅打开私有副本。
 4. **`-shm` 截断是唯一的 SIGBUS 成因，而"每次重开"就是那个截断者**（task-4）：
    SQLite 的 `unixLockSharedMemory()` 在 opener 发现 DMS 锁空闲并取得它时，会把 `-shm`
    **就地截断到 3 字节**；实测"独占附着者"场景 **60 次 open → 60 次 `ftruncate(-shm, 3)`**。
@@ -22,8 +22,8 @@
    等于反复制造"截断 `-shm`"的机会；被截断方（含微信自身或我们的缓存读者）在访问 wal-index
    第 1 页时 **SIGBUS**（二分：截断到 0/3 崩，≥136 字节存活，阈值 = `WALINDEX_HDR_SIZE=136`）。
    缓存化消除了我们这一侧的重复 open，**但不让外部截断变得无害**。
-5. **`mode=ro` 无法避免写 `-shm`**：SQLite 的 WAL 只读读也必须以 **O_RDWR** 打开 `-wal`/`-shm`；
-   真正被 mmap 的只有 `-shm`（32768 B，`rw-s`），`.db`/`-wal` 从不映射。
+5. **`mode=ro` 无法避免写 `-shm`**：因此不能直接打开微信源库。新路径中的 `mode=ro`
+   只作用于私有副本；其 `-shm` 与微信 WCDB 完全隔离。
 6. **取钥方法项目自带且可用**：`Config.Cipher` 注册记录 → XOR 解码 → page-1 HMAC；
    用户提供的 19 份凭据 **19/19 开库成功**；项目扫描器在真机 6.3 s 命中。
 
@@ -63,18 +63,19 @@
 
 ## 3. 代码改动
 
-### 3.1 连接缓存（Lead，`src/wechat_group_stats/linux_bot.py`）
+### 3.1 私有 WAL 镜像（`private_db_mirror.py` + `linux_bot.py`）
 
-- 新增模块级 `_file_identity(path)`（`st_dev`, `st_ino`）。
-- `_connection()`：缓存命中前比对文件身份；**只有文件被替换才重开**。
-- 新增 `_drop_connection()` 覆写（清理身份簿）与 `_rotate_connection()`（计数 + 时间戳）。
-- `check_new_messages()`：不再每轮丢弃消息库连接；docstring 记录了 task-2/3/4 的实测依据
-  （含"重复 open 是 `-shm` 截断机会、但缓存化不等于免疫"的因果关系）。
-- 读连接仍保持：`mode=ro` + `query_only=ON` + autocommit + `cached_statements=0` + 游标必关。
-
-为什么身份检查必要：task-3 的 d1 场景实测——`.db` 被替换后，缓存连接继续返回**已删 inode** 的
-400 行，而新连接看到新文件的 7 行。另：替换库时必须连同 `-wal`/`-shm` 一起换，否则 SQLite 会把
-旧 WAL 帧重放到新文件（Lead 实测 + 已写入测试注释）。
+- inotify 仍是低延迟唤醒源；30 ms 静默窗口后 drain 队列，把一串 `IN_MODIFY` 合成一批。
+- WAL header 与 frame checksum 按 SQLite 格式验证；只复制到最后一个 `db-size != 0` 的提交帧，
+  写到一半或尚未提交的尾部不会进入查询副本。
+- 同一 WAL generation 只追加新增 frame；主库 inode、WAL inode/header/salt 改变、WAL 缩短或
+  非 WAL 主库变化时才重新复制主库。
+- 更新私有 WAL 前关闭对应的私有 SQLCipher reader、删除私有 `-shm`，更新后按需重开；
+  微信源 `-shm` 从不被项目打开、创建、截断或 mmap。
+- `get_status()` 暴露镜像数、全量/增量次数、复制字节数、最后错误，并固定报告
+  `source_sqlite_connections=0`。
+- 32 MiB 合成库基准：初建约 14.7 ms；单页增量 4,120 B、约 0.9 ms；无变化检查约 0.3 ms。
+  服务器 SQLCipher 合成验证：初建约 1.1 ms、单页增量约 0.4 ms，两次查询均正确。
 
 ### 3.2 取钥扫描器健壮性（采纳 task-1 审计的两条差异）
 
@@ -150,8 +151,8 @@
 1. **触发源仍未完全锁定**：真机观测窗口内没抓到 `-shm` 被截断；候选是"空闲期首次打开的进程"
    （已由本次改动消除我们自己这一侧）或非 SQLite 参与者的就地重写。若要继续：对 `-shm` 做
    fanotify 级观测（需要权限），或在下次复现时抓 `/proc/locks` 与打开者。
-2. **可选加固**：① 每轮 `stat(-shm)` 探测截断后重开（廉价，有 TOCTOU）；② 把 `-wal`/`-shm`
-   纳入身份检测；③ 读路径"复制后读"方案（免疫但牺牲实时性），可作为可配置选项。
+2. **私有镜像已落地**：后续只需观察生产的增量耗时、重建频率与磁盘占用；不再对微信源
+   `-shm` 做 SQLite 级探测或连接。
 3. **进程监督**：确认 systemd 单元对 SIGBUS（信号 7）的重启与告警行为。
 4. **生产同步**：本机结论不能直接假设服务器一致；按 `AGENTS.md` 先提交、再比较文件、只重启受影响服务。
 5. **既有 flaky 测试**（与本工作无关）：`tests/test_online_points.py::SeasonConfigTest::

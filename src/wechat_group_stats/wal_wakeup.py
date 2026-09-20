@@ -143,21 +143,7 @@ class InotifyDirectoryWakeup:
                 if remaining:
                     time.sleep(remaining)
                 return False
-            offset = 0
-            matched = False
-            while offset + _EVENT_HEADER.size <= len(payload):
-                watch, mask, _cookie, name_length = _EVENT_HEADER.unpack_from(payload, offset)
-                offset += _EVENT_HEADER.size
-                raw_name = payload[offset : offset + name_length]
-                offset += name_length
-                name = os.fsdecode(raw_name.rstrip(b"\0"))
-                if mask & IN_IGNORED:
-                    path = self._path_by_watch.pop(watch, None)
-                    if path is not None:
-                        self._watch_by_path.pop(path, None)
-                if self.matcher(name, mask):
-                    matched = True
-            if matched:
+            if self._parse_payload(payload):
                 return True
             # Directory watches also receive SQLite reader-side -shm events.
             # Those are not durable message changes.  Keep waiting within the
@@ -165,6 +151,47 @@ class InotifyDirectoryWakeup:
             # harmless reader noise into a zero-delay polling loop.
             if time.monotonic() >= deadline:
                 return False
+
+    def drain(self) -> bool:
+        """Consume events already queued without waiting.
+
+        Callers use this after their short debounce window so a burst of WAL
+        writes produces one mirror synchronization rather than a second
+        immediate no-op wakeup.
+        """
+        if not self.available:
+            return False
+        matched = False
+        while True:
+            try:
+                readable, _, _ = select.select([self._fd], [], [], 0)
+                if not readable:
+                    return matched
+                payload = os.read(self._fd, 65536)
+            except (BlockingIOError, InterruptedError):
+                return matched
+            except OSError as error:
+                self.last_error = f"{type(error).__name__}: {error}"
+                self.close()
+                return matched
+            matched = self._parse_payload(payload) or matched
+
+    def _parse_payload(self, payload: bytes) -> bool:
+        offset = 0
+        matched = False
+        while offset + _EVENT_HEADER.size <= len(payload):
+            watch, mask, _cookie, name_length = _EVENT_HEADER.unpack_from(payload, offset)
+            offset += _EVENT_HEADER.size
+            raw_name = payload[offset : offset + name_length]
+            offset += name_length
+            name = os.fsdecode(raw_name.rstrip(b"\0"))
+            if mask & IN_IGNORED:
+                path = self._path_by_watch.pop(watch, None)
+                if path is not None:
+                    self._watch_by_path.pop(path, None)
+            if self.matcher(name, mask):
+                matched = True
+        return matched
 
     def _remove_watch(self, path: Path) -> None:
         watch = self._watch_by_path.pop(path, None)

@@ -177,7 +177,9 @@ def prepare(root: Path, user: str, uid: int, user_home: Path,
     runtime = root / ".runtime/linux"
     runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
     data = root / "data/wechat-ai"
-    for path in (data, data / "logs", data / "runtime_images", data / "group_stats", runtime / "ultralytics"):
+    private_db_mirror = root / "data/linux/private-db-mirror"
+    for path in (data, data / "logs", data / "runtime_images", data / "group_stats",
+                 private_db_mirror, runtime / "ultralytics"):
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
     configured = settings["runtime"]["wechat_data_root"]
     data_root = Path(configured).expanduser() if configured else user_home / "xwechat_files"
@@ -240,6 +242,7 @@ def prepare(root: Path, user: str, uid: int, user_home: Path,
     values.update({"WECHAT_AI_MCP_ADMIN_ENABLED": "false", "WECHAT_AI_MCP_WRITE_ENABLED": "true",
                    "WECHAT_AI_MCP_URL": f"http://127.0.0.1:{settings['runtime']['mcp_port']}/mcp",
                    "MCP_PORT": str(settings["runtime"]["mcp_port"]),
+                   "WECHAT_DB_MIRROR_DIR": str(private_db_mirror),
                    "KDOCS_CLI": str(runtime / "bin/kdocs-cli")})
     for key, value in values.items():
         if not re.fullmatch(r"[A-Z0-9_]+", key) or any(char in value for char in '\r\n"'):

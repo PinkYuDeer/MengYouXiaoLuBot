@@ -70,6 +70,35 @@ class WalEventMatcherTests(unittest.TestCase):
         self.assertEqual(select_call.call_count, 2)
         self.assertAlmostEqual(select_call.call_args_list[1].args[3], 0.9)
 
+    def test_drain_coalesces_every_event_already_queued(self) -> None:
+        wakeup = InotifyDirectoryWakeup.__new__(InotifyDirectoryWakeup)
+        wakeup.matcher = wechat_message_wal_event
+        wakeup._fd = 7
+        wakeup._libc = None
+        watched = Path("/tmp/messages")
+        wakeup._watch_by_path = {watched: 1}
+        wakeup._path_by_watch = {1: watched}
+        wakeup.last_error = ""
+
+        def event(name: bytes) -> bytes:
+            value = name + b"\0"
+            return struct.pack("iIII", 1, IN_MODIFY, 0, len(value)) + value
+
+        with (
+            patch(
+                "wechat_group_stats.wal_wakeup.select.select",
+                side_effect=[([7], [], []), ([7], [], []), ([], [], [])],
+            ) as select_call,
+            patch(
+                "wechat_group_stats.wal_wakeup.os.read",
+                side_effect=[event(b"message_0.db-wal"), event(b"message_0.db-wal")],
+            ) as read_call,
+        ):
+            self.assertTrue(wakeup.drain())
+
+        self.assertEqual(select_call.call_count, 3)
+        self.assertEqual(read_call.call_count, 2)
+
 
 class NativeWalMessageServiceTests(unittest.TestCase):
     def test_uses_message_directories_and_exposes_wakeup_status(self) -> None:

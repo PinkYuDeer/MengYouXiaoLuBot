@@ -16,6 +16,7 @@ from queue import Empty
 from typing import Any, Iterable
 from xml.etree import ElementTree
 
+from .private_db_mirror import PrivateWalMirror
 from .wal_wakeup import InotifyDirectoryWakeup, wechat_message_wal_event
 
 
@@ -1881,53 +1882,40 @@ def native_scanner_class(base: type) -> type:
     return NativeSqlCipherKeyScanner
 
 
-def _file_identity(path: Path) -> tuple[int, int] | None:
-    """Return the (device, inode) pair naming the file behind a live path.
-
-    WeChat rotates and replaces its database files in place, so a cached reader
-    must be able to tell "the same file is still there" from "this path now
-    names a different file".  ``None`` means the stat failed, which is treated
-    as "not provably the same file" and forces a reopen.
-    """
-    try:
-        info = path.stat()
-    except OSError:
-        return None
-    return (int(info.st_dev), int(info.st_ino))
-
-
 def native_database_service_class(base: type) -> type:
     class NativeCurrentAccountDatabaseService(base):
         def __init__(self, user_info: Any, **kwargs: Any):
+            mirror_root = kwargs.pop(
+                "mirror_root",
+                os.environ.get(
+                    "WECHAT_DB_MIRROR_DIR",
+                    "/opt/wechat-points/data/linux/private-db-mirror",
+                ),
+            )
             self._configured_user_account = user_info.account
             self._native_last_poll_at = 0
             self._native_last_rotation_at = 0
             self._native_message_connection_reopens = 0
             self._native_contact_connection_reopens = 0
-            self._native_file_identities: dict[Path, tuple[int, int] | None] = {}
+            self._native_mirror = PrivateWalMirror(mirror_root)
             super().__init__(user_info=user_info, **kwargs)
 
         def _connection(self, db_path: Path) -> Any:
             db_path = Path(db_path)
-            if db_path in self._connections:
-                # Keep the cached reader while the path still names the file it
-                # was opened against.  A replaced file must never keep serving
-                # the deleted inode's content.
-                if self._native_file_identities.get(db_path) == _file_identity(db_path):
-                    return self._connections[db_path]
-                self._rotate_connection(db_path)
             key = self._keys.get(db_path)
             if not key:
                 raise RuntimeError('SQLCipher key unavailable for requested database')
-            # Read autocommit snapshots, with no cached prepared statements.
-            # Never leave an unexhausted cursor pinning an old WAL snapshot.
-            # query_only is a SQL policy applied after sqlite has opened the
-            # file.  Use mode=ro as well so opening a live WeChat WAL can never
-            # recover/checkpoint it or otherwise participate as a writer.
-            # A live WAL read still has to map -shm read-write (SQLite requires
-            # shm write access for WAL readers); the mapping is established once
-            # per cached connection instead of once per poll.
-            uri = db_path.resolve().as_uri() + '?mode=ro'
+            sync = self._native_mirror.sync(
+                db_path,
+                before_change=lambda: self._close_reader_for_mirror_update(db_path),
+            )
+            if db_path in self._connections:
+                return self._connections[db_path]
+            # SQLite opens only the private copy.  It may create/map a private
+            # -shm file, but never participates in WeChat WCDB's shared-memory
+            # coordination.  Autocommit + explicit cursor closure still keeps
+            # every read snapshot bounded to one statement.
+            uri = sync.path.resolve().as_uri() + '?mode=ro'
             conn = self._driver.connect(uri, uri=True, check_same_thread=False,
                                         isolation_level=None, cached_statements=0)
             try:
@@ -1942,18 +1930,14 @@ def native_database_service_class(base: type) -> type:
                 conn.close()
                 raise
             self._connections[db_path] = conn
-            self._native_file_identities[db_path] = _file_identity(db_path)
             return conn
 
-        def _drop_connection(self, db_path: Path) -> None:
-            identities = getattr(self, '_native_file_identities', None)
-            if identities is not None:
-                identities.pop(Path(db_path), None)
-            super()._drop_connection(Path(db_path))
-
-        def _rotate_connection(self, db_path: Path) -> None:
-            """Drop one cached reader because the file behind the path changed."""
-            self._drop_connection(db_path)
+        def _close_reader_for_mirror_update(self, db_path: Path) -> None:
+            """Close a private reader before its WAL generation is updated."""
+            db_path = Path(db_path)
+            if db_path not in self._connections:
+                return
+            super()._drop_connection(db_path)
             self._native_last_rotation_at = int(time.time())
             if db_path in {Path(path) for path, _table, _username in self._message_tables()}:
                 self._native_message_connection_reopens += 1
@@ -1976,37 +1960,11 @@ def native_database_service_class(base: type) -> type:
 
         def check_new_messages(self) -> list:
             with self._lock:
-                # Poll the cached readers instead of reopening them.
-                #
-                # Measured on the local Linux WeChat 4.1.13.9 database with one
-                # long-lived mode=ro SQLCipher connection (task-2, 2026-09-20):
-                # every external commit was visible -- 142 and 294 polls over
-                # 145 s and 301 s, +20 and +23 rows, monotonic data_version,
-                # 0 reconnects, 0 -shm fd changes, 0 errors, and a fresh
-                # connection agreed on all 41 tables at the end.  Rotating
-                # connections per poll therefore bought no freshness.
-                #
-                # What the rotation did buy was a fresh attach to the
-                # memory-mapped -shm on every poll.  SQLite truncates that file
-                # to 3 bytes in unixLockSharedMemory() whenever an opener finds
-                # the DMS lock free and takes it (measured: 60 opens -> 60
-                # truncations while the churner was the only attacher), and the
-                # live WeChat process was observed NOT holding that lock for
-                # roughly half the sampling window.  Truncation to 0/3 bytes is
-                # the only reproduced SIGBUS cause (task-3/task-4; >=136 bytes
-                # survives), so repeated attaches are a chance to invalidate a
-                # mapping another process still holds.  Keeping one cached
-                # reader removes those repeated attaches -- it does NOT make an
-                # externally truncated -shm harmless.
-                #
-                # Freshness is preserved by:
-                #   * _connection's (device, inode) check, which reopens only
-                #     when WeChat replaces the file behind the path;
-                #   * execute_query's recoverable-error drop-and-retry;
-                #   * autocommit reads with no cached statements and no cursor
-                #     left open, so no poll can pin an old WAL snapshot.
-                # The incremental table cursors live outside the connection and
-                # are unaffected either way.
+                # inotify merely wakes this method.  _connection then copies
+                # checksum-valid frames through the newest commit into a
+                # private WAL.  A normal commit copies only the delta and
+                # reopens only that private reader; source SQLite/WCDB files are
+                # never opened by SQLite and their -shm is never mapped here.
                 messages = super().check_new_messages()
                 self._native_last_poll_at = int(time.time())
                 return messages
@@ -2064,12 +2022,9 @@ def native_database_service_class(base: type) -> type:
         def refresh_contact_snapshot(self) -> bool:
             """Discard the cached contact.db reader before a score preflight.
 
-            Message databases rotate every poll, but contacts deliberately
-            stay open for efficiency.  A newly joined player can therefore
-            otherwise remain invisible until the next broad refresh.  This
-            narrow hook is called only for a candidate points message and
-            only closes the read-only contact connection; the next query opens
-            a fresh WAL snapshot.
+            This narrow hook is called only for a candidate points message.
+            The next query first advances the private contact mirror to the
+            newest complete commit and then opens that private snapshot.
             """
             with self._lock:
                 database_path = self._db("contact/contact.db")
@@ -2084,9 +2039,16 @@ def native_database_service_class(base: type) -> type:
         def get_status(self) -> dict:
             return {**super().get_status(),
                     'last_message_poll_at': self._native_last_poll_at,
+                    'last_private_reader_rotation_at': self._native_last_rotation_at,
+                    'private_message_reader_reopens': self._native_message_connection_reopens,
+                    'private_contact_reader_reopens': self._native_contact_connection_reopens,
+                    # Backward-compatible status names for existing health
+                    # tooling; these now count private-reader rotations only.
                     'last_read_connection_rotation_at': self._native_last_rotation_at,
                     'message_connection_reopens': self._native_message_connection_reopens,
-                    'contact_connection_reopens': self._native_contact_connection_reopens}
+                    'contact_connection_reopens': self._native_contact_connection_reopens,
+                    'source_sqlite_connections': 0,
+                    **self._native_mirror.get_status()}
 
         def _select_primary_account(self) -> None:
             configured = self.active_account or self._configured_user_account
@@ -2168,6 +2130,9 @@ def native_message_service_class(
                             # debounce, then twice more before the safety poll.
                             retries = list(self._wal_retry_seconds)
                             time.sleep(self._wal_debounce_seconds)
+                            drain = getattr(self._wal_wakeup, "drain", None)
+                            if callable(drain):
+                                drain()
                     except Empty:
                         time.sleep(1)
                     except Exception as exc:

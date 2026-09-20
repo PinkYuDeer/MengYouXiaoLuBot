@@ -47,6 +47,9 @@
 
 ### 3.1 连接缓存（解决 2 秒重连）
 
+> **已被后续私有 WAL 镜像取代。** 本节保留为 2026-09-20 中间实验记录；生产目标实现见
+> `docs/db-access/README.md` §3.1。当前 SQLite/SQLCipher 不再打开微信源库。
+
 `src/wechat_group_stats/linux_bot.py`：
 
 - 新增模块级 `_file_identity(path)`（`st_dev`, `st_ino`）。
