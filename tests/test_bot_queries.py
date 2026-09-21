@@ -115,6 +115,8 @@ class BotCommandParserTests(unittest.TestCase):
         self.assertEqual(parse_bot_command("@萌友小鹿机器人 帮助"), "bot_help")
         self.assertEqual(parse_bot_command("@萌友小鹿机器人 查询成员"), "collector_member_query")
         self.assertEqual(parse_bot_command("@萌友小鹿机器人 发个车"), "bot_car_invite")
+        self.assertEqual(parse_bot_command("@萌友小鹿机器人 发车接龙"), "bot_car_invite")
+        self.assertEqual(parse_bot_command("@萌友小鹿机器人 记分板"), "bot_car_depart")
         self.assertEqual(
             parse_bot_command("@萌友小鹿机器人 随机发车"),
             "bot_doubles_random_car",
@@ -151,6 +153,10 @@ class BotCommandParserTests(unittest.TestCase):
             "發車了": "bot_car_invite",
             "发车": "bot_car_invite",
             "發車": "bot_car_invite",
+            "发车接龙": "bot_car_invite",
+            "發車接龍": "bot_car_invite",
+            "记分板": "bot_car_depart",
+            "記分板": "bot_car_depart",
             "开一车": "bot_car_invite",
             "開一車": "bot_car_invite",
             "车来": "bot_car_invite",
@@ -901,9 +907,11 @@ class BotResponseTests(unittest.TestCase):
         self.assertIn("0群管理功能", privileged)
         self.assertIn("查询成员", privileged)
         self.assertIn("更新公告", privileged)
-        self.assertIn("查询车夫", normal)
+        self.assertIn("查询 / 查询积分 / 查询场次 / 查询车夫", normal)
+        self.assertIn("发车接龙 [附言]", normal)
+        self.assertIn("记分板 [附言]", normal)
         self.assertIn("夸我", normal)
-        for hidden in ("发车咯", "发车：", "开一车", "车来", "夸夸", "哄我", "骂我", "查詢"):
+        for hidden in ("发个车", "出发咯", "发车咯", "发车：", "开一车", "车来", "夸夸", "哄我", "骂我", "查詢"):
             with self.subTest(hidden=hidden):
                 self.assertNotIn(hidden, normal)
 

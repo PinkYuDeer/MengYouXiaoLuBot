@@ -954,7 +954,7 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
             )
             connection.close()
         self.assertIn("① 第一项\n② 第二项\nＡ组", announcement)
-        self.assertIn("├─开车\n│  ├─01-发个车提示", tree)
+        self.assertIn("├─开车\n│  ├─01-发车接龙提示", tree)
         self.assertIn("├─查询\n│  ├─04-查询开场", tree)
         self.assertIn("├─夸我\n│  ├─09-夸我·常规", tree)
         self.assertIn("└─公告\n   └─20-公告开场", tree)

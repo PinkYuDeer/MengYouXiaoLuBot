@@ -107,7 +107,8 @@ UPDATE_RANDOM_POOL_RE = re.compile(
 )
 BOT_COMMAND_TOKEN_PATTERN = (
     r"查[询詢][积積]分|查[询詢][场場]次|查[询詢][车車]夫|查[询詢]成[员員]|"
-    r"[随隨][机機][发發][车車]|[随隨][机機]8|[发發][个個][车車]|"
+    r"[随隨][机機][发發][车車]|[随隨][机機]8|[发發][车車]接[龙龍]|[记記]分板|"
+    r"[发發][个個][车車]|"
     r"[发發][车車](?:[咯囉啦了])?|出[发發](?:[咯囉啦了])?|"
     r"[开開]一[车車]|[车車][来來]|[帮幫]助|查[询詢]|[夸誇]我|[夸誇][夸誇]|哄我|[骂罵]我|"
     r"公告|[随隨]机池"
@@ -143,6 +144,8 @@ BOT_COMMAND_KINDS = {
     "随机池": "bot_random_pool",
     "随机发车": "bot_doubles_random_car",
     "随机8": "bot_random_eight",
+    "发车接龙": "bot_car_invite",
+    "记分板": "bot_car_depart",
     "发个车": "bot_car_invite",
     "开一车": "bot_car_invite",
     "车来": "bot_car_invite",
@@ -162,6 +165,7 @@ BOT_COMMAND_TRADITIONAL_TRANSLATION = str.maketrans({
     "詢": "询", "積": "积", "場": "场", "車": "车", "員": "员",
     "發": "发", "個": "个", "開": "开", "誇": "夸", "罵": "骂",
     "幫": "帮", "頂": "顶", "來": "来", "囉": "咯", "隨": "随", "機": "机",
+    "記": "记", "龍": "龙",
 })
 CAR_INVITE_CONTEXT_SECONDS = 12 * 60 * 60
 CAR_NOTE_MAX_LENGTH = 80
@@ -306,8 +310,8 @@ SCOLD_POOL = (
 # names: administrators can inspect and update wording without knowing the
 # implementation, while the IDs remain valid across code refactors.
 STATIC_RANDOM_POOLS: dict[str, tuple[str, Sequence[str]]] = {
-    "01": ("发个车提示", CAR_INVITE_POOL),
-    "02": ("出发咯提示", CAR_DEPART_POOL),
+    "01": ("发车接龙提示", CAR_INVITE_POOL),
+    "02": ("记分板提示", CAR_DEPART_POOL),
     "03": ("帮助开场", HELP_INTRO_POOL),
     "04": ("查询开场", QUERY_INTRO_POOL),
     "05": ("查询·高场均彩蛋", HIGH_AVERAGE_EASTER_EGG_POOL),
@@ -2354,16 +2358,16 @@ def _normalize_car_note(value: str) -> str | None:
 def _car_invite_usage() -> str:
     return (
         "用法：\n"
-        "@萌友小鹿机器人 发个车\n"
-        f"@萌友小鹿机器人 发个车 附言（最多{CAR_NOTE_MAX_LENGTH}字）"
+        "@萌友小鹿机器人 发车接龙\n"
+        f"@萌友小鹿机器人 发车接龙 附言（最多{CAR_NOTE_MAX_LENGTH}字）"
     )
 
 
 def _car_depart_usage() -> str:
     return (
         "用法：\n"
-        "@萌友小鹿机器人 出发咯\n"
-        f"@萌友小鹿机器人 出发咯 附言（最多{CAR_NOTE_MAX_LENGTH}字）"
+        "@萌友小鹿机器人 记分板\n"
+        f"@萌友小鹿机器人 记分板 附言（最多{CAR_NOTE_MAX_LENGTH}字）"
     )
 
 
@@ -2582,7 +2586,7 @@ def _latest_complete_relay_roster(
 def _weekend_departure_error() -> str:
     return (
         "周日叠加模板需要使用本群同一队长最近接满 8 人的接龙。"
-        "请待接龙满 8 人后再发送“出发咯”。"
+        "请待接龙满 8 人后再发送“记分板”。"
     )
 
 
@@ -2701,22 +2705,21 @@ def _random_eight_message(event: RealtimeEvent) -> str:
 def _help_menu(*, privileged: bool, doubles: bool = False) -> str:
     rows = [
         "可用指令：",
-        "• @萌友小鹿机器人 查询：积分、排名、场次、场均分",
-        "• @萌友小鹿机器人 查询积分：本赛季积分",
-        "• @萌友小鹿机器人 查询场次：本赛季排行榜场次",
-        "• @萌友小鹿机器人 查询车夫：本赛季开车次数和排名",
+        "• @萌友小鹿机器人 查询 / 查询积分 / 查询场次 / 查询车夫 [战网ID]：查看本赛季对应统计",
         "• @萌友小鹿机器人 夸我：按本赛季表现领取一句夸奖",
-        "• @萌友小鹿机器人 发个车 [附言]：发起接龙并登记自己为队长",
-        "• @萌友小鹿机器人 出发咯 [附言]：生成报分模板；周日按接满 8 人的接龙生成叠加模板",
+        "• @萌友小鹿机器人 发车接龙 [附言]：发起接龙并登记自己为队长",
+        "• @萌友小鹿机器人 记分板 [附言]：生成报分模板；周日按接满 8 人的接龙生成叠加模板",
+    ]
+    if doubles:
+        rows.extend([
+            "• @萌友小鹿机器人 随机发车：按本群最近接满的 8 人接龙随机分组并生成双打报分模板",
+            "• @萌友小鹿机器人 随机8：把数字 1 至 8 随机分为四组",
+        ])
+    rows.extend([
         "• @萌友小鹿机器人 帮助：查看本菜单",
         "",
         "报分模板完整 @萌友小鹿机器人 后会自动登记；撤回报分会自动作废并重算。",
-    ]
-    if doubles:
-        rows[7:7] = [
-            "• @萌友小鹿机器人 随机发车：按本群最近接满的 8 人接龙随机分组并生成双打报分模板",
-            "• @萌友小鹿机器人 随机8：把数字 1 至 8 随机分为四组",
-        ]
+    ])
     if privileged:
         rows.extend([
             "",
