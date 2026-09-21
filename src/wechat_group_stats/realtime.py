@@ -3127,15 +3127,26 @@ def alias_command_response(
         if argument and not re.fullmatch(r"\d+", argument):
             return "用法：@萌友小鹿机器人 展示别名 [页数]"
         page = int(argument or "1")
-        entries = sorted(catalog.values(), key=lambda item: normalize_identifier(item[0]))
+        entries = sorted(
+            aliases.rows,
+            key=lambda row: (
+                normalize_identifier(row.template_id),
+                normalize_identifier(row.room_nickname_id),
+                normalize_identifier(row.battle_id),
+            ),
+        )
         pages = max(1, math.ceil(len(entries) / 20))
         if page < 1 or page > pages:
-            return f"页数超出范围：共 {pages} 页，每页 20 个。"
+            return f"页数超出范围：共 {pages} 页，每页 20 条。"
         selected = entries[(page - 1) * 20:page * 20]
-        rows = [f"别名列表（第 {page}/{pages} 页，共 {len(entries)} 个）"]
-        rows.extend(f"{index}. {alias} → {battle_id}" for index, (alias, battle_id) in enumerate(
-            selected, start=(page - 1) * 20 + 1,
-        ))
+        rows = [
+            f"别名列表（第 {page}/{pages} 页，共 {len(entries)} 条）",
+            "模板中ID｜群昵称ID｜战网ID",
+        ]
+        rows.extend(
+            f"{row.template_id or '—'}｜{row.room_nickname_id or '—'}｜{row.battle_id}"
+            for row in selected
+        )
         if not selected:
             rows.append("暂无别名记录。")
         return "\n".join(rows)

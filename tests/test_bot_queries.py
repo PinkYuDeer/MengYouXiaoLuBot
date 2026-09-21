@@ -444,7 +444,10 @@ class AliasCommandTests(unittest.TestCase):
             self.assertIn("已对应", command("bot_alias", "新名 玩家#1234"))
             self.assertIn("登记被拒绝", command("bot_alias", "新名 他人#5678"))
             self.assertEqual(len(load_aliases(path).rows), 2)
-            self.assertIn("第 1/1 页", command("bot_alias_list", ""))
+            listing = command("bot_alias_list", "")
+            self.assertIn("第 1/1 页", listing)
+            self.assertIn("模板中ID｜群昵称ID｜战网ID", listing)
+            self.assertIn("旧名｜群昵称#1234｜玩家#1234", listing)
             self.assertIn("已删除", command("bot_alias_delete", "群昵称#1234"))
             rows = load_aliases(path).rows
             self.assertTrue(any(row.template_id == "旧名" for row in rows))
@@ -456,14 +459,14 @@ class AliasCommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "aliases.csv"
             write_aliases(path, AliasTable(tuple(
-                AliasRow(f"别名{index:02d}", "", f"玩家{index}#1234")
+                AliasRow(f"别名{index:02d}", f"群昵称{index:02d}", f"玩家{index}#1234")
                 for index in range(21)
             )))
             event = RealtimeEvent("bot_alias_list", NOTICE_ROOM, "list", EVENT_TIME, "2")
             answer = alias_command_response(event, aliases_path=path)
             self.assertIn("第 2/2 页", answer)
-            self.assertIn("21. 别名20", answer)
-            self.assertEqual(answer.count("→"), 1)
+            self.assertIn("别名20｜群昵称20｜玩家20#1234", answer)
+            self.assertEqual(len(answer.splitlines()), 3)
 
     def test_exact_invalidation_is_persistent_and_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
