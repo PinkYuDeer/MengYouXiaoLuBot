@@ -81,6 +81,7 @@ FEEDBACK_DELIVERY_VERIFY_DELAY_SECONDS = 20
 FEEDBACK_DELIVERY_VERIFY_TIMEOUT_SECONDS = 40
 FEEDBACK_QUEUE_RECHECK_SECONDS = 5
 FEEDBACK_HISTORY_LIMIT = 5000
+DEFAULT_PUBLISH_INTERVAL_SECONDS = 6 * 60
 # A full MCP mirror comparison queries recent source messages for every managed
 # group. It is valuable after startup/recovery, but repeating it before every
 # coalesced realtime upload makes a no-op update wait on five independent UI
@@ -107,7 +108,7 @@ UPDATE_RANDOM_POOL_RE = re.compile(
 BOT_COMMAND_TOKEN_PATTERN = (
     r"查[询詢][积積]分|查[询詢][场場]次|查[询詢][车車]夫|查[询詢]成[员員]|"
     r"[随隨][机機][发發][车車]|[随隨][机機]8|[发發][个個][车車]|"
-    r"出[发發](?:[咯囉啦])?|[发發][车車][咯囉]|[发發][车車]|"
+    r"[发發][车車](?:[咯囉啦了])?|出[发發](?:[咯囉啦了])?|"
     r"[开開]一[车車]|[车車][来來]|[帮幫]助|查[询詢]|[夸誇]我|[夸誇][夸誇]|哄我|[骂罵]我|"
     r"公告|[随隨]机池"
 )
@@ -146,10 +147,13 @@ BOT_COMMAND_KINDS = {
     "开一车": "bot_car_invite",
     "车来": "bot_car_invite",
     "发车": "bot_car_invite",
+    "发车咯": "bot_car_invite",
+    "发车啦": "bot_car_invite",
+    "发车了": "bot_car_invite",
     "出发咯": "bot_car_depart",
     "出发": "bot_car_depart",
     "出发啦": "bot_car_depart",
-    "发车咯": "bot_car_depart",
+    "出发了": "bot_car_depart",
     # The collector plugin owns this command.  Keeping it in the parser also
     # prevents its @ mention from becoming a score report in the realtime loop.
     "查询成员": "collector_member_query",
@@ -2728,9 +2732,16 @@ def _help_menu(*, privileged: bool, doubles: bool = False) -> str:
 
 
 def _pending_season_update(state: Mapping[str, Any], season: online_points.Season) -> bool:
+    return bool(_pending_season_batches(state, season))
+
+
+def _pending_season_batches(
+    state: Mapping[str, Any], season: online_points.Season,
+) -> tuple[Mapping[str, Any], ...]:
     pending = state.get("pending")
     if not isinstance(pending, Mapping):
-        return False
+        return ()
+    matches: list[Mapping[str, Any]] = []
     for batch in pending.values():
         if not isinstance(batch, Mapping):
             continue
@@ -2739,8 +2750,73 @@ def _pending_season_update(state: Mapping[str, Any], season: online_points.Seaso
         except ValueError:
             continue
         if season.start <= day <= season.end:
-            return True
-    return False
+            matches.append(batch)
+    return tuple(matches)
+
+
+def _query_sync_status_lines(
+    state: Mapping[str, Any],
+    season: online_points.Season,
+    *,
+    query_at: int,
+    publish_interval_seconds: int = DEFAULT_PUBLISH_INTERVAL_SECONDS,
+) -> tuple[str, ...]:
+    """Describe local/cloud lag without implying that stale data is current."""
+    pending_batches = _pending_season_batches(state, season)
+    cloud_days = state.get("kdocs_pending_days")
+    cloud_retries: list[int] = []
+    if isinstance(cloud_days, Mapping):
+        for day_value, retry_value in cloud_days.items():
+            try:
+                day = date.fromisoformat(str(day_value))
+            except ValueError:
+                continue
+            if (
+                season.start <= day <= season.end
+                and type(retry_value) is int
+                and retry_value > 0
+            ):
+                cloud_retries.append(retry_value)
+    if not pending_batches and not cloud_retries:
+        return ()
+
+    if pending_batches:
+        lines = ["同步状态：有数据尚未发布，以上为最近一次已完成统计。"]
+    else:
+        lines = ["同步状态：本地统计已更新，云文档尚未上传。"]
+
+    global_retry = int(state.get("kdocs_retry_at") or 0)
+    quota_retry = max([global_retry, *cloud_retries], default=0)
+    inflight = state.get("inflight")
+    inflight_for_season = False
+    if isinstance(inflight, Mapping):
+        try:
+            inflight_day = date.fromisoformat(str(inflight.get("day") or ""))
+        except ValueError:
+            pass
+        else:
+            inflight_for_season = season.start <= inflight_day <= season.end
+    if inflight_for_season and quota_retry <= query_at:
+        lines.append("预计上传云文档：正在生成，完成后立即上传。")
+        return tuple(lines)
+
+    candidate_times = [query_at]
+    if pending_batches:
+        due_times = [
+            int(batch.get("due_at") or query_at)
+            for batch in pending_batches
+            if type(batch.get("due_at") or query_at) is int
+        ]
+        if due_times:
+            candidate_times.append(min(due_times))
+        last_published_at = int(state.get("last_published_at") or 0)
+        if last_published_at > 0:
+            candidate_times.append(last_published_at + publish_interval_seconds)
+    if quota_retry > 0:
+        candidate_times.append(quota_retry)
+    estimate = datetime.fromtimestamp(max(candidate_times), online_points.TIMEZONE)
+    lines.append(f"预计上传云文档：{estimate:%m-%d %H:%M} 后。")
+    return tuple(lines)
 
 
 def _captain_output_path(online_config: Path) -> Path:
@@ -2895,6 +2971,7 @@ def build_bot_response(
     aliases_path: Path = online_points.DEFAULT_ALIASES,
     online_config: Path = DEFAULT_ONLINE_CONFIG,
     pinned_override_path: Path | None = DEFAULT_PINNED_OVERRIDE,
+    publish_interval_seconds: int = DEFAULT_PUBLISH_INTERVAL_SECONDS,
 ) -> str:
     """Build a short, exact-identity response from the last completed snapshot."""
     seed = f"{event.room_username}\0{event.message_key}\0{event.kind}"
@@ -2943,6 +3020,12 @@ def build_bot_response(
     season = _current_season_for_event(event)
     if season is None:
         return "当前日期不在已配置赛季中。"
+    sync_status_lines = _query_sync_status_lines(
+        state,
+        season,
+        query_at=event.created_at,
+        publish_interval_seconds=publish_interval_seconds,
+    )
     if event.content:
         battle_id = _exact_query_battle_id(event.content)
         argument = unicodedata.normalize("NFKC", event.content).strip()
@@ -2996,7 +3079,10 @@ def build_bot_response(
             return f"{season.name} 车夫排行榜正在初始化，请稍后再查。"
         captain_record = _matching_captain_record(captain_snapshot, normalized)
         if captain_record is None:
-            return f"{season.name} 中没有找到 {battle_id} 的开车记录。"
+            return "\n".join((
+                f"{season.name} 中没有找到 {battle_id} 的开车记录。",
+                *sync_status_lines,
+            ))
         battle_id, car_count, captain_rank, high_captain, captain_updated_at = captain_record
         intro = _nonrepeating_pool_choice(
             _random_pool("04", QUERY_INTRO_POOL), seed, state, "bot-query-intro",
@@ -3014,8 +3100,7 @@ def build_bot_response(
         if captain_updated_at > 0:
             updated = datetime.fromtimestamp(captain_updated_at, online_points.TIMEZONE)
             result_rows.append(f"数据截至：{updated:%m-%d %H:%M}")
-        if _pending_season_update(state, season):
-            result_rows.append("当前有报分正在汇总，以上为最近一次已完成统计。")
+        result_rows.extend(sync_status_lines)
         if high_captain:
             result_rows.extend([
                 "",
@@ -3051,7 +3136,10 @@ def build_bot_response(
                 state,
                 "bot-praise-low-games",
             )
-        return f"{season.name} 中没有找到 {battle_id} 的积分记录。"
+        return "\n".join((
+            f"{season.name} 中没有找到 {battle_id} 的积分记录。",
+            *sync_status_lines,
+        ))
     battle_id, totals = match
     points = totals["points"]
     games = totals["games"]
@@ -3136,8 +3224,7 @@ def build_bot_response(
     if published_at > 0:
         updated = datetime.fromtimestamp(published_at, online_points.TIMEZONE)
         result_rows.append(f"数据截至：{updated:%m-%d %H:%M}")
-    if _pending_season_update(state, season):
-        result_rows.append("当前有报分正在汇总，以上为最近一次已完成统计。")
+    result_rows.extend(sync_status_lines)
 
     easter_egg_options: list[tuple[str, Sequence[str]]] = []
     if high_points:
@@ -3178,6 +3265,7 @@ async def handle_bot_query(
     online_config: Path = DEFAULT_ONLINE_CONFIG,
     call: Any = mcp_call,
     response_override: str = "",
+    publish_interval_seconds: int = DEFAULT_PUBLISH_INTERVAL_SECONDS,
 ) -> str:
     text = str(response_override or "").strip()
     template = ""
@@ -3193,6 +3281,7 @@ async def handle_bot_query(
                     connection,
                     command_room_username=command_room_username,
                     online_config=online_config,
+                    publish_interval_seconds=publish_interval_seconds,
                 )
         finally:
             connection.close()
@@ -5393,6 +5482,9 @@ def serve(
                         database=database,
                         online_config=online_config,
                         response_override=extra_bot_replies.get(query_event.room_username, ""),
+                        publish_interval_seconds=int(
+                            realtime["minimum_publish_interval_seconds"]
+                        ),
                     ))
                     print(
                         f"机器人查询已提交发送（待落库核验）："

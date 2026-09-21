@@ -99,7 +99,8 @@ IMAP 默认复用 SMTP 的账号和授权码；也可另填 `IMAP_USERNAME`、`I
 
 ## 积分定时计算（已停用）
 
-日常积分由实时服务更新，不再启用整日积分定时任务。保持 `config/linux_service.toml`：
+日常积分由实时服务更新，不再启用整日积分定时任务。实时服务最多每 6 分钟生成并同步一轮；
+等待中的报分和云文档上传时间会显示在机器人查询结果中。保持 `config/linux_service.toml`：
 
 ```toml
 [schedule]

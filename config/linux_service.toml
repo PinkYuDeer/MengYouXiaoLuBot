@@ -36,9 +36,9 @@ trust = true
 send_ack = true
 poll_seconds = 1
 # All managed groups share one daily workbook. Wait for a full quiet minute
-# across groups, then publish one merged result instead of partial uploads.
+# across groups, then allow at most one merged publication every six minutes.
 settle_seconds = 60
-minimum_publish_interval_seconds = 30
+minimum_publish_interval_seconds = 360
 retry_seconds = 60
 
 [notifications]

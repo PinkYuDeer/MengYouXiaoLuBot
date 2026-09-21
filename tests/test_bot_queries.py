@@ -143,8 +143,12 @@ class BotCommandParserTests(unittest.TestCase):
 
     def test_hidden_aliases_and_traditional_commands_are_accepted(self) -> None:
         commands = {
-            "发车咯": "bot_car_depart",
-            "發車咯": "bot_car_depart",
+            "发车咯": "bot_car_invite",
+            "發車咯": "bot_car_invite",
+            "发车啦": "bot_car_invite",
+            "發車啦": "bot_car_invite",
+            "发车了": "bot_car_invite",
+            "發車了": "bot_car_invite",
             "发车": "bot_car_invite",
             "發車": "bot_car_invite",
             "开一车": "bot_car_invite",
@@ -166,6 +170,7 @@ class BotCommandParserTests(unittest.TestCase):
             "出發咯": "bot_car_depart",
             "出發": "bot_car_depart",
             "出發啦": "bot_car_depart",
+            "出發了": "bot_car_depart",
             "隨機發車": "bot_doubles_random_car",
             "隨機8": "bot_random_eight",
         }
@@ -180,7 +185,7 @@ class BotCommandParserTests(unittest.TestCase):
         )
         self.assertEqual(
             parse_bot_command_request("@萌友小鹿机器人 發車咯 决赛桌"),
-            ("bot_car_depart", "决赛桌"),
+            ("bot_car_invite", "决赛桌"),
         )
 
     def test_raw_command_body_wins_when_rendered_battletag_is_truncated(self) -> None:
@@ -1083,7 +1088,31 @@ class BotResponseTests(unittest.TestCase):
         state = self.state(leaderboard_row(20, 10))
         state["pending"]["pending"] = {"day": "2026-09-10"}
         response = self.build(self.event("bot_points"), state)
-        self.assertIn("当前有报分正在汇总", response)
+        self.assertIn("同步状态：有数据尚未发布", response)
+        self.assertIn("预计上传云文档：09-10 12:05 后", response)
+
+    def test_locally_published_quota_deferred_workbook_is_disclosed(self) -> None:
+        state = self.state(leaderboard_row(20, 10))
+        retry_at = int(datetime(2026, 9, 11, 8, 0, tzinfo=TZ).timestamp())
+        state["kdocs_retry_at"] = retry_at
+        state["kdocs_pending_days"] = {"2026-09-10": retry_at}
+
+        response = self.build(self.event("bot_summary"), state)
+
+        self.assertIn("同步状态：本地统计已更新，云文档尚未上传", response)
+        self.assertIn("预计上传云文档：09-11 08:00 后", response)
+
+    def test_inflight_publication_is_reported_without_fake_clock_time(self) -> None:
+        state = self.state(leaderboard_row(20, 10))
+        state["pending"]["pending"] = {
+            "day": "2026-09-10", "due_at": EVENT_TIME - 1,
+        }
+        state["inflight"] = {"day": "2026-09-10"}
+
+        response = self.build(self.event("bot_games"), state)
+
+        self.assertIn("同步状态：有数据尚未发布", response)
+        self.assertIn("预计上传云文档：正在生成，完成后立即上传", response)
 
     def test_missing_exact_battletag_binding_is_explained(self) -> None:
         event = RealtimeEvent(
