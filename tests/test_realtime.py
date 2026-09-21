@@ -221,6 +221,7 @@ class RealtimeResumeTests(unittest.TestCase):
             RealtimeEvent("bot_car_invite", ROOM, "car", 101),
             RealtimeEvent("message", ROOM, "score", 102),
             RealtimeEvent("recall", ROOM, "score", 103),
+            RealtimeEvent("manual_void", ROOM, "older-score", 104),
         ]
 
         result = realtime._resume_from_collector_snapshot(
@@ -233,8 +234,8 @@ class RealtimeResumeTests(unittest.TestCase):
         )
 
         self.assertEqual(result, {
-            "observed": 4,
-            "scoring": 2,
+            "observed": 5,
+            "scoring": 3,
             "expired_commands": 2,
             "expired_deliveries": 1,
         })
@@ -247,7 +248,8 @@ class RealtimeResumeTests(unittest.TestCase):
         ]
         self.assertEqual(
             {(row["kind"], row["message_key"]) for row in pending_events},
-            {("message", "score"), ("recall", "score")},
+            {("message", "score"), ("recall", "score"),
+             ("manual_void", "older-score")},
         )
         self.assertEqual(
             state["feedback_delivery"]["old-query"]["status"],
@@ -1790,6 +1792,24 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
             _event_anomalies(results, events, datetime(2026, 9, 9).date()),
             [],
         )
+
+    def test_manually_voided_rejection_is_not_an_anomaly(self) -> None:
+        results = [{
+            "room_username": ROOM,
+            "room_short_name": "4",
+            "car_table": [],
+            "valid_messages": [],
+            "pending_messages": [],
+            "rejected_messages": [{
+                "message_key": "older-score",
+                "reason": "message_invalid:manual_void",
+            }],
+        }]
+        day = datetime(2026, 9, 9).date()
+        self.assertEqual(_event_anomalies(results, [], day), [])
+        self.assertEqual(_event_anomalies(
+            results, [RealtimeEvent("manual_void", ROOM, "older-score", 200)], day,
+        ), [])
 
     def test_recalled_rejection_stays_out_of_mixed_event_anomalies(self) -> None:
         results = [{

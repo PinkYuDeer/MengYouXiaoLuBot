@@ -31,13 +31,15 @@ BOT_MENU_COMMAND_RE = re.compile(
     r"(?:查[询詢][积積]分|查[询詢][场場]次|查[询詢][车車]夫|查[询詢]成[员員]|"
     r"[随隨][机機][发發][车車]|[随隨][机機]8|[发發][个個][车車]|出[发發][咯囉]|[发發][车車][咯囉]|[发發][车車]|"
     r"[开開]一[车車]|[车車][来來]|[来來]一[车車]|[帮幫]助|查[询詢]|"
-    r"[夸誇]我|[夸誇][夸誇]|哄我|[骂罵]我)"
+    r"[夸誇]我|[夸誇][夸誇]|哄我|[骂罵]我|"
+    r"展示[别別]名|[删刪]除[别別]名|[别別]名)"
     r"(?:(?:[^\S\r\n]+|(?=@))[^\r\n]*\S)?[^\S\r\n]*$"
 )
 NEW_MENTION_RE = re.compile(r"@\s*萌友小鹿机器人(?=$|[\s@,，。!！:：;；])")
 OLD_MENTION_RE = re.compile(r"@\s*隐蔽之裤\s*[#＃]\s*566925")
 MENTION_CUTOVER = datetime(2026, 9, 4, tzinfo=ZoneInfo("Asia/Shanghai"))
 SCORE_CONFIRMATIONS = Path(__file__).resolve().parents[2] / "data/报分消息确认表.csv"
+SCORE_INVALIDATIONS = Path(__file__).resolve().parents[2] / "data/报分消息作废表.csv"
 CAPTAIN_CONFIRMATIONS = Path(__file__).resolve().parents[2] / "data/队长确认表.csv"
 # Any "@somebody" token. WeChat terminates a mention with U+2005, which NFKC
 # folds to a plain space, so a whitespace boundary is enough after normalizing.
@@ -877,6 +879,32 @@ def load_score_confirmations(path: Path) -> set[tuple[str, str]]:
         (str(row["群ID"] or "").strip(), str(row["消息ID"] or "").strip().removeprefix("msg-"))
         for row in reader if str(row["确认"] or "").strip().casefold() in {"是", "通过", "确认", "true", "1"}
         and str(row["群ID"] or "").strip() and str(row["消息ID"] or "").strip()
+    }
+
+
+def load_score_invalidations(path: Path) -> set[tuple[str, str]]:
+    """Load exact, persistent score-message invalidations.
+
+    These rows are created only after a user replies to a score message with
+    the exact word ``作废``.  Keeping the decision outside the collector database
+    means a later native-message backfill cannot accidentally make the score
+    valid again.
+    """
+    if not path.is_file():
+        return set()
+    reader = csv.DictReader(io.StringIO(read_csv_text(path)))
+    if not {"群ID", "消息ID", "作废"}.issubset(reader.fieldnames or []):
+        raise ValueError("报分消息作废表必须包含 群ID、消息ID、作废")
+    return {
+        (
+            str(row["群ID"] or "").strip(),
+            str(row["消息ID"] or "").strip().removeprefix("msg-"),
+        )
+        for row in reader
+        if str(row["作废"] or "").strip().casefold()
+        in {"是", "作废", "确认", "true", "1"}
+        and str(row["群ID"] or "").strip()
+        and str(row["消息ID"] or "").strip()
     }
 
 
@@ -2135,6 +2163,7 @@ def analyze_points(
     trust_context: bool = False,
     progress: Callable[[int, str], None] | None = None,
     score_confirmations_path: Path = SCORE_CONFIRMATIONS,
+    score_invalidations_path: Path = SCORE_INVALIDATIONS,
     captain_confirmations_path: Path = CAPTAIN_CONFIRMATIONS,
 ) -> dict[str, Any]:
     def notify(percent: int, message: str) -> None:
@@ -2188,9 +2217,13 @@ def analyze_points(
 
     parsed: list[ScoreRecord] = []
     confirmed_messages = load_score_confirmations(score_confirmations_path)
+    invalidated_messages = load_score_invalidations(score_invalidations_path)
     captain_confirmations = load_captain_confirmations(captain_confirmations_path)
     rejected: list[dict[str, Any]] = []
     for row_index, row in enumerate(rows, start=1):
+        if (room_username, str(row["message_key"])) in invalidated_messages:
+            rejected.append(_rejected_payload(row, "message_invalid:manual_void"))
+            continue
         if not bool(row["is_valid"]):
             rejected.append(_rejected_payload(row, f"message_invalid:{row['invalid_reason']}"))
             continue
@@ -3109,7 +3142,10 @@ def _all_message_payloads(
         content = str(row["content"] or "")
         raw_content = str(row["raw_content"] or "")
         combined = f"{content}\n{raw_content}"
-        if not bool(row["is_valid"]):
+        manual_void = rejected.get(message_key) == "message_invalid:manual_void"
+        if manual_void:
+            status = "无效:manual_void"
+        elif not bool(row["is_valid"]):
             status = f"无效:{row['invalid_reason'] or 'unknown'}"
         elif message_key in valid_keys:
             status = "有效积分"
@@ -3141,8 +3177,8 @@ def _all_message_payloads(
                 "sent_at": _format_time(int(row["created_at"]), timezone),
                 "created_at": int(row["created_at"]),
                 "local_type": int(row["local_type"]),
-                "is_valid": bool(row["is_valid"]),
-                "invalid_reason": str(row["invalid_reason"] or ""),
+                "is_valid": bool(row["is_valid"]) and not manual_void,
+                "invalid_reason": "manual_void" if manual_void else str(row["invalid_reason"] or ""),
                 "analysis_status": status,
                 "content": content,
             }

@@ -966,6 +966,46 @@ class PointAnalysisTest(unittest.TestCase):
         self.assertEqual(result["rejected_messages"][0]["reason"], "message_invalid:recalled")
         self.assertEqual(len(result["rejected_messages"]), 1)
 
+    def test_manual_void_excludes_exact_message_on_every_reanalysis(self):
+        body = "队长 新无印\n" + "\n".join(
+            f"第{rank}名:{item.room_nickname}"
+            for rank, item in zip("一二三四五六七八", MEMBERS)
+        ) + "\n@萌友小鹿机器人"
+        self.connection.execute(
+            "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (ROOM, "123456789", "wxid_1", "新无印", 1000, 1,
+             body, body, 1, 1, ""),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "invalidations.csv"
+            baseline = analyze_points(
+                self.connection, ROOM, 0, 2000,
+                timezone=ZoneInfo("Asia/Shanghai"),
+                score_invalidations_path=path,
+            )
+            self.assertEqual(baseline["total_points"], 36)
+            path.write_text(
+                f"群ID,消息ID,作废\n{ROOM},msg-123456789,是\n",
+                encoding="utf-8-sig",
+            )
+            for _ in range(2):
+                result = analyze_points(
+                    self.connection, ROOM, 0, 2000,
+                    timezone=ZoneInfo("Asia/Shanghai"),
+                    score_invalidations_path=path,
+                )
+                self.assertEqual(result["total_points"], 0)
+                self.assertEqual(
+                    result["rejected_messages"][0]["reason"],
+                    "message_invalid:manual_void",
+                )
+                source_row = next(
+                    row for row in result["all_messages"]
+                    if row["message_key"] == "123456789"
+                )
+                self.assertFalse(source_row["is_valid"])
+                self.assertEqual(source_row["invalid_reason"], "manual_void")
+
     def test_mention_cutover_holds_entire_car_even_in_trust_mode(self):
         from datetime import datetime
         from wechat_group_stats.workbook_cli import assert_analysis_contract

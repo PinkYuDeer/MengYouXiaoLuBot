@@ -12,10 +12,14 @@ from openpyxl import Workbook
 
 from wechat_group_stats import online_points, realtime
 from wechat_group_stats.points import (
+    AliasRow,
+    AliasTable,
     MemberIndex,
     is_scoring_candidate_text,
+    load_aliases,
     parse_score_message,
     recognized_score_participant_count,
+    write_aliases,
 )
 from wechat_group_stats.realtime import (
     CAR_DEPART_POOL,
@@ -41,6 +45,9 @@ from wechat_group_stats.realtime import (
     read_new_events,
     _load_captain_leaderboard,
     _current_season_for_event,
+    alias_command_response,
+    parse_quoted_void_target,
+    record_score_invalidation,
 )
 
 
@@ -74,6 +81,74 @@ def leaderboard_row(points: int, games: int, average_points: int | None = None) 
 
 
 class BotCommandParserTests(unittest.TestCase):
+    def test_alias_commands_parse_with_notice_room_gate(self) -> None:
+        for source, expected in (
+            ("@萌友小鹿机器人 别名 萌萌 萌萌#1234", ("bot_alias", "萌萌 萌萌#1234")),
+            ("@萌友小鹿机器人 別名 萌萌", ("bot_alias", "萌萌")),
+            ("@萌友小鹿机器人 展示別名 2", ("bot_alias_list", "2")),
+            ("@萌友小鹿机器人 刪除別名 萌萌", ("bot_alias_delete", "萌萌")),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(parse_bot_command_request(source), expected)
+
+    def test_quoted_void_requires_exact_title_and_server_id(self) -> None:
+        def source(title: str, server_id: str) -> str:
+            return (
+                "wxid_sender:\n<?xml version='1.0'?><msg><appmsg>"
+                f"<title>{title}</title><type>57</type><refermsg>"
+                f"<svrid>{server_id}</svrid><fromusr>{ROOM}</fromusr>"
+                "</refermsg></appmsg></msg>"
+            )
+        self.assertEqual(parse_quoted_void_target(source("作废", "123456789")),
+                         ("123456789", ROOM))
+        self.assertIsNone(parse_quoted_void_target(source("这车作废", "123456789")))
+        self.assertIsNone(parse_quoted_void_target(source("作废", "0")))
+        self.assertIsNone(parse_quoted_void_target("作废\n引用：玩家: 积分消息"))
+
+    def test_quoted_void_is_routed_to_exact_scoring_message(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        connection.executescript("""
+            create table messages (
+                room_username text, message_key text, server_id text,
+                created_at integer, local_type integer, content text,
+                raw_content text, sender_username text,
+                sender_room_nickname text,
+                sender_room_nickname_is_explicit integer, is_self_sent integer
+            );
+            create table recall_events (
+                room_username text, matched_message_key text, occurred_at integer
+            );
+            create table group_members (
+                room_username text, member_username text, room_nickname text,
+                active integer
+            );
+        """)
+        score = "第一名:甲\n第二名:乙\n第三名:丙\n第四名:丁\n@萌友小鹿机器人"
+        quoted = (
+            f"wxid_sender:\n<msg><appmsg><title>作废</title><type>57</type>"
+            f"<refermsg><svrid>123456789</svrid><fromusr>{ROOM}</fromusr>"
+            "</refermsg></appmsg></msg>"
+        )
+        connection.executemany("insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            (ROOM, "123456789", "123456789", EVENT_TIME, 1, score, score,
+             "wxid-a", "甲#1234", 1, 0),
+            (ROOM, "reply", "987654321", EVENT_TIME + 300, 244813135921,
+             "作废\n引用：甲: ...", quoted, "wxid-b", "乙#1234", 1, 0),
+        ])
+        connection.execute(
+            "insert into group_members values (?, ?, ?, 1)",
+            (ROOM, "wxid-b", "乙#1234"),
+        )
+        events, cursor, _ = read_new_events(connection, _new_state(), [ROOM])
+        self.assertEqual([(item.kind, item.message_key) for item in events], [
+            ("message", "123456789"), ("manual_void", "123456789"),
+        ])
+        self.assertEqual(events[1].created_at, EVENT_TIME)
+        self.assertEqual(events[1].content, "reply")
+        self.assertEqual(cursor, 2)
+        connection.close()
+
     def test_realtime_season_switches_at_beijing_midnight(self) -> None:
         before = RealtimeEvent(
             "bot_summary", ROOM, "before-s4",
@@ -267,6 +342,8 @@ class BotCommandParserTests(unittest.TestCase):
             (ROOM, "invite", EVENT_TIME, 1, "@萌友小鹿机器人 发个车 今晚欢乐局", "", "wxid-player", "玩家#1234", 1, 0),
             (ROOM, "depart", EVENT_TIME, 1, "@萌友小鹿机器人 出发咯", "", "wxid-player", "玩家#1234", 1, 0),
             (ROOM, "members", EVENT_TIME, 1, "@萌友小鹿机器人 查询成员", "", "wxid-player", "玩家#1234", 1, 0),
+            (ROOM, "alias-denied", EVENT_TIME, 1, "@萌友小鹿机器人 别名 小号 玩家#1234", "", "wxid-player", "玩家#1234", 1, 0),
+            (NOTICE_ROOM, "alias-admin", EVENT_TIME, 1, "@萌友小鹿机器人 别名 小号 玩家#1234", "", "wxid-player", "管理员", 1, 0),
             (ROOM, "self", EVENT_TIME, 1, "@萌友小鹿机器人 帮助", "", "wxid-bot", "萌友小鹿机器人", 1, 1),
             # A bot review notice quotes a real score report.  Its own @
             # mention must never re-enter the scoring pipeline.
@@ -279,7 +356,9 @@ class BotCommandParserTests(unittest.TestCase):
         ]
         connection.executemany("insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
 
-        events, message_cursor, _ = read_new_events(connection, _new_state(), [ROOM])
+        events, message_cursor, _ = read_new_events(
+            connection, _new_state(), [ROOM], command_room_username=NOTICE_ROOM,
+        )
 
         self.assertEqual([(event.kind, event.message_key) for event in events], [
             ("bot_summary", "summary"),
@@ -288,12 +367,13 @@ class BotCommandParserTests(unittest.TestCase):
             ("bot_scold", "scold"),
             ("bot_car_invite", "invite"),
             ("bot_car_depart", "depart"),
+            ("bot_alias", "alias-admin"),
             ("message", "car"),
         ])
         self.assertEqual(events[1].content, "对手#4321")
         self.assertEqual(events[0].sender_username, "wxid-player")
         self.assertEqual(events[0].sender_mention_name, "玩家#1234")
-        self.assertEqual(message_cursor, 12)
+        self.assertEqual(message_cursor, 14)
         connection.close()
 
     def test_announcement_only_room_accepts_commands_but_never_scores(self) -> None:
@@ -335,6 +415,54 @@ class BotCommandParserTests(unittest.TestCase):
         ])
         self.assertEqual(message_cursor, 2)
         connection.close()
+
+
+class AliasCommandTests(unittest.TestCase):
+    def test_register_query_list_delete_and_uniqueness(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "aliases.csv"
+            write_aliases(path, AliasTable((
+                AliasRow("旧名", "群昵称#1234", "玩家#1234"),
+            )))
+            def command(kind: str, content: str) -> str:
+                return alias_command_response(
+                    RealtimeEvent(kind, NOTICE_ROOM, "command", EVENT_TIME, content),
+                    aliases_path=path,
+                )
+
+            self.assertIn("玩家#1234", command("bot_alias", "旧名"))
+            self.assertIn("玩家#1234", command("bot_alias", "群昵称#1234"))
+            self.assertIn("已登记", command("bot_alias", "新名 玩家#1234"))
+            self.assertIn("已对应", command("bot_alias", "新名 玩家#1234"))
+            self.assertIn("登记被拒绝", command("bot_alias", "新名 他人#5678"))
+            self.assertEqual(len(load_aliases(path).rows), 2)
+            self.assertIn("第 1/1 页", command("bot_alias_list", ""))
+            self.assertIn("已删除", command("bot_alias_delete", "群昵称#1234"))
+            rows = load_aliases(path).rows
+            self.assertTrue(any(row.template_id == "旧名" for row in rows))
+            self.assertFalse(any(row.room_nickname_id == "群昵称#1234" for row in rows))
+            self.assertIn("已删除", command("bot_alias_delete", "新名"))
+            self.assertIn("没有找到", command("bot_alias", "新名"))
+
+    def test_alias_listing_has_twenty_per_page(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "aliases.csv"
+            write_aliases(path, AliasTable(tuple(
+                AliasRow(f"别名{index:02d}", "", f"玩家{index}#1234")
+                for index in range(21)
+            )))
+            event = RealtimeEvent("bot_alias_list", NOTICE_ROOM, "list", EVENT_TIME, "2")
+            answer = alias_command_response(event, aliases_path=path)
+            self.assertIn("第 2/2 页", answer)
+            self.assertIn("21. 别名20", answer)
+            self.assertEqual(answer.count("→"), 1)
+
+    def test_exact_invalidation_is_persistent_and_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "invalidations.csv"
+            self.assertTrue(record_score_invalidation(ROOM, "123456789", "reply", path=path))
+            self.assertFalse(record_score_invalidation(ROOM, "123456789", "reply2", path=path))
+            self.assertEqual(path.read_text(encoding="utf-8-sig").count("msg-123456789"), 1)
 
 
 class BotResponseTests(unittest.TestCase):

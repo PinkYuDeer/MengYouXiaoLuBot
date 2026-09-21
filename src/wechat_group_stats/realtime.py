@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
 import hashlib
+import io
 import json
 import math
 import os
@@ -16,6 +18,7 @@ import sys
 import time
 import unicodedata
 import uuid
+import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -49,13 +52,19 @@ from .points import (
     ANALYSIS_SCHEMA_VERSION,
     CAPTAIN_CONFIRMATIONS,
     MENTION_RE,
+    SCORE_CONFIRMATIONS,
+    SCORE_INVALIDATIONS,
+    AliasRow,
+    AliasTable,
     MemberIndex,
     _source_text,
     extract_battle_id,
     is_scoring_candidate_text,
     load_aliases,
     normalize_identifier,
+    read_csv_text,
     room_id,
+    write_aliases,
 )
 from .rooms import RoomRow, load_room_table
 from .workbook_cli import assert_analysis_contract
@@ -106,6 +115,7 @@ UPDATE_RANDOM_POOL_RE = re.compile(
     r"(?P<pool_id>\d{1,2})[^\S\r\n]*$"
 )
 BOT_COMMAND_TOKEN_PATTERN = (
+    r"展示[别別]名|[删刪]除[别別]名|[别別]名|"
     r"查[询詢][积積]分|查[询詢][场場]次|查[询詢][车車]夫|查[询詢]成[员員]|"
     r"[随隨][机機][发發][车車]|[随隨][机機]8|[发發][车車]接[龙龍]|[记記]分板|"
     r"[发發][个個][车車]|"
@@ -125,12 +135,19 @@ BOT_QUERY_EVENT_KINDS = frozenset({
     "bot_help", "bot_points", "bot_games", "bot_captain", "bot_summary", "bot_praise",
     "bot_scold", "bot_car_invite", "bot_car_depart", "bot_announcement",
     "bot_random_pool", "bot_doubles_random_car", "bot_random_eight",
+    "bot_alias", "bot_alias_list", "bot_alias_delete",
 })
 BOT_CAR_EVENT_KINDS = frozenset({
     "bot_car_invite", "bot_car_depart", "bot_doubles_random_car",
 })
-BOT_NOTICE_ADMIN_EVENT_KINDS = frozenset({"bot_announcement", "bot_random_pool"})
+BOT_NOTICE_ADMIN_EVENT_KINDS = frozenset({
+    "bot_announcement", "bot_random_pool",
+    "bot_alias", "bot_alias_list", "bot_alias_delete",
+})
 BOT_COMMAND_KINDS = {
+    "别名": "bot_alias",
+    "展示别名": "bot_alias_list",
+    "删除别名": "bot_alias_delete",
     "帮助": "bot_help",
     "查询积分": "bot_points",
     "查询场次": "bot_games",
@@ -165,7 +182,7 @@ BOT_COMMAND_TRADITIONAL_TRANSLATION = str.maketrans({
     "詢": "询", "積": "积", "場": "场", "車": "车", "員": "员",
     "發": "发", "個": "个", "開": "开", "誇": "夸", "罵": "骂",
     "幫": "帮", "頂": "顶", "來": "来", "囉": "咯", "隨": "随", "機": "机",
-    "記": "记", "龍": "龙",
+    "記": "记", "龍": "龙", "別": "别", "刪": "删",
 })
 CAR_INVITE_CONTEXT_SECONDS = 12 * 60 * 60
 CAR_NOTE_MAX_LENGTH = 80
@@ -947,6 +964,8 @@ def scoring_input_paths() -> tuple[Path, ...]:
         online_points.DEFAULT_GAME_ADJUSTMENTS,
         online_points.DEFAULT_HISTORY_CONFIRMATIONS,
         online_points.DEFAULT_HISTORICAL_BASELINE,
+        SCORE_CONFIRMATIONS,
+        SCORE_INVALIDATIONS,
         CAPTAIN_CONFIRMATIONS,
     )
 
@@ -1072,6 +1091,43 @@ def _safe_sender_mention_name(
     return name if members == {sender_username} else ""
 
 
+def parse_quoted_void_target(raw_content: str) -> tuple[str, str] | None:
+    """Return ``(target_server_id, quoted_room)`` for an exact quoted “作废”.
+
+    Linux WeChat stores quoted replies as app-message XML (type 57), not as
+    ordinary text.  The target server ID is authoritative; quoted display text
+    is deliberately ignored so two identical score messages cannot be mixed up.
+    """
+    source = str(raw_content or "")
+    # Most rows are ordinary text, images or relay XML. Avoid building an XML
+    # tree for every captured message in a busy group.
+    if len(source) > 131072 or "<refermsg" not in source or "作废" not in source:
+        return None
+    xml_start = source.find("<?xml")
+    if xml_start < 0:
+        xml_start = source.find("<msg")
+    if xml_start < 0:
+        return None
+    try:
+        root = ET.fromstring(source[xml_start:])
+    except ET.ParseError:
+        return None
+    appmsg = root.find("./appmsg")
+    if appmsg is None or str(appmsg.findtext("type") or "").strip() != "57":
+        return None
+    title = unicodedata.normalize("NFKC", str(appmsg.findtext("title") or "")).strip()
+    if title != "作废":
+        return None
+    refermsg = appmsg.find("refermsg")
+    if refermsg is None:
+        return None
+    server_id = str(refermsg.findtext("svrid") or "").strip()
+    quoted_room = str(refermsg.findtext("fromusr") or "").strip()
+    if not re.fullmatch(r"[1-9]\d{5,24}", server_id):
+        return None
+    return server_id, quoted_room
+
+
 def read_new_events(
     connection: sqlite3.Connection,
     state: Mapping[str, Any],
@@ -1125,10 +1181,68 @@ def read_new_events(
     events: list[RealtimeEvent] = []
     for row in message_rows:
         room = str(row["room_username"])
-        if int(row["local_type"]) not in (1, 2):
-            continue
         original_content = str(row["content"] or "")
         original_raw_content = str(row["raw_content"] or "")
+        quoted_void = parse_quoted_void_target(original_raw_content)
+        if (
+            quoted_void is not None
+            and room in rooms
+            and not bool(row["is_self_sent"])
+            and (not quoted_void[1] or quoted_void[1] == room)
+        ):
+            target_server_id = quoted_void[0]
+            server_id_clause = (
+                " or server_id = ?" if "server_id" in message_columns else ""
+            )
+            parameters: tuple[Any, ...] = (
+                (room, target_server_id, target_server_id)
+                if server_id_clause else (room, target_server_id)
+            )
+            target = connection.execute(
+                f"""
+                select message_key, created_at, local_type, content, raw_content,
+                       {sender_columns}
+                from messages
+                where room_username = ?
+                  and (message_key = ?{server_id_clause})
+                order by rowid desc
+                limit 1
+                """ if server_id_clause else f"""
+                select message_key, created_at, local_type, content, raw_content,
+                       {sender_columns}
+                from messages
+                where room_username = ? and message_key = ?
+                limit 1
+                """,
+                parameters,
+            ).fetchone()
+            if target is not None:
+                target_raw = str(target["raw_content"] or "")
+                target_content = str(target["content"] or "")
+                target_text = unicodedata.normalize(
+                    "NFKC", f"{target_content}\n{target_raw}"
+                )
+                if (
+                    int(target["local_type"]) in (1, 2)
+                    and not bool(target["is_self_sent"])
+                    and MENTION_RE.search(target_text)
+                    and is_scoring_candidate_text(target_raw, target_content)
+                ):
+                    events.append(RealtimeEvent(
+                        "manual_void",
+                        room,
+                        str(target["message_key"]),
+                        int(target["created_at"]),
+                        content=str(row["message_key"]),
+                        sender_mention_name=_safe_sender_mention_name(
+                            connection, room, row, member_columns,
+                        ),
+                        sender_username=str(row["sender_username"] or ""),
+                        sender_room_nickname=str(row["sender_room_nickname"] or ""),
+                    ))
+            continue
+        if int(row["local_type"]) not in (1, 2):
+            continue
         content = unicodedata.normalize("NFKC", original_content)
         raw_content = unicodedata.normalize("NFKC", original_raw_content)
         # Administrative bodies are display text. Parse them from the exact
@@ -1547,7 +1661,7 @@ def _resume_from_collector_snapshot(
     settle_seconds: int,
 ) -> dict[str, int]:
     """Advance a recovered cursor while replaying score outcomes only."""
-    scoring = [event for event in events if event.kind in {"message", "recall"}]
+    scoring = [event for event in events if event.kind in {"message", "recall", "manual_void"}]
     enqueue_events(state, scoring, now=now, settle_seconds=settle_seconds)
     state["message_rowid"] = int(message_cursor)
     state["recall_rowid"] = int(recall_cursor)
@@ -1966,7 +2080,7 @@ def publish_day(
 def _event_anomalies(
     results: Sequence[Mapping[str, Any]], events: Sequence[RealtimeEvent], day: date
 ) -> list[dict[str, str]]:
-    if events and all(event.kind == "recall" for event in events):
+    if events and all(event.kind in {"recall", "manual_void"} for event in events):
         return []
     if events and all(event.kind == "config" for event in events):
         return []
@@ -2030,7 +2144,7 @@ def _event_anomalies(
         for rejected in result.get("rejected_messages") or []:
             key = str(rejected.get("message_key") or "").removeprefix("msg-")
             reason = str(rejected.get("reason") or "unknown")
-            if "recalled" in reason.casefold():
+            if reason.casefold().startswith("message_invalid:"):
                 continue
             if scan_all or (room, key) in message_events:
                 anomalies.append({
@@ -2718,7 +2832,7 @@ def _help_menu(*, privileged: bool, doubles: bool = False) -> str:
     rows.extend([
         "• @萌友小鹿机器人 帮助：查看本菜单",
         "",
-        "报分模板完整 @萌友小鹿机器人 后会自动登记；撤回报分会自动作废并重算。",
+        "报分模板完整 @萌友小鹿机器人 后会自动登记；撤回报分或引用报分回复“作废”会重新计算。",
     ])
     if privileged:
         rows.extend([
@@ -2729,6 +2843,9 @@ def _help_menu(*, privileged: bool, doubles: bool = False) -> str:
             "• @萌友小鹿机器人 随机池 [编号]：查看随机池目录或内容",
             "• @萌友小鹿机器人 更新随机池 [编号]：下一行起每行填写一条新文案",
             "• @萌友小鹿机器人 更新公告：下一行填写新的公告内容",
+            "• @萌友小鹿机器人 别名 [别名] [战网ID]：登记唯一别名；只填别名可查询",
+            "• @萌友小鹿机器人 展示别名 [页数]：每页查看 20 个",
+            "• @萌友小鹿机器人 删除别名 [别名]：删除对应别名",
             "• 自动接收待确认、重复车和队长未识别等异常及核查文件",
         ])
     return "\n".join(rows)
@@ -2963,6 +3080,112 @@ def _current_announcement(message_config: Mapping[str, Any]) -> str:
     if not content:
         raise ValueError("当前公告为空")
     return content
+
+
+def _alias_catalog(aliases: AliasTable) -> dict[str, tuple[str, str]]:
+    """Return normalized alias -> (display alias, BattleTag), rejecting conflicts."""
+    catalog: dict[str, tuple[str, str]] = {}
+    for row in aliases.rows:
+        for alias in (row.template_id, row.room_nickname_id):
+            display = str(alias or "").strip()
+            key = normalize_identifier(display)
+            if not key:
+                continue
+            previous = catalog.get(key)
+            if previous and normalize_identifier(previous[1]) != normalize_identifier(row.battle_id):
+                raise ValueError(
+                    f"别名“{display}”已同时对应 {previous[1]} 和 {row.battle_id}，请先修复冲突。"
+                )
+            catalog.setdefault(key, (display, row.battle_id))
+    return catalog
+
+
+def _exact_battle_id_input(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value or "").strip()
+    match = re.fullmatch(r"(.{1,64}?)\s*#\s*(\d{3,12})", normalized)
+    if not match or not match.group(1).strip():
+        return ""
+    return f"{match.group(1).strip()}#{match.group(2)}"
+
+
+def alias_command_response(
+    event: RealtimeEvent,
+    *,
+    aliases_path: Path = online_points.DEFAULT_ALIASES,
+) -> str:
+    aliases = load_aliases(aliases_path)
+    catalog = _alias_catalog(aliases)
+    argument = unicodedata.normalize("NFKC", event.content or "").strip()
+
+    if event.kind == "bot_alias_list":
+        if argument and not re.fullmatch(r"\d+", argument):
+            return "用法：@萌友小鹿机器人 展示别名 [页数]"
+        page = int(argument or "1")
+        entries = sorted(catalog.values(), key=lambda item: normalize_identifier(item[0]))
+        pages = max(1, math.ceil(len(entries) / 20))
+        if page < 1 or page > pages:
+            return f"页数超出范围：共 {pages} 页，每页 20 个。"
+        selected = entries[(page - 1) * 20:page * 20]
+        rows = [f"别名列表（第 {page}/{pages} 页，共 {len(entries)} 个）"]
+        rows.extend(f"{index}. {alias} → {battle_id}" for index, (alias, battle_id) in enumerate(
+            selected, start=(page - 1) * 20 + 1,
+        ))
+        if not selected:
+            rows.append("暂无别名记录。")
+        return "\n".join(rows)
+
+    if event.kind == "bot_alias_delete":
+        if not argument:
+            return "用法：@萌友小鹿机器人 删除别名 [别名]"
+        key = normalize_identifier(argument)
+        existing = catalog.get(key)
+        if not existing:
+            return f"没有找到别名“{argument}”。"
+        rows: list[AliasRow] = []
+        for row in aliases.rows:
+            template_id = "" if normalize_identifier(row.template_id) == key else row.template_id
+            room_nickname_id = (
+                "" if normalize_identifier(row.room_nickname_id) == key else row.room_nickname_id
+            )
+            if template_id or room_nickname_id:
+                rows.append(AliasRow(template_id, room_nickname_id, row.battle_id))
+        write_aliases(aliases_path, AliasTable(tuple(rows)))
+        return f"已删除别名“{existing[0]}”（原对应 {existing[1]}）。"
+
+    if event.kind != "bot_alias":
+        raise ValueError(f"不支持的别名命令：{event.kind}")
+    if not argument:
+        return (
+            "用法：\n"
+            "@萌友小鹿机器人 别名 [别名] [战网ID#数字]\n"
+            "@萌友小鹿机器人 别名 [别名]"
+        )
+
+    registration = re.fullmatch(r"(.+?)\s+(\S+\s*[#＃]\s*\d+)\s*", argument)
+    if registration:
+        alias = registration.group(1).strip()
+        battle_id = _exact_battle_id_input(registration.group(2))
+        if not alias or len(alias) > 80 or not battle_id:
+            return "战网ID须为完整的“名字#数字”，别名不能为空。"
+        key = normalize_identifier(alias)
+        existing = catalog.get(key)
+        if existing:
+            if normalize_identifier(existing[1]) == normalize_identifier(battle_id):
+                return f"别名“{existing[0]}”已对应 {existing[1]}，无需重复登记。"
+            return (
+                f"登记被拒绝：别名“{existing[0]}”已对应 {existing[1]}，"
+                f"不能再对应 {battle_id}。"
+            )
+        write_aliases(
+            aliases_path,
+            AliasTable((*aliases.rows, AliasRow(alias, "", battle_id))),
+        )
+        return f"别名已登记：{alias} → {battle_id}。"
+
+    existing = catalog.get(normalize_identifier(argument))
+    if not existing:
+        return f"没有找到别名“{argument}”。"
+    return f"别名“{existing[0]}”对应：{existing[1]}"
 
 
 def build_bot_response(
@@ -3269,25 +3492,44 @@ async def handle_bot_query(
     call: Any = mcp_call,
     response_override: str = "",
     publish_interval_seconds: int = DEFAULT_PUBLISH_INTERVAL_SECONDS,
+    aliases_path: Path = online_points.DEFAULT_ALIASES,
 ) -> str:
     text = str(response_override or "").strip()
     template = ""
     if not text:
-        connection = connect_database(database)
-        try:
-            if event.kind in BOT_CAR_EVENT_KINDS:
-                text, template = _build_car_command_messages(event, state, connection)
+        if event.kind in {"bot_alias", "bot_alias_list", "bot_alias_delete"}:
+            if event.room_username != command_room_username:
+                text = "别名管理仅在0群开放。"
             else:
-                text = build_bot_response(
-                    event,
-                    state,
-                    connection,
-                    command_room_username=command_room_username,
-                    online_config=online_config,
-                    publish_interval_seconds=publish_interval_seconds,
-                )
-        finally:
-            connection.close()
+                try:
+                    if event.kind in {"bot_alias", "bot_alias_delete"}:
+                        with publishing_lock():
+                            text = alias_command_response(event, aliases_path=aliases_path)
+                    else:
+                        text = alias_command_response(event, aliases_path=aliases_path)
+                except RuntimeError as error:
+                    text = f"别名表正在被统计任务使用，请稍后重试。（{error}）"
+                except ValueError as error:
+                    text = str(error)
+        else:
+            connection = connect_database(database)
+            try:
+                if event.kind in BOT_CAR_EVENT_KINDS:
+                    text, template = _build_car_command_messages(
+                        event, state, connection, aliases_path=aliases_path,
+                    )
+                else:
+                    text = build_bot_response(
+                        event,
+                        state,
+                        connection,
+                        command_room_username=command_room_username,
+                        aliases_path=aliases_path,
+                        online_config=online_config,
+                        publish_interval_seconds=publish_interval_seconds,
+                    )
+            finally:
+                connection.close()
     if template:
         intro_status = await _send_text_attempt(
             event.room_username,
@@ -3958,6 +4200,91 @@ async def handle_random_pool_update(
         call=call,
         at_user_name=event.sender_mention_name,
     )
+
+
+SCORE_INVALIDATION_COLUMNS = ("群ID", "消息ID", "作废", "作废时间", "操作消息ID")
+
+
+def record_score_invalidation(
+    room_username: str,
+    message_key: str,
+    command_message_key: str,
+    *,
+    path: Path = SCORE_INVALIDATIONS,
+) -> bool:
+    """Persist one exact invalidation; return ``False`` when already present."""
+    room_username = room_username.strip()
+    message_key = message_key.strip().removeprefix("msg-")
+    command_message_key = command_message_key.strip().removeprefix("msg-")
+    if not room_username or not message_key:
+        raise ValueError("作废记录缺少群ID或消息ID")
+    rows: list[dict[str, str]] = []
+    if path.is_file():
+        reader = csv.DictReader(io.StringIO(read_csv_text(path)))
+        if not {"群ID", "消息ID", "作废"}.issubset(reader.fieldnames or []):
+            raise ValueError("报分消息作废表必须包含 群ID、消息ID、作废")
+        for source in reader:
+            rows.append({column: str(source.get(column) or "") for column in SCORE_INVALIDATION_COLUMNS})
+    existing = {
+        (str(row["群ID"]).strip(), str(row["消息ID"]).strip().removeprefix("msg-"))
+        for row in rows
+        if str(row["作废"]).strip().casefold() in {"是", "作废", "确认", "true", "1"}
+    }
+    if (room_username, message_key) in existing:
+        return False
+    rows.append({
+        "群ID": room_username,
+        "消息ID": f"msg-{message_key}",
+        "作废": "是",
+        "作废时间": datetime.now(online_points.TIMEZONE).isoformat(timespec="seconds"),
+        "操作消息ID": f"msg-{command_message_key}" if command_message_key else "",
+    })
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=SCORE_INVALIDATION_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+    temporary.replace(path)
+    return True
+
+
+async def handle_manual_void(
+    event: RealtimeEvent,
+    state: dict[str, Any],
+    state_path: Path,
+    *,
+    database: Path,
+    invalidations_path: Path = SCORE_INVALIDATIONS,
+    call: Any = mcp_call,
+    send_ack: bool = True,
+) -> RealtimeEvent:
+    created = record_score_invalidation(
+        event.room_username,
+        event.message_key,
+        event.content,
+        path=invalidations_path,
+    )
+    day = event.day
+    text = (
+        f"已作废引用的积分消息 msg-{event.message_key}，"
+        f"将重新计算 {day} 的积分。"
+        if created else
+        f"该积分消息 msg-{event.message_key} 此前已作废，"
+        f"将再次核对 {day} 的积分。"
+    )
+    if send_ack:
+        await _send_text_attempt(
+            event.room_username,
+            text,
+            _feedback_key("manual-void", event),
+            state,
+            state_path,
+            database=database,
+            call=call,
+            at_user_name=event.sender_mention_name,
+        )
+    return event
 
 
 def _recall_template_key(event: RealtimeEvent, state: Mapping[str, Any]) -> str:
@@ -5311,6 +5638,14 @@ def serve(
         )
     finally:
         connection.close()
+    # Administrative score invalidations are durable score corrections, not
+    # time-sensitive chat commands. Replay them before advancing the recovered
+    # cursor so a service outage cannot resurrect a voided score.
+    for event in recovery_events:
+        if event.kind == "manual_void":
+            record_score_invalidation(
+                event.room_username, event.message_key, event.content,
+            )
     recovery = _resume_from_collector_snapshot(
         state,
         recovery_events,
@@ -5411,6 +5746,31 @@ def serve(
             )
         finally:
             connection.close()
+        manual_void_events = [event for event in events if event.kind == "manual_void"]
+        manual_void_failed = False
+        for void_event in manual_void_events:
+            try:
+                asyncio.run(handle_manual_void(
+                    void_event,
+                    state,
+                    state_path,
+                    database=database,
+                    send_ack=bool(realtime["send_ack"]),
+                ))
+                print(
+                    f"引用报分已作废：{void_event.room_username} / "
+                    f"msg-{void_event.message_key}", flush=True,
+                )
+            except Exception as error:
+                manual_void_failed = True
+                print(
+                    f"引用报分作废失败，将重试："
+                    f"{void_event.room_username} / msg-{void_event.message_key} / "
+                    f"{type(error).__name__}", flush=True,
+                )
+        if manual_void_failed:
+            collector_wakeup.wait(max(1.0, float(realtime["poll_seconds"])))
+            continue
         cursor_changed = (
             message_cursor != int(state["message_rowid"])
             or recall_cursor != int(state["recall_rowid"])
@@ -5449,7 +5809,9 @@ def serve(
             event for event in events if event.kind == "update_random_pool"
         ]
         query_events = [event for event in events if event.kind in BOT_QUERY_EVENT_KINDS]
-        scoring_events = [event for event in events if event.kind in {"message", "recall"}]
+        scoring_events = [
+            event for event in events if event.kind in {"message", "recall", "manual_void"}
+        ]
         for command_event in command_events:
             try:
                 message_config = asyncio.run(handle_pinned_update(
@@ -5513,7 +5875,7 @@ def serve(
             if bool(realtime["send_ack"]):
                 try:
                     asyncio.run(send_immediate_feedback(
-                        scoring_events,
+                        [event for event in scoring_events if event.kind != "manual_void"],
                         message_config,
                         room_rows,
                         settings["notifications"],
