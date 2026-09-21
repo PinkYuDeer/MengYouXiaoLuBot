@@ -1183,7 +1183,13 @@ def read_new_events(
         room = str(row["room_username"])
         original_content = str(row["content"] or "")
         original_raw_content = str(row["raw_content"] or "")
-        quoted_void = parse_quoted_void_target(original_raw_content)
+        # A pasted XML fragment in an ordinary text message is not a WeChat
+        # quote and must never gain permission to invalidate another message.
+        quoted_void = (
+            parse_quoted_void_target(original_raw_content)
+            if int(row["local_type"]) not in (1, 2)
+            else None
+        )
         if (
             quoted_void is not None
             and room in rooms

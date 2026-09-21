@@ -147,6 +147,14 @@ class BotCommandParserTests(unittest.TestCase):
         self.assertEqual(events[1].created_at, EVENT_TIME)
         self.assertEqual(events[1].content, "reply")
         self.assertEqual(cursor, 2)
+        connection.execute(
+            "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (ROOM, "pasted-xml", "111111111", EVENT_TIME + 400, 1,
+             "作废", quoted, "wxid-b", "乙#1234", 1, 0),
+        )
+        state = _new_state(message_rowid=cursor)
+        later, _, _ = read_new_events(connection, state, [ROOM])
+        self.assertEqual(later, [])
         connection.close()
 
     def test_realtime_season_switches_at_beijing_midnight(self) -> None:
