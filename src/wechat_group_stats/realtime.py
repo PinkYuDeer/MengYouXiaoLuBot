@@ -4279,7 +4279,7 @@ async def send_completion_feedback(
     previous_leaderboards: Mapping[str, Mapping[str, Mapping[str, Any]]],
     current_leaderboards: Mapping[str, Mapping[str, Mapping[str, Any]]],
     prior_outcomes: Mapping[str, Mapping[str, Any]] | None = None,
-    cloud_deferred: bool = False,
+    cloud_deferred_until: int = 0,
     call: Any = mcp_call,
     database: Path | None = None,
 ) -> None:
@@ -4342,12 +4342,20 @@ async def send_completion_feedback(
         else:
             event_previous_leaderboards = previous_leaderboards
             event_current_leaderboards = current_leaderboards
-        if cloud_deferred:
-            text = (
+        if cloud_deferred_until > 0:
+            deferred_text = (
                 "撤回后的积分和队长统计已完成本地重算；"
-                "在线文档将在金山配额恢复后自动同步。"
+                "在线文档尚未同步。"
                 if event.kind == "recall"
-                else "本车已完成本地登记；在线文档将在金山配额恢复后自动同步。"
+                else "本车已完成本地登记；在线文档尚未同步。"
+            )
+            deferred_at = datetime.fromtimestamp(
+                cloud_deferred_until,
+                online_points.TIMEZONE,
+            )
+            text = (
+                f"{deferred_text}\n"
+                f"预计上传云文档：{deferred_at:%m-%d %H:%M} 后。"
             )
         else:
             text = (
@@ -5065,7 +5073,7 @@ def _finalize_phase(
                 previous_leaderboards=previous_leaderboards,
                 current_leaderboards=merged_leaderboards,
                 prior_outcomes=prior_outcomes,
-                cloud_deferred=artifacts.cloud_deferred_until > 0,
+                cloud_deferred_until=artifacts.cloud_deferred_until,
                 database=database,
             ))
         except Exception as error:

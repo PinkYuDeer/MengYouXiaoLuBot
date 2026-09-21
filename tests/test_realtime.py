@@ -1547,13 +1547,16 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
                 current_leaderboards={"S4": {"玩家#5678": {
                     "points": 8, "games": 1, "average_points": 8, "average_games": 1,
                 }}},
-                cloud_deferred=True,
+                cloud_deferred_until=int(datetime(
+                    2026, 9, 22, 8, 0, 5, tzinfo=ZoneInfo("Asia/Shanghai"),
+                ).timestamp()),
                 call=call,
             )
 
         self.assertEqual(len(sent), 1)
         self.assertIn("本车已完成本地登记", sent[0]["message"])
-        self.assertIn("配额恢复后自动同步", sent[0]["message"])
+        self.assertIn("在线文档尚未同步", sent[0]["message"])
+        self.assertIn("预计上传云文档：09-22 08:00 后", sent[0]["message"])
         self.assertNotIn("上传完成", sent[0]["message"])
 
     async def test_insider_score_skips_received_and_keeps_only_compact_completion(self) -> None:
