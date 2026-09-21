@@ -2453,27 +2453,34 @@ def run(
     cloud_matrices: dict[str, list[list[Any]]] = {}
     if args.local_only:
         print("[1/5] 同步在线已发布日期并使用本地工作簿（LocalOnly）...", flush=True)
-        try:
-            client = KdocsClient()
-            baseline_info = client.file_info(url)
-            baseline_digest = _cloud_digest((baseline_info.get("hash") or {}).get("sum"))
-            if _cloud_baseline_is_current(
-                output_path, url, baseline_digest, state=persistent_state,
-            ):
-                print("  在线基准未变化，复用本地完整工作簿。", flush=True)
-            else:
-                cloud_matrices = _cloud_daily_matrices(
-                    client, url, seasons, exclude_day=target_day
+        if args.local_authoritative:
+            # Realtime keeps a verified persistent workbook. During a cloud
+            # quota cooldown, LocalOnly must be genuinely offline: even one
+            # harmless file-info request would keep hammering the exhausted
+            # daily bucket and delay recovery.
+            print("  实时模式：沿用本地完整快照，不调用金山接口。", flush=True)
+        else:
+            try:
+                client = KdocsClient()
+                baseline_info = client.file_info(url)
+                baseline_digest = _cloud_digest((baseline_info.get("hash") or {}).get("sum"))
+                if _cloud_baseline_is_current(
+                    output_path, url, baseline_digest, state=persistent_state,
+                ):
+                    print("  在线基准未变化，复用本地完整工作簿。", flush=True)
+                else:
+                    cloud_matrices = _cloud_daily_matrices(
+                        client, url, seasons, exclude_day=target_day
+                    )
+            except KdocsError:
+                if args.require_cloud_baseline:
+                    workbook.close()
+                    raise
+                client = None
+                print(
+                    "  警告：无法读取在线基准；本次不会上传，较新日期可能只存在于在线文档。",
+                    flush=True,
                 )
-        except KdocsError:
-            if args.require_cloud_baseline:
-                workbook.close()
-                raise
-            client = None
-            print(
-                "  警告：无法读取在线基准；本次不会上传，较新日期可能只存在于在线文档。",
-                flush=True,
-            )
     else:
         print("[1/5] 校验在线目标和替换权限...", flush=True)
         client = KdocsClient()

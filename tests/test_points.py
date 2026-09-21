@@ -1334,7 +1334,7 @@ class PointAnalysisTest(unittest.TestCase):
         self.assertEqual(participants[-1]["match_method"], "cross_room_id_exact")
         self.assertTrue(participants[-1]["is_confirmed"])
 
-    def test_multiple_x_entries_are_ignored_while_known_players_are_scored(self):
+    def test_multiple_x_entries_keep_known_scores_but_car_stays_pending(self):
         names = [item.room_nickname.split("#", 1)[0] for item in MEMBERS[:6]] + ["X", "x"]
         rank_names = "一二三四五六七八"
         score = "任意标题\n" + "\n".join(
@@ -1353,22 +1353,83 @@ class PointAnalysisTest(unittest.TestCase):
             timezone=ZoneInfo("Asia/Shanghai"),
         )
 
-        self.assertEqual(result["valid_message_count"], 1)
-        self.assertEqual(result["pending_message_count"], 0)
+        self.assertEqual(result["valid_message_count"], 0)
+        self.assertEqual(result["pending_message_count"], 1)
         self.assertEqual(len(result["points_table"]["rows"]), 6)
         self.assertEqual(result["total_points"], 33)
         placeholders = [
             item
-            for item in result["valid_messages"][0]["participants"]
+            for item in result["pending_messages"][0]["participants"]
             if item["is_unknown_placeholder"]
         ]
         self.assertEqual(len(placeholders), 2)
         self.assertTrue(all(not item["member_username"] for item in placeholders))
         self.assertEqual(result["pending_matches"], [])
-        self.assertEqual(
-            result["car_table"][0]["scoring_status"],
-            "已记分（X名次作废）",
+        self.assertEqual(result["car_table"][0]["pending_ids"], ["第7名（X）", "第8名（X）"])
+        self.assertTrue(result["car_table"][0]["scoring_status"].startswith("待确认："))
+
+    def test_one_resolved_player_scores_while_other_ids_wait_for_confirmation(self):
+        names = [MEMBERS[0].room_nickname, *[f"未知玩家{index}" for index in range(2, 9)]]
+        score = "冲分活动\n" + "\n".join(
+            f"第{rank}名：{name}" for rank, name in zip("一二三四五六七八", names)
+        ) + "\n@萌友小鹿机器人"
+        self.connection.execute(
+            "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (ROOM, "one-known", "sender", "统计员", 1000, 1, score, score, 1, 1, ""),
         )
+
+        result = analyze_points(
+            self.connection, ROOM, 0, 2000, timezone=ZoneInfo("Asia/Shanghai")
+        )
+
+        self.assertEqual(result["rejected_message_count"], 0)
+        self.assertEqual(result["pending_message_count"], 1)
+        self.assertEqual(result["total_points"], 8)
+        self.assertEqual(len(result["points_table"]["rows"]), 1)
+        self.assertEqual(result["points_table"]["rows"][0]["群昵称"], MEMBERS[0].battle_id)
+        self.assertEqual(len(result["car_table"][0]["pending_ids"]), 7)
+
+    def test_exact_four_player_relay_makes_four_x_rank_push_car_complete(self):
+        selected = [MEMBERS[index] for index in (0, 1, 4, 6)]
+        relay = "#接龙\n冲分活动\n" + "\n".join(
+            f"{index}. {item.room_nickname}"
+            for index, item in enumerate(selected, start=1)
+        )
+        placements = [
+            selected[0].room_nickname,
+            selected[1].room_nickname,
+            "×",
+            "×",
+            selected[2].room_nickname,
+            "×",
+            selected[3].room_nickname,
+            "×",
+        ]
+        score = "新无印203\n" + "\n".join(
+            f"第{rank}名：{name}" for rank, name in zip("一二三四五六七八", placements)
+        ) + "\n@萌友小鹿机器人"
+        self.connection.executemany(
+            "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (ROOM, "relay-four", selected[0].username, selected[0].room_nickname,
+                 900, 1, relay, relay, 1, 1, ""),
+                (ROOM, "score-four", selected[0].username, selected[0].room_nickname,
+                 1000, 2, score, score, 1, 1, ""),
+            ],
+        )
+
+        result = analyze_points(
+            self.connection, ROOM, 0, 2000, timezone=ZoneInfo("Asia/Shanghai")
+        )
+
+        self.assertEqual(result["valid_message_count"], 1)
+        self.assertEqual(result["pending_message_count"], 0)
+        self.assertEqual(result["total_points"], 21)
+        self.assertEqual(len(result["points_table"]["rows"]), 4)
+        self.assertEqual(result["car_table"][0]["pending_ids"], [])
+        self.assertEqual(result["car_table"][0]["scoring_status"], "已记分（4人冲分车）")
+        self.assertEqual(result["car_table"][0]["relay_messages"][0]["message_key"], "relay-four")
+        self.assertEqual(result["car_table"][0]["time"], "08:15:00")
 
     def test_fill_sender_context_improves_non_exact_match_and_all_messages_are_kept(self):
         partial = (
@@ -1712,15 +1773,14 @@ class PointAnalysisTest(unittest.TestCase):
                     (ROOM, "blank", "wxid_1", "新无印#5001", 1000, 1, final, final, 1, 1, ""),
                 )
                 result = analyze_points(self.connection, ROOM, 0, 2000, timezone=ZoneInfo("Asia/Shanghai"))
-                self.assertEqual(result["valid_message_count"], 1)
+                self.assertEqual(result["valid_message_count"], 0)
+                self.assertEqual(result["pending_message_count"], 1)
                 self.assertEqual(result["rejected_message_count"], 0)
-                blank_entry = result["valid_messages"][0]["participants"][0]
+                blank_entry = result["pending_messages"][0]["participants"][0]
                 self.assertEqual(blank_entry["input_id"], "x")
                 self.assertTrue(blank_entry["is_unknown_placeholder"])
-                self.assertEqual(
-                    result["car_table"][0]["scoring_status"],
-                    "已记分（X名次作废）",
-                )
+                self.assertEqual(result["car_table"][0]["pending_ids"], ["第1名（X）"])
+                self.assertTrue(result["car_table"][0]["scoring_status"].startswith("待确认："))
 
     def test_single_x_then_complete_correction_counts_once_and_confirms_x(self):
         names = [item.room_nickname.split("#", 1)[0] for item in MEMBERS]

@@ -106,7 +106,8 @@ UPDATE_RANDOM_POOL_RE = re.compile(
 )
 BOT_COMMAND_TOKEN_PATTERN = (
     r"查[询詢][积積]分|查[询詢][场場]次|查[询詢][车車]夫|查[询詢]成[员員]|"
-    r"[随隨][机機][发發][车車]|[随隨][机機]8|[发發][个個][车車]|出[发發][咯囉]|[发發][车車][咯囉]|[发發][车車]|"
+    r"[随隨][机機][发發][车車]|[随隨][机機]8|[发發][个個][车車]|"
+    r"出[发發](?:[咯囉啦])?|[发發][车車][咯囉]|[发發][车車]|"
     r"[开開]一[车車]|[车車][来來]|[帮幫]助|查[询詢]|[夸誇]我|[夸誇][夸誇]|哄我|[骂罵]我|"
     r"公告|[随隨]机池"
 )
@@ -144,9 +145,11 @@ BOT_COMMAND_KINDS = {
     "发个车": "bot_car_invite",
     "开一车": "bot_car_invite",
     "车来": "bot_car_invite",
+    "发车": "bot_car_invite",
     "出发咯": "bot_car_depart",
+    "出发": "bot_car_depart",
+    "出发啦": "bot_car_depart",
     "发车咯": "bot_car_depart",
-    "发车": "bot_car_depart",
     # The collector plugin owns this command.  Keeping it in the parser also
     # prevents its @ mention from becoming a score report in the realtime loop.
     "查询成员": "collector_member_query",
@@ -418,6 +421,7 @@ class PublishArtifacts:
     leaderboards: Mapping[str, Any]
     snapshot_path: Path
     snapshot: Mapping[str, Any]
+    cloud_deferred_until: int = 0
 
 
 def _mirror_check_key(database: Path, room_usernames: Sequence[str]) -> tuple[str, tuple[str, ...]]:
@@ -534,6 +538,11 @@ def _new_state(message_rowid: int = 0, recall_rowid: int = 0) -> dict[str, Any]:
         # from being enqueued again after a service restart.
         "season_cutovers": {},
         "input_digest": "",
+        # A KDocs daily-quota response includes its next recovery time. While
+        # this timestamp is in the future, realtime builds locally and keeps
+        # just one coalesced upload request per affected day.
+        "kdocs_retry_at": 0,
+        "kdocs_pending_days": {},
         # Events remain in pending while a worker runs. This marker makes an
         # interrupted upload recoverable without silently dropping them.
         "inflight": None,
@@ -757,7 +766,26 @@ def load_state(path: Path) -> dict[str, Any]:
     state.setdefault("input_digest", "")
     if not isinstance(state["input_digest"], str):
         raise RuntimeError("实时状态字段损坏：input_digest")
-    changed = scheduled_announcements_missing or season_cutovers_missing
+    retry_missing = "kdocs_retry_at" not in state
+    pending_days_missing = "kdocs_pending_days" not in state
+    state.setdefault("kdocs_retry_at", 0)
+    state.setdefault("kdocs_pending_days", {})
+    if type(state["kdocs_retry_at"]) is not int or state["kdocs_retry_at"] < 0:
+        raise RuntimeError("实时状态字段损坏：kdocs_retry_at")
+    if not isinstance(state["kdocs_pending_days"], dict) or any(
+        not isinstance(day, str)
+        or re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) is None
+        or type(retry_at) is not int
+        or retry_at < 0
+        for day, retry_at in state["kdocs_pending_days"].items()
+    ):
+        raise RuntimeError("实时状态字段损坏：kdocs_pending_days")
+    changed = (
+        retry_missing
+        or pending_days_missing
+        or scheduled_announcements_missing
+        or season_cutovers_missing
+    )
     if version == 1:
         state["pending"] = _migrate_pending_v1(state["pending"])
         state["schema_version"] = STATE_SCHEMA_VERSION
@@ -1396,6 +1424,53 @@ def enqueue_events(
             _merge_batch_events(batch, [asdict(event)])
 
 
+KDOCS_DAILY_QUOTA_RE = re.compile(
+    r"今日调用次数已达上限.*?(?P<reset>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s*恢复"
+)
+
+
+def _kdocs_quota_retry_at(error: BaseException) -> int:
+    """Return the advertised KDocs recovery instant for daily quota errors."""
+    if not isinstance(error, online_points.KdocsError):
+        return 0
+    match = KDOCS_DAILY_QUOTA_RE.search(str(error))
+    if match is None:
+        return 0
+    try:
+        reset = datetime.strptime(match.group("reset"), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return 0
+    # The gateway prints China-local wall time. A small margin prevents a
+    # boundary request from racing its quota-counter reset.
+    return int(reset.replace(tzinfo=online_points.TIMEZONE).timestamp()) + 5
+
+
+def _queue_due_cloud_uploads(
+    state: dict[str, Any], *, now: int, settle_seconds: int
+) -> tuple[str, ...]:
+    """Turn deferred cloud days into ordinary config-only publish batches."""
+    queued: list[str] = []
+    pending_days = state["kdocs_pending_days"]
+    pending = state["pending"]
+    for day, retry_at in sorted(pending_days.items()):
+        if int(retry_at) > now or any(
+            str(batch.get("day") or "") == day for batch in pending.values()
+        ):
+            continue
+        midday = datetime.strptime(day, "%Y-%m-%d").replace(
+            hour=12,
+            tzinfo=online_points.TIMEZONE,
+        )
+        enqueue_events(
+            state,
+            [RealtimeEvent("config", "", f"kdocs-upload:{day}", int(midday.timestamp()))],
+            now=now,
+            settle_seconds=settle_seconds,
+        )
+        queued.append(day)
+    return tuple(queued)
+
+
 def _collector_backfill_complete(database: Path) -> bool:
     """Return whether this collector process finished its database catch-up.
 
@@ -1741,6 +1816,7 @@ def publish_day(
     realtime_url: str,
     realtime_output: Path,
     profiles: Sequence[str] = ("single",),
+    local_only: bool = False,
 ) -> tuple[
     dict[str, Any],
     dict[str, Any],
@@ -1794,6 +1870,8 @@ def publish_day(
     ]
     if trust:
         arguments.append("--trust")
+    if local_only:
+        arguments.append("--local-only")
     published_profiles: dict[str, Mapping[str, Any]] = {}
     if "single" in profiles:
         result = online_points.run(
@@ -1811,6 +1889,8 @@ def publish_day(
         ]
         if trust:
             doubles_arguments.append("--trust")
+        if local_only:
+            doubles_arguments.append("--local-only")
         doubles_result = doubles_points.run(
             doubles_points.parser().parse_args(doubles_arguments),
             day_result_callback=capture,
@@ -1843,6 +1923,8 @@ def publish_day(
         ]
         if trust:
             captain_arguments.append("--trust")
+        if local_only:
+            captain_arguments.append("--local-only")
         # The captain workbook aggregates both formats.  A mode-specific
         # realtime event only captured one side of the board, so reuse the
         # snapshot only when every configured scoring mode was published in
@@ -4108,6 +4190,7 @@ async def send_completion_feedback(
     previous_leaderboards: Mapping[str, Mapping[str, Mapping[str, Any]]],
     current_leaderboards: Mapping[str, Mapping[str, Mapping[str, Any]]],
     prior_outcomes: Mapping[str, Mapping[str, Any]] | None = None,
+    cloud_deferred: bool = False,
     call: Any = mcp_call,
     database: Path | None = None,
 ) -> None:
@@ -4170,16 +4253,24 @@ async def send_completion_feedback(
         else:
             event_previous_leaderboards = previous_leaderboards
             event_current_leaderboards = current_leaderboards
-        text = (
-            "撤回后的积分和队长统计已经重新计算完成。"
-            if event.kind == "recall"
-            else _nonrepeating_pool_choice(
-                _random_pool("18", message_config["completed_pool"]),
-                f"completed\0{event.room_username}\0{event.message_key}",
-                state,
-                "completed_pool",
+        if cloud_deferred:
+            text = (
+                "撤回后的积分和队长统计已完成本地重算；"
+                "在线文档将在金山配额恢复后自动同步。"
+                if event.kind == "recall"
+                else "本车已完成本地登记；在线文档将在金山配额恢复后自动同步。"
             )
-        )
+        else:
+            text = (
+                "撤回后的积分和队长统计已经重新计算完成。"
+                if event.kind == "recall"
+                else _nonrepeating_pool_choice(
+                    _random_pool("18", message_config["completed_pool"]),
+                    f"completed\0{event.room_username}\0{event.message_key}",
+                    state,
+                    "completed_pool",
+                )
+            )
         compact_text = completion_message(
             event,
             text,
@@ -4693,6 +4784,8 @@ def _publish_phase(
     trust: bool,
     online_config: Path,
     database: Path,
+    local_only: bool = False,
+    cloud_deferred_until: int = 0,
 ) -> PublishArtifacts:
     """Do the expensive, single-worker publication without touching state."""
     realtime_url, realtime_output = realtime_target(online_config)
@@ -4750,6 +4843,40 @@ def _publish_phase(
                 print("实时采集镜像全量核对通过。", flush=True)
             else:
                 print("实时采集心跳核对通过（全量镜像核对仍在有效期内）。", flush=True)
+            try:
+                publish_result = publish_day(
+                    day,
+                    trust=trust,
+                    online_config=online_config,
+                    database=database,
+                    realtime_url=realtime_url,
+                    realtime_output=realtime_output,
+                    profiles=profiles,
+                    local_only=local_only,
+                )
+            except online_points.KdocsError as error:
+                retry_at = _kdocs_quota_retry_at(error)
+                if local_only or not retry_at:
+                    raise
+                cloud_deferred_until = retry_at
+                reset_label = datetime.fromtimestamp(
+                    retry_at, online_points.TIMEZONE,
+                ).strftime("%Y-%m-%d %H:%M:%S")
+                print(
+                    f"金山接口日配额已满；云端上传熔断至 {reset_label}，"
+                    "本轮改为本地重算。",
+                    flush=True,
+                )
+                publish_result = publish_day(
+                    day,
+                    trust=trust,
+                    online_config=online_config,
+                    database=database,
+                    realtime_url=realtime_url,
+                    realtime_output=realtime_output,
+                    profiles=profiles,
+                    local_only=True,
+                )
             (
                 published,
                 captain_published,
@@ -4757,15 +4884,7 @@ def _publish_phase(
                 leaderboards,
                 snapshot_path,
                 snapshot,
-            ) = publish_day(
-                day,
-                trust=trust,
-                online_config=online_config,
-                database=database,
-                realtime_url=realtime_url,
-                realtime_output=realtime_output,
-                profiles=profiles,
-            )
+            ) = publish_result
     except RuntimeError as error:
         if str(error) == "已有统计/发布正在运行，本次不并发执行":
             raise PublishBusy(str(error)) from error
@@ -4778,6 +4897,7 @@ def _publish_phase(
         leaderboards=leaderboards,
         snapshot_path=snapshot_path,
         snapshot=snapshot,
+        cloud_deferred_until=cloud_deferred_until,
     )
 
 
@@ -4826,6 +4946,18 @@ def _finalize_phase(
         "recall_rowid": int(snapshot["input_watermark"]["recall_rowid"]),
         "created_at": str(snapshot["created_at"]),
     }
+    pending_cloud_days = state["kdocs_pending_days"]
+    if artifacts.cloud_deferred_until > 0:
+        pending_cloud_days[day] = max(
+            int(pending_cloud_days.get(day) or 0),
+            artifacts.cloud_deferred_until,
+        )
+    else:
+        pending_cloud_days.pop(day, None)
+    state["kdocs_retry_at"] = max(
+        (int(value) for value in pending_cloud_days.values()),
+        default=0,
+    )
     if len(state["day_snapshots"]) > 120:
         state["day_snapshots"] = dict(sorted(
             state["day_snapshots"].items(), reverse=True
@@ -4844,6 +4976,7 @@ def _finalize_phase(
                 previous_leaderboards=previous_leaderboards,
                 current_leaderboards=merged_leaderboards,
                 prior_outcomes=prior_outcomes,
+                cloud_deferred=artifacts.cloud_deferred_until > 0,
                 database=database,
             ))
         except Exception as error:
@@ -5108,6 +5241,18 @@ def serve(
                 f"检测到 {cutover} 赛季零点切换，已安排排行榜换季。",
                 flush=True,
             )
+        queued_cloud_days = _queue_due_cloud_uploads(
+            state,
+            now=now,
+            settle_seconds=int(realtime["settle_seconds"]),
+        )
+        if queued_cloud_days:
+            write_json(state_path, state)
+            print(
+                "金山配额已恢复，已安排合并补传："
+                + "、".join(queued_cloud_days),
+                flush=True,
+            )
         current_message_digest = _file_sha256(online_config)
         if current_message_digest != message_config_digest:
             message_config = load_realtime_messages(online_config)
@@ -5354,7 +5499,18 @@ def serve(
                 observed_input_digest = str(
                     state.get("input_digest") or observed_input_digest
                 )
-                print(f"实时重算完成：{request.day}", flush=True)
+                if artifacts.cloud_deferred_until > 0:
+                    reset_label = datetime.fromtimestamp(
+                        artifacts.cloud_deferred_until,
+                        online_points.TIMEZONE,
+                    ).strftime("%Y-%m-%d %H:%M:%S")
+                    print(
+                        f"实时本地重算完成：{request.day}；"
+                        f"云端已合并排队，将于 {reset_label} 后补传。",
+                        flush=True,
+                    )
+                else:
+                    print(f"实时重算及云端同步完成：{request.day}", flush=True)
             finally:
                 publish_future = None
                 publish_request = None
@@ -5378,6 +5534,8 @@ def serve(
                 flush=True,
             )
             try:
+                quota_retry_at = int(state.get("kdocs_retry_at") or 0)
+                cloud_deferred_until = quota_retry_at if quota_retry_at > now else 0
                 publish_future = publish_executor.submit(
                     _publish_phase,
                     request.day,
@@ -5385,6 +5543,8 @@ def serve(
                     trust=bool(realtime["trust"]),
                     online_config=online_config,
                     database=database,
+                    local_only=cloud_deferred_until > 0,
+                    cloud_deferred_until=cloud_deferred_until,
                 )
             except Exception as error:
                 _retry_request_events(
@@ -5451,6 +5611,18 @@ def main() -> None:
             print(f"实时文档：{url or '未建立'}")
             print(f"本地文件：{output}")
             print(f"待处理日期：{'、'.join(sorted(state['pending'])) or '无'}")
+            retry_at = int(state.get("kdocs_retry_at") or 0)
+            if retry_at:
+                retry_label = datetime.fromtimestamp(
+                    retry_at, online_points.TIMEZONE,
+                ).strftime("%Y-%m-%d %H:%M:%S")
+                print(
+                    "金山云端补传："
+                    f"{retry_label} 后 / "
+                    f"{'、'.join(sorted(state.get('kdocs_pending_days', {}))) or '无'}"
+                )
+            else:
+                print("金山云端补传：无")
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except Exception as error:

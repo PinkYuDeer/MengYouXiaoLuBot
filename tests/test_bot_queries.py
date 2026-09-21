@@ -130,7 +130,9 @@ class BotCommandParserTests(unittest.TestCase):
             ("bot_car_depart", "今晚欢乐局"),
         )
         self.assertIsNone(parse_bot_command("@萌友小鹿机器人 来一车"))
-        self.assertEqual(parse_bot_command("@萌友小鹿机器人 发车"), "bot_car_depart")
+        self.assertEqual(parse_bot_command("@萌友小鹿机器人 发车"), "bot_car_invite")
+        self.assertEqual(parse_bot_command("@萌友小鹿机器人 出发"), "bot_car_depart")
+        self.assertEqual(parse_bot_command("@萌友小鹿机器人 出发啦"), "bot_car_depart")
         self.assertEqual(
             parse_bot_command_request("@萌友小鹿机器人 查询积分 玩家#1234"),
             ("bot_points", "玩家#1234"),
@@ -143,8 +145,8 @@ class BotCommandParserTests(unittest.TestCase):
         commands = {
             "发车咯": "bot_car_depart",
             "發車咯": "bot_car_depart",
-            "发车": "bot_car_depart",
-            "發車": "bot_car_depart",
+            "发车": "bot_car_invite",
+            "發車": "bot_car_invite",
             "开一车": "bot_car_invite",
             "開一車": "bot_car_invite",
             "车来": "bot_car_invite",
@@ -162,6 +164,8 @@ class BotCommandParserTests(unittest.TestCase):
             "查詢成員": "collector_member_query",
             "發個車": "bot_car_invite",
             "出發咯": "bot_car_depart",
+            "出發": "bot_car_depart",
+            "出發啦": "bot_car_depart",
             "隨機發車": "bot_doubles_random_car",
             "隨機8": "bot_random_eight",
         }

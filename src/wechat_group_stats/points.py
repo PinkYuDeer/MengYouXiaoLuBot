@@ -721,6 +721,10 @@ class ScoreRecord:
     scoring_hold_reason: str = ""
     duplicate_of_room: str = ""
     duplicate_of_message: str = ""
+    # Four-player rank-push events still use the eight-rank template, with
+    # four ranks deliberately filled by X. They are complete only when an
+    # independently collected four-seat relay proves the intended roster.
+    complete_four_player_relay: bool = False
 
     @property
     def participant_signature(self) -> tuple[str, ...]:
@@ -1582,7 +1586,7 @@ def _build_relay_chains(relays: Iterable[RelaySnapshot]) -> list[list[RelaySnaps
             gap = relay.created_at - current[-1].created_at if current else 0
             starts_new_chain = bool(current) and (
                 gap > 600
-                or (len(relay.entries) <= 2 and maximum_entries >= 5)
+                or (len(relay.entries) <= 2 and maximum_entries >= 4)
                 # A completed 8-player roster followed by another full list is the
                 # next car, not an edit of the same 接龙.
                 or (maximum_entries >= 8 and len(relay.entries) >= 8)
@@ -1691,8 +1695,59 @@ def _standalone_score_record_keys(
     }
 
 
-def _relay_completion_timestamp(chain: list[RelaySnapshot]) -> int | None:
-    completed = [relay.created_at for relay in chain if len(relay.entries) >= 8]
+def _four_player_relay_supports_record(
+    record: ScoreRecord,
+    chain: list[RelaySnapshot] | None,
+) -> bool:
+    """Prove that four named ranks plus four X values form a complete car.
+
+    A four-seat snapshot by itself may merely be an unfinished eight-player
+    relay. Requiring every named score entry to match a distinct relay seat
+    ties the exception to the final report and avoids blessing unrelated or
+    partially filled cars.
+    """
+    if record.template_type != "weekday_ranking" or not chain:
+        return False
+    named = [entry for entry in record.entries if not entry.is_unknown_placeholder]
+    unknown = [entry for entry in record.entries if entry.is_unknown_placeholder]
+    roster = _chain_roster(chain)
+    if len(named) != 4 or len(unknown) != 4 or len(roster.entries) != 4:
+        return False
+
+    candidates: list[set[int]] = []
+    for entry in named:
+        matches = {
+            index
+            for index, relay_name in enumerate(roster.entries)
+            if (
+                entry.member is not None
+                and index < len(roster.member_usernames)
+                and bool(roster.member_usernames[index])
+                and entry.member.username == roster.member_usernames[index]
+            )
+            or _identifier_similarity(entry.input_id, relay_name) >= 0.72
+        }
+        if not matches:
+            return False
+        candidates.append(matches)
+
+    def assign(index: int, used: set[int]) -> bool:
+        if index == len(candidates):
+            return True
+        return any(
+            assign(index + 1, {*used, seat})
+            for seat in candidates[index] - used
+        )
+
+    return assign(0, set())
+
+
+def _relay_completion_timestamp_for_record(
+    record: ScoreRecord,
+    chain: list[RelaySnapshot],
+) -> int | None:
+    expected = 4 if record.complete_four_player_relay else 8
+    completed = [relay.created_at for relay in chain if len(relay.entries) >= expected]
     return min(completed) if completed else None
 
 
@@ -2203,6 +2258,10 @@ def analyze_points(
                 _chain_roster(relay_chain),
                 member_index,
             )
+        record.complete_four_player_relay = _four_player_relay_supports_record(
+            record,
+            relay_chain,
+        )
 
     def accepted(entry: ScoreEntry) -> bool:
         return entry.is_confirmed or (
@@ -2212,20 +2271,27 @@ def analyze_points(
             and entry.match_confidence >= 0.75
         )
 
-    def scoreable_entries(record: ScoreRecord) -> list[ScoreEntry]:
+    def entries_requiring_confirmation(record: ScoreRecord) -> list[ScoreEntry]:
         return [
-            entry for entry in record.entries if not entry.is_unknown_placeholder
+            entry
+            for entry in record.entries
+            if not entry.is_unknown_placeholder or not record.complete_four_player_relay
         ]
+
+    def entry_pending(entry: ScoreEntry) -> bool:
+        return entry.is_unknown_placeholder or not accepted(entry)
 
     pending = [
         record
         for record in structurally_valid
-        if record.scoring_hold_reason or any(not accepted(entry) for entry in scoreable_entries(record))
+        if record.scoring_hold_reason
+        or any(entry_pending(entry) for entry in entries_requiring_confirmation(record))
     ]
     kept = [
         record
         for record in structurally_valid
-        if not record.scoring_hold_reason and all(accepted(entry) for entry in scoreable_entries(record))
+        if not record.scoring_hold_reason
+        and all(not entry_pending(entry) for entry in entries_requiring_confirmation(record))
     ]
     notify(
         68,
@@ -2240,7 +2306,8 @@ def analyze_points(
         )
         relay_chain = relay_chains.get(record.message_key, [])
         record.car_timestamp = (
-            _relay_completion_timestamp(relay_chain) if relay_chain else None
+            _relay_completion_timestamp_for_record(record, relay_chain)
+            if relay_chain else None
         ) or first_score_timestamp
     structurally_valid.sort(
         key=lambda record: (record.car_timestamp, record.created_at, record.message_key)
@@ -2278,9 +2345,13 @@ def analyze_points(
     pending_ids_by_key = {
         record.message_key: list(
             dict.fromkeys(
-                entry.input_id
-                for entry in scoreable_entries(record)
-                if record.scoring_hold_reason or not accepted(entry)
+                (
+                    f"第{entry.rank}名（X）"
+                    if entry.is_unknown_placeholder
+                    else entry.input_id
+                )
+                for entry in entries_requiring_confirmation(record)
+                if record.scoring_hold_reason or entry_pending(entry)
             )
         )
         for record in pending
@@ -2976,6 +3047,10 @@ def _build_car_table_payloads(
                 "sent_at": _format_time(record.car_timestamp or record.created_at, timezone),
                 "scoring_status": (
                     f"待确认：{record.scoring_hold_reason}" if record.scoring_hold_reason else
+                    "已记分（4人冲分车）"
+                    if record.message_key in valid_keys
+                    and record.complete_four_player_relay
+                    else
                     "已记分（X名次作废）"
                     if record.message_key in valid_keys
                     and any(entry.is_unknown_placeholder for entry in record.entries)

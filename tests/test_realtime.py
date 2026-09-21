@@ -4,6 +4,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -369,6 +370,51 @@ class RealtimeEventTests(unittest.TestCase):
         self.assertEqual(captains, {"ok": "doubles"})
         self.assertEqual(results, captured)
 
+    def test_publish_phase_falls_back_to_offline_build_after_daily_quota(self) -> None:
+        reset_at = int(datetime(
+            2026, 9, 22, 8, 0, 5, tzinfo=ZoneInfo("Asia/Shanghai")
+        ).timestamp())
+        publication = (
+            {"season": "S4"},
+            {"ok": True},
+            [],
+            {"S4": {}},
+            Path("snapshot.json"),
+            {"input_digest": "digest"},
+        )
+        with mock.patch.object(
+            realtime, "realtime_target",
+            return_value=("https://example.invalid/points", Path("points.xlsx")),
+        ), mock.patch.object(
+            realtime, "publishing_lock", return_value=nullcontext(),
+        ), mock.patch.object(
+            realtime, "load_room_table",
+            return_value=(RoomRow("测试群", "2", ROOM, "single"),),
+        ), mock.patch.object(
+            realtime, "require_live_collector", new=mock.AsyncMock(return_value="epoch"),
+        ), mock.patch.object(
+            realtime, "_needs_deep_mirror_check", return_value=False,
+        ), mock.patch.object(
+            realtime,
+            "publish_day",
+            side_effect=(
+                realtime.online_points.KdocsError(
+                    "今日调用次数已达上限，将于 2026-09-22 08:00:00 恢复"
+                ),
+                publication,
+            ),
+        ) as publish:
+            artifacts = realtime._publish_phase(
+                "2026-09-21",
+                trust=True,
+                online_config=Path("online.json"),
+                database=Path("messages.db"),
+            )
+
+        self.assertEqual(artifacts.cloud_deferred_until, reset_at)
+        self.assertFalse(publish.call_args_list[0].kwargs["local_only"])
+        self.assertTrue(publish.call_args_list[1].kwargs["local_only"])
+
     def test_poll_detects_score_and_its_later_recall_and_advances_all_rows(self) -> None:
         score = "第一名:甲\n第二名:乙\n第三名:丙\n第四名:丁\n@萌友小鹿机器人"
         self.connection.executemany(
@@ -637,6 +683,54 @@ class RealtimeEventTests(unittest.TestCase):
             persisted = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(loaded["scheduled_announcements"], {})
         self.assertEqual(persisted["scheduled_announcements"], {})
+
+    def test_existing_state_adds_kdocs_quota_circuit_breaker_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            state = _new_state()
+            state.pop("kdocs_retry_at")
+            state.pop("kdocs_pending_days")
+            path.write_text(json.dumps(state), encoding="utf-8")
+            loaded = load_state(path)
+            persisted = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(loaded["kdocs_retry_at"], 0)
+        self.assertEqual(loaded["kdocs_pending_days"], {})
+        self.assertEqual(persisted["kdocs_retry_at"], 0)
+        self.assertEqual(persisted["kdocs_pending_days"], {})
+
+    def test_kdocs_daily_quota_defers_and_coalesces_one_upload_per_day(self) -> None:
+        retry_at = realtime._kdocs_quota_retry_at(realtime.online_points.KdocsError(
+            "今日调用次数已达上限，将于 2026-09-22 08:00:00 恢复"
+        ))
+        expected = int(datetime(
+            2026, 9, 22, 8, 0, 5, tzinfo=ZoneInfo("Asia/Shanghai")
+        ).timestamp())
+        self.assertEqual(retry_at, expected)
+
+        state = _new_state()
+        state["kdocs_retry_at"] = retry_at
+        state["kdocs_pending_days"] = {"2026-09-21": retry_at}
+        self.assertEqual(
+            realtime._queue_due_cloud_uploads(
+                state, now=retry_at - 1, settle_seconds=60,
+            ),
+            (),
+        )
+        self.assertEqual(
+            realtime._queue_due_cloud_uploads(
+                state, now=retry_at, settle_seconds=60,
+            ),
+            ("2026-09-21",),
+        )
+        self.assertEqual(
+            realtime._queue_due_cloud_uploads(
+                state, now=retry_at + 1, settle_seconds=60,
+            ),
+            (),
+        )
+        batch = next(iter(state["pending"].values()))
+        self.assertEqual(batch["events"][0]["kind"], "config")
+        self.assertEqual(batch["events"][0]["message_key"], "kdocs-upload:2026-09-21")
 
     def test_pinned_update_is_only_an_event_in_the_notice_room(self) -> None:
         command = "@萌友小鹿机器人 更新公告\n新内容\nhttps://example.test"
@@ -1416,6 +1510,51 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("113(+5)  玩家#5678", sent[1]["message"])
         self.assertIn("114(+1)  玩家#5678", sent[2]["message"])
         self.assertTrue(all("场均分" not in row["message"] for row in sent))
+
+    async def test_completion_feedback_does_not_claim_cloud_upload_during_quota_cooldown(self) -> None:
+        sent = []
+
+        async def call(_name, args):
+            if args["dry_run"]:
+                return {
+                    "status": "dry_run",
+                    "resolved": {"username": args["recipient_name"], "is_chatroom": True},
+                }
+            sent.append(dict(args))
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        event = RealtimeEvent("message", ROOM, "quota-score", 200)
+        state = _new_state()
+        state["processed_messages"][_message_state_key(ROOM, "quota-score")] = {
+            "status": "scored",
+            "captain": "队长#1234",
+            "participants": [{
+                "battle_id": "玩家#5678", "points": 8, "average_points": 8, "rank": 1,
+            }],
+        }
+        config = {"feedback_destination": "source_room", "completed_pool": ["上传完成"]}
+        notice = {
+            "recipient_type": "chatroom",
+            "recipient_name": "内幕群",
+            "recipient_username": NOTICE_ROOM,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            await send_completion_feedback(
+                [event], config, [RoomRow("测试群", "2", ROOM)], notice, state,
+                Path(directory) / "state.json",
+                season="S4",
+                previous_leaderboards={"S4": {}},
+                current_leaderboards={"S4": {"玩家#5678": {
+                    "points": 8, "games": 1, "average_points": 8, "average_games": 1,
+                }}},
+                cloud_deferred=True,
+                call=call,
+            )
+
+        self.assertEqual(len(sent), 1)
+        self.assertIn("本车已完成本地登记", sent[0]["message"])
+        self.assertIn("配额恢复后自动同步", sent[0]["message"])
+        self.assertNotIn("上传完成", sent[0]["message"])
 
     async def test_insider_score_skips_received_and_keeps_only_compact_completion(self) -> None:
         sent = []
