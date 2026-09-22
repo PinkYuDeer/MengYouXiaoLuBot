@@ -417,6 +417,46 @@ class RealtimeEventTests(unittest.TestCase):
         self.assertFalse(publish.call_args_list[0].kwargs["local_only"])
         self.assertTrue(publish.call_args_list[1].kwargs["local_only"])
 
+    def test_publish_phase_falls_back_to_offline_build_after_auth_401(self) -> None:
+        now = int(datetime(
+            2026, 9, 22, 11, 40, tzinfo=ZoneInfo("Asia/Shanghai")
+        ).timestamp())
+        publication = (
+            {"season": "S4"}, {"ok": True}, [], {"S4": {}},
+            Path("snapshot.json"), {"input_digest": "digest"},
+        )
+        error = realtime.online_points.KdocsError(
+            '金山文档调用失败（drive.get-file-info）：Error: HTTP 401: '
+            '{"code":401,"message":"Unauthorized"}'
+        )
+        self.assertEqual(realtime._kdocs_auth_retry_at(error, now=now), now + 600)
+        self.assertEqual(realtime._kdocs_auth_retry_at(ValueError(str(error)), now=now), 0)
+        with mock.patch.object(
+            realtime, "realtime_target",
+            return_value=("https://example.invalid/points", Path("points.xlsx")),
+        ), mock.patch.object(
+            realtime, "publishing_lock", return_value=nullcontext(),
+        ), mock.patch.object(
+            realtime, "load_room_table",
+            return_value=(RoomRow("测试群", "2", ROOM, "single"),),
+        ), mock.patch.object(
+            realtime, "require_live_collector", new=mock.AsyncMock(return_value="epoch"),
+        ), mock.patch.object(
+            realtime, "_needs_deep_mirror_check", return_value=False,
+        ), mock.patch.object(
+            realtime.time, "time", return_value=now,
+        ), mock.patch.object(
+            realtime, "publish_day", side_effect=(error, publication),
+        ) as publish:
+            artifacts = realtime._publish_phase(
+                "2026-09-22", trust=True,
+                online_config=Path("online.json"), database=Path("messages.db"),
+            )
+
+        self.assertEqual(artifacts.cloud_deferred_until, now + 600)
+        self.assertFalse(publish.call_args_list[0].kwargs["local_only"])
+        self.assertTrue(publish.call_args_list[1].kwargs["local_only"])
+
     def test_poll_detects_score_and_its_later_recall_and_advances_all_rows(self) -> None:
         score = "第一名:甲\n第二名:乙\n第三名:丙\n第四名:丁\n@萌友小鹿机器人"
         self.connection.executemany(

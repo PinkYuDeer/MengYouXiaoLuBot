@@ -1555,6 +1555,8 @@ def enqueue_events(
 KDOCS_DAILY_QUOTA_RE = re.compile(
     r"今日调用次数已达上限.*?(?P<reset>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s*恢复"
 )
+KDOCS_AUTH_FAILURE_RE = re.compile(r"\bHTTP\s*401\b|\bUnauthorized\b|[\"']?code[\"']?\s*:\s*401\b", re.I)
+KDOCS_AUTH_RETRY_SECONDS = 600
 
 
 def _kdocs_quota_retry_at(error: BaseException) -> int:
@@ -1571,6 +1573,15 @@ def _kdocs_quota_retry_at(error: BaseException) -> int:
     # The gateway prints China-local wall time. A small margin prevents a
     # boundary request from racing its quota-counter reset.
     return int(reset.replace(tzinfo=online_points.TIMEZONE).timestamp()) + 5
+
+
+def _kdocs_auth_retry_at(error: BaseException, *, now: int | None = None) -> int:
+    """Back off expired authorization while retaining local scoring and cloud work."""
+    if not isinstance(error, online_points.KdocsError):
+        return 0
+    if KDOCS_AUTH_FAILURE_RE.search(str(error)) is None:
+        return 0
+    return (int(time.time()) if now is None else now) + KDOCS_AUTH_RETRY_SECONDS
 
 
 def _queue_due_cloud_uploads(
@@ -5299,18 +5310,27 @@ def _publish_phase(
                     local_only=local_only,
                 )
             except online_points.KdocsError as error:
-                retry_at = _kdocs_quota_retry_at(error)
+                quota_retry_at = _kdocs_quota_retry_at(error)
+                auth_retry_at = _kdocs_auth_retry_at(error)
+                retry_at = quota_retry_at or auth_retry_at
                 if local_only or not retry_at:
                     raise
                 cloud_deferred_until = retry_at
                 reset_label = datetime.fromtimestamp(
                     retry_at, online_points.TIMEZONE,
                 ).strftime("%Y-%m-%d %H:%M:%S")
-                print(
-                    f"金山接口日配额已满；云端上传熔断至 {reset_label}，"
-                    "本轮改为本地重算。",
-                    flush=True,
-                )
+                if auth_retry_at:
+                    print(
+                        "金山授权失效；本轮改为本地重算，"
+                        f"云端上传暂停至 {reset_label} 后重试。请重新授权金山文档。",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"金山接口日配额已满；云端上传熔断至 {reset_label}，"
+                        "本轮改为本地重算。",
+                        flush=True,
+                    )
                 publish_result = publish_day(
                     day,
                     trust=trust,
