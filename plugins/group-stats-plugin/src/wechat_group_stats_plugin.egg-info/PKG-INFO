@@ -1,5 +1,0 @@
-Metadata-Version: 2.4
-Name: wechat-group-stats-plugin
-Version: 0.2.0
-Summary: Realtime room-nickname-aware message collector for WeChat-AI
-Requires-Python: <4,>=3.12

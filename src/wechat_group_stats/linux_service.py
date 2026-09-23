@@ -325,7 +325,7 @@ def kdocs_login() -> None:
     env = session_environment()
     executable = ROOT / ".runtime/linux/bin/kdocs-cli"
     if not executable.is_file():
-        raise RuntimeError("Run scripts/linux/setup.sh first")
+        raise RuntimeError("Run tools/linux/setup.sh first")
     if not keyring_unlocked(env):
         unlock_keyring(env)
     print("请用自己电脑或手机的浏览器打开下方授权链接；服务器无需浏览器。", flush=True)
@@ -452,7 +452,7 @@ def main() -> None:
                     )
                     subprocess.run(
                         [*admin, "install", "-m", "0644",
-                         str(ROOT / "scripts/linux/rt-hook-high-risk.conf"),
+                         str(ROOT / "tools/linux/rt-hook-high-risk.conf"),
                          str(hook_dropin / "high-risk.conf")],
                         check=True,
                     )

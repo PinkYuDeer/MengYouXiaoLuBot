@@ -1,0 +1,6 @@
+# 源代码
+
+- `wechat_group_stats/`：主应用包，负责统计、工作簿、机器人指令和服务运行。
+- `plugins/group-stats-plugin/`：安装到 wechat-ai 的消息采集插件，是独立 Python 包。
+
+构建生成的 `build/`、`*.egg-info/` 和 `__pycache__/` 不属于源码，不应提交。

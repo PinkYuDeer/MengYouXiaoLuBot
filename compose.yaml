@@ -4,7 +4,7 @@ services:
   wechat-ai:
     build:
       context: .
-      dockerfile: docker/wechat-ai.Dockerfile
+      dockerfile: deploy/docker/wechat-ai.Dockerfile
     image: wechat-group-stats-wechat-ai:local
     container_name: wechat-ai
     hostname: wechat-ai
@@ -33,7 +33,7 @@ services:
       QT_FONT_DPI: 96
     volumes:
       - ./data/wechat-ai:/config
-      - ./plugins:/plugins:ro
+      - ./src/plugins:/plugins:ro
     ports:
       - "127.0.0.1:${HTTP_PORT:-3100}:3000"
       - "127.0.0.1:${HTTPS_PORT:-3101}:3001"

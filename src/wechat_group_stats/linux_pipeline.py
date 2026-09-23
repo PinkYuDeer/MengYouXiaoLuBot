@@ -708,7 +708,7 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
             report["stage"] = "密钥链检查（未解锁时请先运行 unlock-keyring）"
             from .linux_service import keyring_unlocked, session_environment
             if not keyring_unlocked(session_environment()):
-                raise RuntimeError("系统密钥链未解锁；请执行 bash scripts/linux/run.sh unlock-keyring")
+                raise RuntimeError("系统密钥链未解锁；请执行 bash tools/linux/run.sh unlock-keyring")
             client = online_points.KdocsClient()
             # Check existing targets/permissions before the first replacement.
             report["stage"] = "云端文档权限检查"

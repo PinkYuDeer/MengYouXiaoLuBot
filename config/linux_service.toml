@@ -10,7 +10,7 @@ wechat_data_root = ""
 
 [schedule]
 # Install does not enable uploads automatically. After login/testing, set true
-# and run: bash scripts/linux/run.sh install-services
+# and run: bash tools/linux/run.sh install-services
 enabled = false
 time = "00:00:01"
 timezone = "Asia/Shanghai"

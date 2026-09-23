@@ -2088,8 +2088,8 @@ class KdocsClient:
             if candidate.is_file():
                 return candidate
         raise KdocsError(
-            "未找到 kdocs-cli。Linux 请运行 bash scripts/linux/setup.sh 和 bash scripts/linux/kdocs_login.sh；"
-            "Windows 请运行 .\\kdocs\\scripts\\setup.ps1，然后运行 kdocs-cli auth login。"
+            "未找到 kdocs-cli。Linux 请运行 bash tools/linux/setup.sh 和 bash tools/linux/kdocs_login.sh；"
+            "Windows 请运行 .\\lib\\kdocs\\scripts\\setup.ps1，然后运行 kdocs-cli auth login。"
         )
 
     def call(self, service: str, action: str, payload: Mapping[str, Any]) -> Any:

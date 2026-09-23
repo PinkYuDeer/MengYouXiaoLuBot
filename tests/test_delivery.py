@@ -10,7 +10,9 @@ from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("build_delivery", ROOT / "scripts/build_delivery.py")
+SPEC = importlib.util.spec_from_file_location(
+    "build_delivery", ROOT / "tools/delivery/build_delivery.py"
+)
 assert SPEC is not None and SPEC.loader is not None
 delivery = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(delivery)
@@ -18,7 +20,7 @@ SPEC.loader.exec_module(delivery)
 
 class DeliveryTest(unittest.TestCase):
     def populate(self, root: Path) -> None:
-        for name in (*delivery.FILES, "README-交付版.md"):
+        for name in (*delivery.FILES, delivery.README_SOURCE):
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"example: {name}", encoding="utf-8")
@@ -29,7 +31,7 @@ class DeliveryTest(unittest.TestCase):
             self.populate(root)
             private_files = (
                 ".env", "data/wechat-ai/config.yaml", "data/wechat-ai/account.db",
-                "outputs/online/points-2.xlsx", "kdocs/token.json",
+                "outputs/online/points-2.xlsx", "lib/kdocs/token.json",
                 "config/credentials.json", "src/wechat_group_stats/__pycache__/points.pyc",
             )
             for name in private_files:
@@ -44,7 +46,10 @@ class DeliveryTest(unittest.TestCase):
                 self.assertEqual(count, len(delivery.FILES) + 2)
                 self.assertEqual(len(names), count)
                 self.assertTrue(all(prefix + name not in names for name in private_files))
-                self.assertEqual(archive.read(prefix + "README.md"), (root / "README-交付版.md").read_bytes())
+                self.assertEqual(
+                    archive.read(prefix + "README.md"),
+                    (root / delivery.README_SOURCE).read_bytes(),
+                )
                 manifest = json.loads(archive.read(prefix + "MANIFEST.json"))
                 for name, digest in manifest["files"].items():
                     data = archive.read(prefix + name)
