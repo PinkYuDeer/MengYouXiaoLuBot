@@ -1492,6 +1492,87 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(completion_deliveries), 1)
         self.assertTrue(completion_deliveries[0]["resume_after_restart"])
 
+    async def test_pending_car_scores_known_players_and_sends_partial_receipt(self) -> None:
+        sent = []
+
+        async def call(_name, args):
+            if args["dry_run"]:
+                return {
+                    "status": "dry_run",
+                    "resolved": {"username": args["recipient_name"], "is_chatroom": True},
+                }
+            sent.append(dict(args))
+            return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+        result = {
+            "room_username": ROOM,
+            "trust_context": True,
+            "car_table": [{
+                "captain_id": "昵称队长",
+                "captain_battle_id": "",
+                "final_message": {"message_key": "partial"},
+                "score_messages": [],
+            }],
+            "valid_messages": [],
+            "pending_messages": [{
+                "message_key": "partial",
+                "template_type": "weekday_ranking",
+                "participants": [{
+                    "input_id": "玩家",
+                    "room_nickname": "玩家#5678",
+                    "rank": 1,
+                    "points": 8,
+                    "is_confirmed": True,
+                    "match_confidence": 1.0,
+                }, {
+                    "input_id": "EZUCPR",
+                    "room_nickname": "",
+                    "rank": 2,
+                    "points": 7,
+                    "is_confirmed": False,
+                    "match_confidence": 0.0,
+                    "pending_reason": "第2名与第7名重复：EZUCPR；仅计第7名",
+                }],
+            }],
+            "deduplicated_messages": [],
+            "rejected_messages": [],
+        }
+        state = _new_state()
+        realtime._record_processing_outcomes([result], state)
+        processed = state["processed_messages"][_message_state_key(ROOM, "partial")]
+        self.assertEqual(processed["status"], "partially_scored")
+        self.assertEqual(processed["captain"], "")
+
+        config = {"feedback_destination": "source_room", "completed_pool": ["完成"]}
+        notice = {
+            "recipient_type": "chatroom",
+            "recipient_name": "内幕群",
+            "recipient_username": NOTICE_ROOM,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            await send_completion_feedback(
+                [RealtimeEvent("message", ROOM, "partial", 200)],
+                config,
+                [RoomRow("测试群", "2", ROOM)],
+                notice,
+                state,
+                Path(directory) / "state.json",
+                season="S4",
+                previous_leaderboards={"S4": {}},
+                current_leaderboards={"S4": {"玩家#5678": {
+                    "points": 8, "games": 1,
+                    "average_points": 8, "average_games": 1,
+                }}},
+                call=call,
+            )
+
+        self.assertEqual(len(sent), 1)
+        self.assertIn("本车有效积分已经登记", sent[0]["message"])
+        self.assertIn("队长：待确认", sent[0]["message"])
+        self.assertIn("8(+8)  玩家#5678", sent[0]["message"])
+        self.assertIn("待确认(+7)", sent[0]["message"])
+        self.assertIn("待确认（第2名与第7名重复：EZUCPR；仅计第7名）", sent[0]["message"])
+
     async def test_batched_score_feedback_advances_totals_one_game_at_a_time(self) -> None:
         sent = []
 
@@ -2051,6 +2132,7 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(anomalies), 1)
         self.assertIn("本车有 1 人次未登记：选手8", anomalies[0]["detail"])
+        self.assertNotIn("队长", anomalies[0]["detail"])
 
     def test_recall_feedback_distinguishes_unprocessed_and_scored(self) -> None:
         event = RealtimeEvent("recall", ROOM, "score", 200)

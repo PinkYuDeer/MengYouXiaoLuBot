@@ -439,6 +439,50 @@ class PointTemplateTest(unittest.TestCase):
             ["5分俱乐部第一局", "5分俱乐部第二局", "5分俱乐部第三局"],
         )
 
+    def test_bo5_round_after_captain_keeps_games_separate(self):
+        names = [item.room_nickname.split("#", 1)[0] for item in MEMBERS]
+        records = []
+        for index, round_name in enumerate(("第一局", "第二局", "第三局")):
+            ranked_names = names[index:] + names[:index]
+            content = f"队长 新无印 bo5 {round_name}\n" + "\n".join(
+                f"第{rank}名:{name}"
+                for rank, name in zip("一二三四五六七八", ranked_names)
+            ) + "\n@萌友小鹿机器人"
+            record = parse_score_message(
+                row(f"bo5-{index + 1}", content, 1000 + index * 30),
+                self.index,
+            )
+            records.append(record)
+            self.assertEqual(_template_header(content)[1], "新无印")
+
+        raw_kept, raw_removed = _deduplicate_same_input_ids(records, 600)
+        kept, removed = deduplicate_records(raw_kept, 600)
+
+        self.assertEqual([item.message_key for item in kept], ["bo5-1", "bo5-2", "bo5-3"])
+        self.assertEqual(raw_removed, [])
+        self.assertEqual(removed, [])
+        self.assertEqual(len({item.title_signature for item in records}), 3)
+
+    def test_duplicate_player_only_scores_worst_rank_and_leaves_anomaly_slot(self):
+        names = [item.room_nickname.split("#", 1)[0] for item in MEMBERS]
+        ranked_names = [
+            names[1], names[0], names[2], names[3],
+            names[4], names[5], names[0], names[6],
+        ]
+        content = "八排内战\n队长 新无印\n" + "\n".join(
+            f"第{rank}名:{name}"
+            for rank, name in zip("一二三四五六七八", ranked_names)
+        ) + "\n@萌友小鹿机器人"
+
+        record = parse_score_message(row("duplicate-player", content), self.index)
+
+        counted = [entry for entry in record.entries if entry.member == MEMBERS[0]]
+        self.assertEqual([(entry.rank, entry.points) for entry in counted], [(7, 2)])
+        discarded = record.entries[1]
+        self.assertTrue(discarded.is_unknown_placeholder)
+        self.assertIn("第2名与第7名重复", discarded.pending_reason)
+        self.assertIn("仅计第7名", discarded.pending_reason)
+
     def test_distinct_round_titles_also_prevent_exact_result_deduplication(self):
         names = [item.room_nickname.split("#", 1)[0] for item in MEMBERS]
 

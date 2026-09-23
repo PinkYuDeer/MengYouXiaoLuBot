@@ -672,6 +672,7 @@ class ScoreEntry:
     base_suggestion: str = ""
     match_evidence: tuple[str, ...] = ()
     match_rules: tuple[tuple[str, float, str], ...] = ()
+    pending_reason: str = ""
 
     @property
     def is_confirmed(self) -> bool:
@@ -691,7 +692,9 @@ class ScoreEntry:
 
     @property
     def is_unknown_placeholder(self) -> bool:
-        return self.member is None and _is_unknown_placeholder_id(self.input_id)
+        return self.member is None and (
+            _is_unknown_placeholder_id(self.input_id) or bool(self.pending_reason)
+        )
 
     @property
     def identity_key(self) -> str:
@@ -784,10 +787,19 @@ def _score_title_signature(
     title = lines[0] if lines else ""
     if re.match(r"^第\s*[一二三四五六七八1-8]\s*名", title):
         title = ""
+    round_labels = re.findall(
+        r"(?:bo\s*\d+\s*)?第\s*[一二三四五六七八九十百0-9]+\s*(?:局|场|把)",
+        title,
+        flags=re.IGNORECASE,
+    )
     # Captain spelling corrections should still replace the earlier message;
     # only the title before the captain clause distinguishes logical games.
     title = re.split(r"\s*队长\s*[:：]?\s*", title, maxsplit=1)[0]
     title_key = normalize_identifier(title)
+    for label in round_labels:
+        round_key = normalize_identifier(label)
+        if round_key and round_key not in title_key:
+            title_key = f"{title_key}|round:{round_key}" if title_key else f"round:{round_key}"
     car_key = normalize_identifier(car_number)
     if car_key and car_key not in title_key:
         title_key = f"{title_key}|car:{car_key}" if title_key else f"car:{car_key}"
@@ -1040,7 +1052,44 @@ def parse_score_message(
     if not identities:
         raise ParseError("no_known_participants")
     if len(set(identities)) != len(identities):
-        raise ParseError("duplicate_participant")
+        entries_by_identity: dict[str, list[ScoreEntry]] = {}
+        for entry in entries:
+            if not entry.is_unknown_placeholder:
+                entries_by_identity.setdefault(entry.identity_key, []).append(entry)
+        replacements: dict[int, ScoreEntry] = {}
+        for repeated in entries_by_identity.values():
+            if len(repeated) < 2:
+                continue
+            # A duplicated player must never receive two scores. Keep only
+            # their worst (numerically largest) placement and turn every
+            # better duplicate slot into a pending placeholder. This lets the
+            # other trustworthy players score immediately while the operator
+            # still receives an explicit anomaly for the missing identity.
+            kept = max(repeated, key=lambda entry: entry.rank)
+            duplicate_ids = "／".join(dict.fromkeys(
+                entry.input_id for entry in repeated if entry.input_id
+            ))
+            duplicate_ranks = "、".join(str(entry.rank) for entry in sorted(
+                repeated, key=lambda entry: entry.rank
+            ))
+            for duplicate in repeated:
+                if duplicate is kept:
+                    continue
+                replacements[id(duplicate)] = replace(
+                    duplicate,
+                    member=None,
+                    match_method="duplicate_participant_discarded",
+                    match_confidence=0.0,
+                    match_candidates=(),
+                    base_suggestion="",
+                    match_evidence=(),
+                    match_rules=(),
+                    pending_reason=(
+                        f"第{duplicate.rank}名与第{kept.rank}名重复：{duplicate_ids}；"
+                        f"重复名次第{duplicate_ranks}名，仅计第{kept.rank}名"
+                    ),
+                )
+        entries = [replacements.get(id(entry), entry) for entry in entries]
     rank_counts = Counter(entry.rank for entry in entries)
     if template_type == "doubles_ranking":
         if rank_counts != Counter({1: 2, 2: 2, 3: 2, 4: 2}):
@@ -1397,6 +1446,17 @@ def _template_header(source: str) -> tuple[str, str, str] | None:
         )
         if ordinal:
             return normalize_identifier(room_id(ordinal.group(1))), ordinal.group(2)
+        # Match labels may follow the captain name, for example
+        # "队长 大白鼠 bo5 第一局". They identify the game rather than the
+        # captain and must not poison captain resolution.
+        round_suffix = re.fullmatch(
+            r"(.+?)\s+(?:bo\s*\d+\s*)?第\s*[一二三四五六七八九十百0-9]+\s*"
+            r"(?:局|场|把)\s*[🚗!！。]*\s*",
+            captain_part,
+            flags=re.IGNORECASE,
+        )
+        if round_suffix:
+            return normalize_identifier(room_id(round_suffix.group(1))), ""
         # A formal BattleTag after 队长 is an identity, not a legacy car
         # number. Keep only its name part for the captain-ID column.
         if extract_battle_id(captain_part):
@@ -1915,6 +1975,12 @@ def _infer_single_pending_from_relay(
     evidence = f"接龙8人减去已识别7人，唯一剩余 {member.display_name}"
     pending_index = pending_indexes[0]
     pending_entry = entries[pending_index]
+    # A duplicate score row is deliberately left pending even when the relay
+    # identifies the omitted eighth player. The score report itself assigned
+    # two placements to one player, so silently substituting the relay member
+    # would hide a result that the operator still needs to verify.
+    if pending_entry.pending_reason:
+        return entries
     entries[pending_index] = replace(
         pending_entry,
         member=member,
@@ -2308,7 +2374,11 @@ def analyze_points(
         return [
             entry
             for entry in record.entries
-            if not entry.is_unknown_placeholder or not record.complete_four_player_relay
+            if (
+                not entry.is_unknown_placeholder
+                or bool(entry.pending_reason)
+                or not record.complete_four_player_relay
+            )
         ]
 
     def entry_pending(entry: ScoreEntry) -> bool:
@@ -2379,7 +2449,9 @@ def analyze_points(
         record.message_key: list(
             dict.fromkeys(
                 (
-                    f"第{entry.rank}名（X）"
+                    entry.pending_reason
+                    if entry.pending_reason
+                    else f"第{entry.rank}名（X）"
                     if entry.is_unknown_placeholder
                     else entry.input_id
                 )
@@ -2775,6 +2847,7 @@ def _record_payload(record: ScoreRecord, timezone: ZoneInfo) -> dict[str, Any]:
                 "match_candidates": list(entry.match_candidates),
                 "is_confirmed": entry.is_confirmed,
                 "is_unknown_placeholder": entry.is_unknown_placeholder,
+                "pending_reason": entry.pending_reason,
             }
             for entry in record.entries
         ],
@@ -2815,7 +2888,7 @@ def _pending_match_payloads(
     rows: list[dict[str, Any]] = []
     for record in records:
         for entry in record.entries:
-            if entry.is_unknown_placeholder:
+            if entry.is_unknown_placeholder and not entry.pending_reason:
                 continue
             if not record.scoring_hold_reason and (entry.is_confirmed or (
                 trust_context

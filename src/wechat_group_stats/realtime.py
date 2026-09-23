@@ -2131,7 +2131,6 @@ def _event_anomalies(
             pending_ids = [str(value) for value in car.get("pending_ids") or [] if str(value)]
             captain_id = str(car.get("captain_id") or "").strip()
             captain_battle_id = str(car.get("captain_battle_id") or "").strip()
-            captain = captain_battle_id or captain_id or "待确认"
             if status.startswith("待确认") or car.get("scoring_hold_reason"):
                 missing = "、".join(pending_ids) if pending_ids else "身份或模板结构待确认"
                 anomalies.append({
@@ -2139,7 +2138,7 @@ def _event_anomalies(
                     "location": location,
                     "detail": (
                         f"本车有 {len(pending_ids)} 人次未登记：{missing}；"
-                        f"队长：{captain}；状态：{status or '待确认'}"
+                        f"状态：{status or '待确认'}"
                     ),
                 })
             if not captain_id:
@@ -2198,10 +2197,25 @@ def _human_parse_failure_reason(reason: str, details: Any) -> str:
         return "名单人数不是 8 人"
     if match := re.fullmatch(r"entry_count:(\d+)", normalized):
         return f"名单人数不是 8 人（当前识别到 {match.group(1)} 人）"
+    if normalized == "duplicate_participant":
+        duplicate_rows: list[str] = []
+        if isinstance(details, Sequence) and not isinstance(details, (str, bytes)):
+            for item in details:
+                if not isinstance(item, Mapping):
+                    continue
+                input_ids = [str(value) for value in item.get("input_ids") or [] if str(value)]
+                ranks = [str(value) for value in item.get("ranks") or [] if str(value)]
+                if input_ids and ranks:
+                    duplicate_rows.append(
+                        f"{'／'.join(input_ids)}（第{'、'.join(ranks)}名）"
+                    )
+        return (
+            f"名单中有重复玩家：{'；'.join(duplicate_rows)}"
+            if duplicate_rows else "名单中有重复玩家"
+        )
     descriptions = {
         "missing_required_mention": "未找到指定的报分 @",
         "no_known_participants": "未识别到有效玩家 ID",
-        "duplicate_participant": "名单中有重复玩家",
         "ranks_not_1_to_8": "名次不是完整的第 1 至第 8 名",
         "invalid_pair_lines": "双人积分行格式不完整",
         "scores_not_1_to_8": "积分数字不是完整的 1 至 8",
@@ -4414,7 +4428,19 @@ def _record_processing_outcomes(
                     outcomes[_message_state_key(room, key)] = {
                         "status": "not_scored", "updated_at": updated_at,
                     }
-        for record in result.get("valid_messages") or []:
+        trust_context = bool(result.get("trust_context"))
+        scored_records = [
+            (record, False) for record in result.get("valid_messages") or []
+        ]
+        scored_records.extend(
+            (record, True)
+            for record in result.get("pending_messages") or []
+            # Mention-cutover holds deliberately pause the entire report.
+            # They are not ordinary identity-pending cars and must not receive
+            # a partial-scoring receipt.
+            if not record.get("scoring_hold_reason")
+        )
+        for record, record_is_pending in scored_records:
             key = str(record.get("message_key") or "")
             if key:
                 car = cars_by_message.get(key.removeprefix("msg-"), {})
@@ -4422,11 +4448,24 @@ def _record_processing_outcomes(
                 seen: set[str] = set()
                 for participant in record.get("participants") or []:
                     battle_id = extract_battle_id(str(participant.get("room_nickname") or ""))
-                    if not battle_id or battle_id in seen:
+                    accepted = bool(battle_id) and (
+                        bool(participant.get("is_confirmed"))
+                        or (
+                            trust_context
+                            and float(participant.get("match_confidence") or 0) >= 0.75
+                        )
+                    )
+                    if accepted and battle_id in seen:
                         continue
-                    seen.add(battle_id)
+                    if accepted:
+                        seen.add(battle_id)
                     participants.append({
-                        "battle_id": battle_id,
+                        "battle_id": battle_id if accepted else "",
+                        "input_id": str(participant.get("input_id") or "").strip(),
+                        "pending_reason": str(
+                            participant.get("pending_reason") or ""
+                        ).strip(),
+                        "pending": not accepted,
                         "points": int(participant.get("points") or 0),
                         "average_points": (
                             9 - int(participant.get("rank") or 0)
@@ -4435,13 +4474,21 @@ def _record_processing_outcomes(
                         ),
                         "rank": int(participant.get("rank") or 0),
                     })
-                participants.sort(key=lambda item: (item["rank"], item["battle_id"]))
+                participants.sort(key=lambda item: (
+                    item["rank"], item["battle_id"], item["input_id"],
+                ))
+                accepted_participants = [
+                    participant for participant in participants
+                    if not participant["pending"]
+                ]
+                if not accepted_participants:
+                    continue
                 outcomes[_message_state_key(room, key)] = {
-                    "status": "scored",
+                    "status": "partially_scored" if record_is_pending else "scored",
                     "updated_at": updated_at,
-                    "captain": str(
-                        car.get("captain_battle_id") or car.get("captain_id") or "待确认"
-                    ),
+                    # A shorthand captain name is useful for operator review,
+                    # but the public receipt must not present it as confirmed.
+                    "captain": str(car.get("captain_battle_id") or ""),
                     "participants": participants,
                 }
     if len(outcomes) > 5000:
@@ -4578,6 +4625,19 @@ def completion_message(
     direction = -1 if event.kind == "recall" else 1
     score_rows: list[tuple[str, str, str]] = []
     for participant in participants:
+        if participant.get("pending"):
+            pending_id = str(
+                participant.get("pending_reason")
+                or participant.get("input_id")
+                or ""
+            ).strip()
+            pending_label = f"待确认（{pending_id}）" if pending_id else "待确认"
+            score_rows.append((
+                f"待确认({_signed_number(int(participant.get('points') or 0))})",
+                "待确认",
+                pending_label,
+            ))
+            continue
         battle_id = str(participant["battle_id"])
         after = _totals_for_battle_id(current, battle_id)
         before = _totals_for_battle_id(previous, battle_id)
@@ -4652,7 +4712,10 @@ async def send_completion_feedback(
             if event.kind == "recall"
             else state["processed_messages"].get(message_state_key, {})
         )
-        if event.kind not in {"message", "recall"} or processed.get("status") != "scored":
+        if (
+            event.kind not in {"message", "recall"}
+            or processed.get("status") not in {"scored", "partially_scored"}
+        ):
             continue
         feedback_items.append((position, event, processed))
 
@@ -4700,12 +4763,18 @@ async def send_completion_feedback(
         else:
             event_previous_leaderboards = previous_leaderboards
             event_current_leaderboards = current_leaderboards
+        partially_scored = processed.get("status") == "partially_scored"
         if cloud_deferred_until > 0:
             deferred_text = (
                 "撤回后的积分和队长统计已完成本地重算；"
                 "在线文档尚未同步。"
                 if event.kind == "recall"
-                else "本车已完成本地登记；在线文档尚未同步。"
+                else (
+                    "本车有效积分已完成本地登记，待确认项暂未计入；"
+                    "在线文档尚未同步。"
+                    if partially_scored else
+                    "本车已完成本地登记；在线文档尚未同步。"
+                )
             )
             deferred_at = datetime.fromtimestamp(
                 cloud_deferred_until,
@@ -4715,6 +4784,8 @@ async def send_completion_feedback(
                 f"{deferred_text}\n"
                 f"预计上传云文档：{deferred_at:%m-%d %H:%M} 后。"
             )
+        elif partially_scored:
+            text = "本车有效积分已经登记，待确认项将在确认后补记。"
         else:
             text = (
                 "撤回后的积分和队长统计已经重新计算完成。"
