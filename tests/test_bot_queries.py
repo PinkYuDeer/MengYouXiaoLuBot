@@ -1049,6 +1049,7 @@ class BotResponseTests(unittest.TestCase):
         self.assertIn("查询 / 查询积分 / 查询场次 / 查询车夫", normal)
         self.assertIn("发车接龙 [附言]", normal)
         self.assertIn("记分板 [附言]", normal)
+        self.assertIn("公告：查看当前公告", normal)
         self.assertIn("夸我", normal)
         for hidden in ("发个车", "出发咯", "发车咯", "发车：", "开一车", "车来", "夸夸", "哄我", "骂我", "查詢"):
             with self.subTest(hidden=hidden):

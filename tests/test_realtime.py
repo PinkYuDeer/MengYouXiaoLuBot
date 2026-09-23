@@ -835,7 +835,7 @@ class RealtimeEventTests(unittest.TestCase):
             ("03", ("① 第一条", "Ａ组第二条")),
         )
 
-    def test_admin_commands_are_only_emitted_for_notice_room(self) -> None:
+    def test_announcement_is_public_but_admin_commands_stay_in_notice_room(self) -> None:
         commands = [
             (ROOM, "ordinary", "@萌友小鹿机器人 公告"),
             (NOTICE_ROOM, "announcement", "@萌友小鹿机器人 公告"),
@@ -853,6 +853,7 @@ class RealtimeEventTests(unittest.TestCase):
         self.assertEqual(
             [(event.kind, event.message_key) for event in events],
             [
+                ("bot_announcement", "ordinary"),
                 ("bot_announcement", "announcement"),
                 ("bot_random_pool", "catalog"),
                 ("update_random_pool", "update"),
@@ -960,7 +961,7 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(override_payload["content"], "新的置顶内容")
 
-    def test_notice_room_can_read_exact_announcement_and_random_pool_tree(self) -> None:
+    def test_all_managed_rooms_can_read_exact_announcement_but_pool_stays_admin(self) -> None:
         source = Path(__file__).resolve().parents[1] / "config/在线积分表.json"
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
@@ -971,7 +972,7 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
             path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             connection = sqlite3.connect(":memory:")
             announcement = realtime.build_bot_response(
-                RealtimeEvent("bot_announcement", NOTICE_ROOM, "one", 1),
+                RealtimeEvent("bot_announcement", ROOM, "one", 1),
                 _new_state(),
                 connection,
                 command_room_username=NOTICE_ROOM,

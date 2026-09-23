@@ -141,7 +141,7 @@ BOT_CAR_EVENT_KINDS = frozenset({
     "bot_car_invite", "bot_car_depart", "bot_doubles_random_car",
 })
 BOT_NOTICE_ADMIN_EVENT_KINDS = frozenset({
-    "bot_announcement", "bot_random_pool",
+    "bot_random_pool",
     "bot_alias", "bot_alias_list", "bot_alias_delete",
 })
 BOT_COMMAND_KINDS = {
@@ -2854,6 +2854,7 @@ def _help_menu(*, privileged: bool, doubles: bool = False) -> str:
         "• @萌友小鹿机器人 夸我：按本赛季表现领取一句夸奖",
         "• @萌友小鹿机器人 发车接龙 [附言]：发起接龙并登记自己为队长",
         "• @萌友小鹿机器人 记分板 [附言]：生成报分模板；周日按接满 8 人的接龙生成叠加模板",
+        "• @萌友小鹿机器人 公告：查看当前公告",
     ]
     if doubles:
         rows.extend([
@@ -2870,7 +2871,6 @@ def _help_menu(*, privileged: bool, doubles: bool = False) -> str:
             "",
             "0群管理功能：",
             "• @萌友小鹿机器人 查询成员：生成成员进退群核查表",
-            "• @萌友小鹿机器人 公告：查看当前公告",
             "• @萌友小鹿机器人 随机池 [编号]：查看随机池目录或内容",
             "• @萌友小鹿机器人 更新随机池 [编号]：下一行起每行填写一条新文案",
             "• @萌友小鹿机器人 更新公告：下一行填写新的公告内容",
@@ -3244,8 +3244,6 @@ def build_bot_response(
     """Build a short, exact-identity response from the last completed snapshot."""
     seed = f"{event.room_username}\0{event.message_key}\0{event.kind}"
     if event.kind == "bot_announcement":
-        if event.room_username != command_room_username:
-            return "公告查询仅在0群开放。"
         return "当前公告：\n\n" + _current_announcement(
             load_realtime_messages(
                 online_config, pinned_override_path=pinned_override_path,
