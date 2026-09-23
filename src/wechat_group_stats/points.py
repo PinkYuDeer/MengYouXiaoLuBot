@@ -1022,9 +1022,18 @@ def parse_score_message(
     member_index: MemberIndex,
 ) -> ScoreRecord:
     source = _source_text(str(row["raw_content"] or ""), str(row["content"] or ""))
-    if not MENTION_RE.search(unicodedata.normalize("NFKC", source)):
+    normalized_source = unicodedata.normalize("NFKC", source)
+    if not MENTION_RE.search(normalized_source):
         raise ParseError("missing_required_mention")
-    clean_source = MENTION_RE.sub("", unicodedata.normalize("NFKC", source))
+    # The required mention terminates the score data on its line. Players
+    # often append a note after it ("@萌友小鹿机器人 xxx"); retaining that
+    # suffix would incorrectly turn the preceding player into "玩家xxx".
+    clean_source = "\n".join(
+        MENTION_RE.split(line, maxsplit=1)[0]
+        if MENTION_RE.search(line)
+        else line
+        for line in normalized_source.splitlines()
+    )
 
     # The required mention selects scoring candidates. Determine the scoring
     # model from the eight result rows instead of requiring a fixed title:

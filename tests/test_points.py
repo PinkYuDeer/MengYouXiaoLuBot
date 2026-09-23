@@ -184,6 +184,18 @@ class PointTemplateTest(unittest.TestCase):
         self.assertEqual(record.template_type, "weekday_ranking")
         self.assertEqual(_template_header(content)[1], "新无印")
 
+    def test_text_after_bot_mention_is_not_part_of_last_player_id(self):
+        names = [item.room_nickname.split("#", 1)[0] for item in MEMBERS]
+        content = "八排内战\n队长 新无印\n" + "\n".join(
+            f"第{rank}名:{name}"
+            for rank, name in zip("一二三四五六七", names[:7])
+        ) + f"\n第八名:{names[7]} @萌友小鹿机器人 xxx"
+
+        record = parse_score_message(row("mention-suffix", content), self.index)
+
+        self.assertEqual(record.entries[7].input_id, names[7])
+        self.assertEqual(record.entries[7].member, MEMBERS[7])
+
     def test_member_resolution_cache_uses_normalized_id_and_preserves_input(self):
         with patch.object(
             MemberIndex,
