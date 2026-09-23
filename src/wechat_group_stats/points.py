@@ -151,6 +151,28 @@ class AliasTable:
         }
 
 
+def _deduplicate_alias_rows(rows: Iterable[AliasRow]) -> tuple[AliasRow, ...]:
+    """Remove rows that represent the same alias mapping after normalization.
+
+    Nickname refresh can make two formerly distinct historical rows converge
+    to the same current room nickname. Keep their first occurrence so routine
+    analysis writeback cannot grow exact duplicate CSV rows indefinitely.
+    """
+    unique: list[AliasRow] = []
+    seen: set[tuple[str, str, str]] = set()
+    for row in rows:
+        key = (
+            normalize_identifier(row.template_id),
+            normalize_identifier(row.room_nickname_id),
+            normalize_identifier(row.battle_id),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(row)
+    return tuple(unique)
+
+
 def _room_nickname_keys(room_nickname: str) -> tuple[str, ...]:
     """Lookup keys for a 群昵称ID, most complete first.
 
@@ -167,7 +189,7 @@ def _room_nickname_keys(room_nickname: str) -> tuple[str, ...]:
 
 def _coerce_alias_table(aliases: AliasTable | dict[str, str] | None) -> AliasTable:
     if isinstance(aliases, AliasTable):
-        return aliases
+        return AliasTable(_deduplicate_alias_rows(aliases.rows))
     return AliasTable(
         tuple(
             AliasRow(str(template_id), "", str(battle_id))
@@ -285,7 +307,7 @@ class MemberIndex:
                         room_nickname_id=member.room_nickname,
                     )
             enriched_rows.append(alias_row)
-        self.alias_table = AliasTable(tuple(enriched_rows))
+        self.alias_table = AliasTable(_deduplicate_alias_rows(enriched_rows))
         # Resolution below must use the refreshed rows during this run.  In
         # particular, a stale non-empty room nickname would otherwise keep
         # producing invalid_configured_alias until the next invocation.
@@ -866,7 +888,7 @@ def load_aliases(path: Path | None) -> AliasTable:
             battle_id = str(normalized_row.get(battle_id_column) or "").strip()
             if battle_id and (template_id or room_nickname_id):
                 rows.append(AliasRow(template_id, room_nickname_id, battle_id))
-        return AliasTable(tuple(rows))
+        return AliasTable(_deduplicate_alias_rows(rows))
     with path.open("rb") as handle:
         payload = tomllib.load(handle)
     aliases = payload.get("aliases", {})
@@ -959,6 +981,7 @@ def mention_hold_reason(source: str, timestamp: int) -> str:
 
 
 def write_aliases(path: Path, aliases: AliasTable) -> AliasTable:
+    aliases = AliasTable(_deduplicate_alias_rows(aliases.rows))
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     if path.suffix.casefold() == ".csv":

@@ -691,6 +691,35 @@ class PointTemplateTest(unittest.TestCase):
         self.assertEqual(match.method, "confirmed_alias")
         self.assertEqual(match.confidence, 1.0)
 
+    def test_alias_refresh_deduplicates_rows_that_converge_to_same_nickname(self):
+        member_row = Member(
+            "wxid_meng", "萌萌酱#51887（当前群昵称）", "萌萌酱", "", "", True,
+        )
+        aliases = AliasTable((
+            AliasRow("萌萌", "萌萌酱#51887（旧昵称一）", "萌萌酱#51887"),
+            AliasRow("萌萌", "萌萌酱#51887（旧昵称二）", "萌萌酱#51887"),
+        ))
+
+        index = MemberIndex([member_row], aliases)
+
+        self.assertEqual(index.alias_table.rows, (
+            AliasRow("萌萌", "萌萌酱#51887（当前群昵称）", "萌萌酱#51887"),
+        ))
+
+    def test_alias_csv_write_removes_normalized_exact_duplicates(self):
+        aliases = AliasTable((
+            AliasRow("吹雪", "八重樱吹雪#51273", "八重樱吹雪#51273"),
+            AliasRow(" 吹雪 ", "八重樱吹雪＃51273", "八重樱吹雪＃51273"),
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "aliases.csv"
+
+            written = write_aliases(path, aliases)
+            loaded = load_aliases(path)
+
+        self.assertEqual(len(written.rows), 1)
+        self.assertEqual(loaded, written)
+
     def test_room_only_alias_does_not_jump_to_main_account_when_stale(self):
         alias = AliasRow("", "小号旧群昵称", "主号#5111")
         index = MemberIndex(
