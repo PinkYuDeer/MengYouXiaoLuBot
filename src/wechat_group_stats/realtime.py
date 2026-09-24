@@ -322,6 +322,13 @@ SCOLD_POOL = (
     "朋友，有的人靠实力出名，有的人靠运气出名。你比较有自己的路线喵。",
     "小鹿看了你一会儿，突然觉得酒馆有你在，节目效果确实不用愁喵。",
 )
+VOID_RECEIPT_POOL = (
+    "收到啦！小鹿已经把这张记分单从酒馆账本里划掉了喵。将重新计算 {日期} 的积分。",
+    "好的，这份战报已经作废，小鹿这就重新核对 {日期} 的账本喵。",
+    "记分有误？交给小鹿吧！这条记录已作废，{日期} 的积分将重新计算。",
+    "小鹿已经把这张旧账单撤下啦。稍后会重新结算 {日期} 的积分，请放心喵。",
+    "明白！这份积分记录不再计入账本，小鹿将重新清点 {日期} 的积分。",
+)
 
 # Stable operator-facing IDs.  They deliberately do not expose Python symbol
 # names: administrators can inspect and update wording without knowing the
@@ -343,6 +350,7 @@ STATIC_RANDOM_POOLS: dict[str, tuple[str, Sequence[str]]] = {
     "14": ("夸我·三彩蛋", PRAISE_TRIPLE_POOL),
     "15": ("夸我·场次不足", PRAISE_LOW_GAMES_POOL),
     "16": ("骂我", SCOLD_POOL),
+    "21": ("作废回执", VOID_RECEIPT_POOL),
 }
 CONFIG_RANDOM_POOLS: dict[str, tuple[str, str]] = {
     "17": ("收到报分提示", "received_pool"),
@@ -357,7 +365,7 @@ RANDOM_POOL_TREE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("查询", ("04", "05", "06", "07", "08")),
     ("夸我", ("09", "10", "11", "12", "13", "14", "15")),
     ("互动", ("16",)),
-    ("积分播报", ("17", "18", "19")),
+    ("积分播报", ("17", "18", "19", "21")),
     ("公告", ("20",)),
 )
 
@@ -4371,20 +4379,22 @@ async def handle_manual_void(
     call: Any = mcp_call,
     send_ack: bool = True,
 ) -> RealtimeEvent:
-    created = record_score_invalidation(
+    record_score_invalidation(
         event.room_username,
         event.message_key,
         event.content,
         path=invalidations_path,
     )
     day = event.day
-    text = (
-        f"已作废引用的积分消息 msg-{event.message_key}，"
-        f"将重新计算 {day} 的积分。"
-        if created else
-        f"该积分消息 msg-{event.message_key} 此前已作废，"
-        f"将再次核对 {day} 的积分。"
+    template = _nonrepeating_pool_choice(
+        _random_pool("21", VOID_RECEIPT_POOL),
+        _feedback_key("manual-void-wording", event),
+        state,
+        "manual-void-receipt",
     )
+    text = template.replace("{日期}", day)
+    if "{日期}" not in template and day not in text:
+        text = f"{text}\n重算日期：{day}"
     if send_ack:
         await _send_text_attempt(
             event.room_username,

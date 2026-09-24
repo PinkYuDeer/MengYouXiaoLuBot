@@ -945,8 +945,22 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result, event)
         self.assertEqual(send.await_args.args[0], ROOM)
-        self.assertIn("已作废引用的积分消息 msg-score-message", send.await_args.args[1])
-        self.assertIn("将重新计算", send.await_args.args[1])
+        receipt = send.await_args.args[1]
+        self.assertIn("2026-09-09", receipt)
+        self.assertNotIn("score-message", receipt)
+        self.assertIn(
+            receipt,
+            {
+                template.replace("{日期}", "2026-09-09")
+                for template in realtime.VOID_RECEIPT_POOL
+            },
+        )
+        self.assertEqual(
+            state["feedback_pool_choices"]["manual-void-receipt"].replace(
+                "{日期}", "2026-09-09",
+            ),
+            receipt,
+        )
         self.assertEqual(send.await_args.kwargs["at_user_name"], "玩家#1234")
 
     def test_message_config_uses_formal_delivery_after_cutover(self) -> None:
