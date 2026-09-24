@@ -1226,7 +1226,12 @@ def native_window_manager_class(base: type) -> type:
             WeChat window, so neither wmctrl enumeration nor a best-effort
             Escape sent while another X11 client owns focus can see/close it.
             Activate the known main window immediately before Escape.  On the
-            ordinary conversation view Escape is a harmless no-op.
+            ordinary conversation view Escape is a harmless no-op.  WeChat
+            4.1.13 does not close the embedded ``发送收藏给`` confirmation with
+            Escape, so detect that exact modal after the cheap key press and
+            click its unique ``取消`` button.  This OCR path only runs after a
+            delivery has already failed verification; it never adds latency to
+            the normal send path.
             """
             window_id = str(getattr(self, "window_id", "") or "")
             if not window_id:
@@ -1243,9 +1248,87 @@ def native_window_manager_class(base: type) -> type:
                         min(float(getattr(self, "action_delay", 0.3)), 0.2),
                     )
                 )
+                width = int(getattr(getattr(self, "size_config", None), "width", 0) or 0)
+                height = int(getattr(getattr(self, "size_config", None), "height", 0) or 0)
+                image_processor = getattr(self, "image_processor", None)
+                ocr_processor = getattr(self, "ocr_processor", None)
+                if width > 0 and height > 0 and image_processor and ocr_processor:
+                    region = [
+                        max(0, int(getattr(self, "MSG_TOP_X", 0) or 0) - 220),
+                        max(0, int(height * 0.20)),
+                        width,
+                        max(1, int(height * 0.52)),
+                    ]
+                    region[2] = max(1, width - region[0])
+                    screenshot = image_processor.take_screenshot(region=region)
+                    results = (
+                        ocr_processor.process_image(image=screenshot)
+                        if screenshot is not None
+                        else []
+                    )
+                    labels = [
+                        _native_session_text(item.get("label"))
+                        for item in results or []
+                        if isinstance(item, dict)
+                    ]
+                    combined = "".join(labels)
+                    cancel = [
+                        item
+                        for item in results or []
+                        if isinstance(item, dict)
+                        and _native_session_text(item.get("label")) == "取消"
+                        and isinstance(item.get("pixel_bbox"), (list, tuple))
+                        and len(item.get("pixel_bbox")) >= 4
+                    ]
+                    if "发送收藏给" in combined and len(cancel) == 1:
+                        bbox = cancel[0]["pixel_bbox"]
+                        x = region[0] + int((float(bbox[0]) + float(bbox[2])) / 2)
+                        y = region[1] + int((float(bbox[1]) + float(bbox[3])) / 2)
+                        xfce._xdotool("mousemove", "--sync", str(x), str(y))
+                        xfce._xdotool("click", "1")
+                        self.logger.warning(
+                            "Cancelled embedded WeChat favourite-send confirmation"
+                        )
+                        time.sleep(
+                            max(
+                                0.1,
+                                min(float(getattr(self, "action_delay", 0.3)), 0.3),
+                            )
+                        )
                 return True
             except Exception as exc:
                 self.logger.warning("Failed to dismiss embedded WeChat modal: %s", exc)
+                return False
+
+        def activate_input_box(self, offset_x: int = 0) -> bool:
+            """Focus a safe point inside the text editor, above its toolbar.
+
+            Upstream derives the input Y coordinate from the send-button
+            centre.  In WeChat 4.1.13 that row is the composer toolbar; its
+            default X coordinate lands on the favourites button, and the
+            second click selects a favourite instead of focusing text input.
+            """
+            width = int(getattr(getattr(self, "size_config", None), "width", 0) or 0)
+            height = int(getattr(getattr(self, "size_config", None), "height", 0) or 0)
+            left = int(getattr(self, "MSG_TOP_X", 0) or 0)
+            message_width = int(getattr(self, "MSG_WIDTH", 0) or 0)
+            input_top = int(getattr(self, "MSG_TOP_Y", 0) or 0) + int(
+                getattr(self, "MSG_HEIGHT", 0) or 0
+            )
+            if width < 700 or height < 900 or message_width <= 0 or input_top <= 0:
+                return bool(super().activate_input_box(offset_x=offset_x))
+            x = left + max(80, message_width // 3) + int(offset_x or 0)
+            x = max(left + 80, min(x, width - 150))
+            y = max(input_top + 55, height - 90)
+            y = min(y, height - 65)
+            try:
+                xfce = _native_xfce_module()
+                xfce._xdotool("mousemove", "--sync", str(x), str(y))
+                xfce._xdotool("click", "1")
+                time.sleep(max(0.1, min(float(getattr(self, "action_delay", 0.3)), 0.3)))
+                return True
+            except Exception as exc:
+                self.logger.warning("Failed to focus safe WeChat composer point: %s", exc)
                 return False
 
         def _recover_from_failed_delivery_if_requested(self) -> bool:

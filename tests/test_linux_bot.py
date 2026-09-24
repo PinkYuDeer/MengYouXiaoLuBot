@@ -87,6 +87,72 @@ class NativeMessageSenderTests(unittest.TestCase):
         self.assertEqual(calls[-1], ("click", "1"))
         self.assertIn(("mousemove", "--sync", "536", "1730"), calls)
 
+    def test_plain_text_focus_clicks_above_toolbar(self):
+        calls = []
+
+        class Upstream:
+            logger = SimpleNamespace(warning=lambda *args: None)
+
+            def __init__(self):
+                self.action_delay = 0
+                self.size_config = SimpleNamespace(width=1008, height=1820)
+                self.MSG_TOP_X = 321
+                self.MSG_TOP_Y = 63
+                self.MSG_WIDTH = 687
+                self.MSG_HEIGHT = 1616
+
+            def activate_input_box(self, offset_x=0):
+                calls.append(("fallback", offset_x))
+                return False
+
+        manager = native_window_manager_class(Upstream)()
+        xfce = SimpleNamespace(_xdotool=lambda *args: calls.append(args))
+        with patch(
+            "wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce
+        ), patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(manager.activate_input_box())
+
+        self.assertIn(("mousemove", "--sync", "550", "1734"), calls)
+        self.assertEqual(calls[-1], ("click", "1"))
+        self.assertNotIn(("fallback", 0), calls)
+
+    def test_recovery_clicks_cancel_only_for_favourite_confirmation(self):
+        calls = []
+
+        class Upstream:
+            logger = SimpleNamespace(warning=lambda *args: None)
+
+            def __init__(self):
+                self.action_delay = 0
+                self.window_id = "42"
+                self.size_config = SimpleNamespace(width=1008, height=1820)
+                self.MSG_TOP_X = 321
+                self.image_processor = SimpleNamespace(
+                    take_screenshot=lambda **_kwargs: object()
+                )
+                self.ocr_processor = SimpleNamespace(
+                    process_image=lambda **_kwargs: [
+                        {"label": "发送收藏给“萌友0群”", "pixel_bbox": [80, 120, 360, 155]},
+                        {"label": "取消", "pixel_bbox": [370, 570, 460, 610]},
+                        {"label": "发送", "pixel_bbox": [500, 570, 590, 610]},
+                    ]
+                )
+
+        manager = native_window_manager_class(Upstream)()
+        xfce = SimpleNamespace(
+            _run=lambda *args: calls.append(("run", *args)) or SimpleNamespace(returncode=0),
+            _xdotool=lambda *args: calls.append(args),
+        )
+        with patch(
+            "wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce
+        ), patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(manager._dismiss_in_window_transient())
+
+        self.assertIn(("key", "Escape"), calls)
+        # OCR region begins at x=101, y=364; cancel centre is (415,590).
+        self.assertIn(("mousemove", "--sync", "516", "954"), calls)
+        self.assertEqual(calls[-1], ("click", "1"))
+
     def test_failed_native_mention_degrades_to_a_visible_prefix(self):
         events = []
 
