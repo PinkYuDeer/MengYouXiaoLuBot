@@ -1091,8 +1091,11 @@ def _safe_sender_mention_name(
     return name if members == {sender_username} else ""
 
 
+QUOTED_VOID_COMMANDS = frozenset({"作废", "废除", "取消"})
+
+
 def parse_quoted_void_target(raw_content: str) -> tuple[str, str] | None:
-    """Return ``(target_server_id, quoted_room)`` for an exact quoted “作废”.
+    """Return the exact target for a quoted “作废/废除/取消” reply.
 
     Linux WeChat stores quoted replies as app-message XML (type 57), not as
     ordinary text.  The target server ID is authoritative; quoted display text
@@ -1101,7 +1104,11 @@ def parse_quoted_void_target(raw_content: str) -> tuple[str, str] | None:
     source = str(raw_content or "")
     # Most rows are ordinary text, images or relay XML. Avoid building an XML
     # tree for every captured message in a busy group.
-    if len(source) > 131072 or "<refermsg" not in source or "作废" not in source:
+    if (
+        len(source) > 131072
+        or "<refermsg" not in source
+        or not any(command in source for command in QUOTED_VOID_COMMANDS)
+    ):
         return None
     xml_start = source.find("<?xml")
     if xml_start < 0:
@@ -1116,7 +1123,7 @@ def parse_quoted_void_target(raw_content: str) -> tuple[str, str] | None:
     if appmsg is None or str(appmsg.findtext("type") or "").strip() != "57":
         return None
     title = unicodedata.normalize("NFKC", str(appmsg.findtext("title") or "")).strip()
-    if title != "作废":
+    if title not in QUOTED_VOID_COMMANDS:
         return None
     refermsg = appmsg.find("refermsg")
     if refermsg is None:
@@ -1230,7 +1237,6 @@ def read_new_events(
                 )
                 if (
                     int(target["local_type"]) in (1, 2)
-                    and not bool(target["is_self_sent"])
                     and MENTION_RE.search(target_text)
                     and is_scoring_candidate_text(target_raw, target_content)
                 ):

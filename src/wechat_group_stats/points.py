@@ -1159,7 +1159,7 @@ def _source_text(raw_content: str, content: str) -> str:
 def recognized_score_participant_count(raw_content: str, content: str) -> int:
     """Count structurally recognizable players without resolving identities.
 
-    This is a deliberately cheap gate for bot mentions. Four or more rank
+    This is a deliberately cheap gate for bot mentions. Four or more named
     entries (or two overlay pair rows) are enough to treat an incomplete
     message as a score report worth analysing; ordinary @ commands and chat
     should never become a rejected-car anomaly.
@@ -1179,11 +1179,16 @@ def recognized_score_participant_count(raw_content: str, content: str) -> int:
         return 0
     clean_source = MENTION_RE.sub("", normalized)
     rank_re = re.compile(
-        r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]*\s*([^:：\s].*?)\s*$"
+        r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]*\s*(.*?)\s*$"
     )
-    ranked = sum(
-        1 for line in clean_source.splitlines() if rank_re.match(line.strip())
-    )
+    ranked = 0
+    for line in clean_source.splitlines():
+        match = rank_re.match(line.strip())
+        if match is None:
+            continue
+        input_id = match.group(2).strip().strip(":：;；").strip()
+        if input_id and not _is_unknown_placeholder_id(input_id):
+            ranked += 1
     if ranked:
         return ranked
 
@@ -1223,7 +1228,29 @@ def is_scoring_candidate_text(
     *,
     minimum_participants: int = 4,
 ) -> bool:
-    return recognized_score_participant_count(raw_content, content) >= minimum_participants
+    recognized = recognized_score_participant_count(raw_content, content)
+    if recognized >= minimum_participants:
+        return True
+    if recognized < 1:
+        return False
+    # A complete rank skeleton with many X/blank rows is still a legitimate
+    # partial report. At least one named player is required so an untouched
+    # empty template does not become a score event or operator anomaly.
+    source = unicodedata.normalize("NFKC", _source_text(raw_content, content))
+    if not MENTION_RE.search(source) or BOT_MENU_COMMAND_RE.match(source):
+        return False
+    clean_source = MENTION_RE.sub("", source)
+    rank_re = re.compile(
+        r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]*\s*.*$"
+    )
+    ranks: set[int] = set()
+    for line in clean_source.splitlines():
+        match = rank_re.match(line.strip())
+        if match is None:
+            continue
+        token = match.group(1)
+        ranks.add(int(token) if token.isdigit() else RANK_NAMES[token])
+    return ranks == set(range(1, 9))
 
 
 def _parse_weekend(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
@@ -1344,15 +1371,14 @@ def _parse_ranked_entries(
     point_values: Mapping[int, int],
 ) -> list[ScoreEntry]:
     # Players sometimes omit or repeat the colon ("第一名第五人格启动",
-    # "第二名::MrM"). The anchored rank label is the delimiter.  A *single*
-    # explicitly blank rank row is the community's implicit X marker: it can
-    # be filled from the complete eight-player relay later in the pipeline.
-    # Do not turn two or more blank rows into partial scoring records.
+    # "第二名::MrM"). The anchored rank label is the delimiter. An
+    # explicitly blank rank row is the community's implicit X marker. One can
+    # be filled from a complete eight-player relay; multiple blanks remain
+    # pending while every trustworthy named player is scored immediately.
     rank_re = re.compile(
         r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]*\s*(.*?)\s*$"
     )
     entries: list[ScoreEntry] = []
-    blank_ranks: list[int] = []
     for line in source.splitlines():
         match = rank_re.match(line.strip())
         if not match:
@@ -1362,12 +1388,9 @@ def _parse_ranked_entries(
         if rank not in point_values:
             continue
         # A row such as "第三名：" or "第三名：：" is an intentionally empty
-        # result. Treat it exactly as a literal X, but only after counting
-        # blanks below so two empty rows remain invalid rather than silently
-        # scoring a six-player result.
+        # result. Treat it exactly as a literal X.
         input_id = input_id.strip().strip(";；")
         if not input_id.strip(":：").strip():
-            blank_ranks.append(rank)
             input_id = "x"
             member_match = MatchResult(input_id, None, "unknown_placeholder", 0.0)
         else:
@@ -1394,8 +1417,6 @@ def _parse_ranked_entries(
                 ),
             )
         )
-    if len(blank_ranks) > 1:
-        raise ParseError("multiple_blank_rank_rows", [{"ranks": blank_ranks}])
     return entries
 
 

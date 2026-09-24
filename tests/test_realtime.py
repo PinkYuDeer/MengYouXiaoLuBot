@@ -29,6 +29,7 @@ from wechat_group_stats.realtime import (
     completion_message,
     due_scheduled_messages,
     enqueue_events,
+    handle_manual_void,
     load_realtime_messages,
     load_state,
     parse_pinned_update,
@@ -618,6 +619,22 @@ class RealtimeEventTests(unittest.TestCase):
         self.assertEqual(batch["due_at"], 1120)
         self.assertEqual({row["message_key"] for row in batch["events"]}, {"one", "two"})
 
+    def test_manual_void_uses_same_quiet_window_and_publish_batch_as_scores(self) -> None:
+        state = _new_state()
+        score = RealtimeEvent("message", ROOM, "new-score", 1788883200)
+        void = RealtimeEvent("manual_void", ROOM, "old-score", 1788883260)
+        enqueue_events(state, [score], now=1000, settle_seconds=90)
+        enqueue_events(state, [void], now=1030, settle_seconds=90)
+
+        batch = next(iter(state["pending"].values()))
+        request = realtime._new_publish_request(state, score.day, now=1120)
+
+        self.assertEqual(batch["due_at"], 1120)
+        self.assertEqual(
+            {(event.kind, event.message_key) for event in request.events},
+            {("message", "new-score"), ("manual_void", "old-score")},
+        )
+
     def test_new_room_event_restarts_the_shared_daily_window(self) -> None:
         state = _new_state()
         first = RealtimeEvent("message", ROOM, "old", 1788883200)
@@ -903,6 +920,35 @@ class RealtimeEventTests(unittest.TestCase):
 
 
 class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
+    async def test_manual_void_persists_and_sends_source_room_receipt(self) -> None:
+        event = RealtimeEvent(
+            "manual_void",
+            ROOM,
+            "score-message",
+            1788883200,
+            content="void-command",
+            sender_mention_name="玩家#1234",
+        )
+        state = _new_state()
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "wechat_group_stats.realtime._send_text_attempt",
+            new=mock.AsyncMock(return_value="sent"),
+        ) as send:
+            root = Path(directory)
+            result = await handle_manual_void(
+                event,
+                state,
+                root / "state.json",
+                database=root / "messages.db",
+                invalidations_path=root / "invalidations.csv",
+            )
+
+        self.assertEqual(result, event)
+        self.assertEqual(send.await_args.args[0], ROOM)
+        self.assertIn("已作废引用的积分消息 msg-score-message", send.await_args.args[1])
+        self.assertIn("将重新计算", send.await_args.args[1])
+        self.assertEqual(send.await_args.kwargs["at_user_name"], "玩家#1234")
+
     def test_message_config_uses_formal_delivery_after_cutover(self) -> None:
         config = load_realtime_messages(
             Path(__file__).resolve().parents[1] / "config/在线积分表.json",

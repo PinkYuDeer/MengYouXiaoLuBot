@@ -2005,7 +2005,7 @@ class PointAnalysisTest(unittest.TestCase):
         self.assertFalse(inferred["is_unknown_placeholder"])
         self.assertEqual(result["car_table"][0]["scoring_status"], "已记分")
 
-    def test_multiple_blank_rank_rows_are_rejected(self):
+    def test_multiple_blank_rank_rows_score_known_players_and_leave_x_pending(self):
         names = [item.room_nickname for item in MEMBERS[:6]]
         final = "队长 新无印\n" + "\n".join(
             [
@@ -2029,11 +2029,44 @@ class PointAnalysisTest(unittest.TestCase):
         )
 
         self.assertEqual(result["valid_message_count"], 0)
-        self.assertEqual(result["rejected_message_count"], 1)
+        self.assertEqual(result["pending_message_count"], 1)
+        self.assertEqual(result["rejected_message_count"], 0)
+        self.assertEqual(result["total_points"], 33)
         self.assertEqual(
-            result["rejected_messages"][0]["reason"],
-            "multiple_blank_rank_rows",
+            result["car_table"][0]["pending_ids"],
+            ["第7名（X）", "第8名（X）"],
         )
+
+    def test_one_named_player_and_seven_blank_or_x_rows_is_partial_score(self):
+        final = "队长 新无印\n" + "\n".join([
+            f"第一名：{MEMBERS[0].room_nickname}",
+            "第二名：x",
+            "第三名：×",
+            "第四名：",
+            "第五名：",
+            "第六名：x",
+            "第七名：",
+            "第八名：",
+        ]) + "\n@萌友小鹿机器人"
+        self.connection.execute(
+            "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (ROOM, "mostly-unknown", "wxid_1", "新无印#5001", 1000, 1,
+             final, final, 1, 1, ""),
+        )
+
+        result = analyze_points(
+            self.connection,
+            ROOM,
+            0,
+            2000,
+            timezone=ZoneInfo("Asia/Shanghai"),
+        )
+
+        self.assertEqual(result["candidate_message_count"], 1)
+        self.assertEqual(result["pending_message_count"], 1)
+        self.assertEqual(result["rejected_message_count"], 0)
+        self.assertEqual(result["total_points"], 8)
+        self.assertEqual(len(result["car_table"][0]["pending_ids"]), 7)
 
     def test_omitted_rank_row_still_rejects_incomplete_template(self):
         final = "队长 新无印\n" + "\n".join(

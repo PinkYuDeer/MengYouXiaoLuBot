@@ -99,8 +99,12 @@ class BotCommandParserTests(unittest.TestCase):
                 f"<svrid>{server_id}</svrid><fromusr>{ROOM}</fromusr>"
                 "</refermsg></appmsg></msg>"
             )
-        self.assertEqual(parse_quoted_void_target(source("作废", "123456789")),
-                         ("123456789", ROOM))
+        for command in ("作废", "废除", "取消"):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    parse_quoted_void_target(source(command, "123456789")),
+                    ("123456789", ROOM),
+                )
         self.assertIsNone(parse_quoted_void_target(source("这车作废", "123456789")))
         self.assertIsNone(parse_quoted_void_target(source("作废", "0")))
         self.assertIsNone(parse_quoted_void_target("作废\n引用：玩家: 积分消息"))
@@ -155,6 +159,57 @@ class BotCommandParserTests(unittest.TestCase):
         state = _new_state(message_rowid=cursor)
         later, _, _ = read_new_events(connection, state, [ROOM])
         self.assertEqual(later, [])
+        connection.close()
+
+    def test_quoted_void_can_target_bot_sent_test_score(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        connection.executescript("""
+            create table messages (
+                room_username text, message_key text, server_id text,
+                created_at integer, local_type integer, content text,
+                raw_content text, sender_username text,
+                sender_room_nickname text,
+                sender_room_nickname_is_explicit integer, is_self_sent integer
+            );
+            create table recall_events (
+                room_username text, matched_message_key text, occurred_at integer
+            );
+            create table group_members (
+                room_username text, member_username text, room_nickname text,
+                active integer
+            );
+        """)
+        score = (
+            "【作废功能测试】\n第一名:测试玩家\n第二名:x\n第三名:x\n第四名:x\n"
+            "第五名:x\n第六名:x\n第七名:x\n第八名:x\n@萌友小鹿机器人"
+        )
+        quoted = (
+            f"wxid_sender:\n<msg><appmsg><title>取消</title><type>57</type>"
+            f"<refermsg><svrid>123456789</svrid><fromusr>{ROOM}</fromusr>"
+            "</refermsg></appmsg></msg>"
+        )
+        connection.executemany(
+            "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (ROOM, "123456789", "123456789", EVENT_TIME, 1, score, score,
+                 "wxid-bot", "萌友小鹿机器人", 1, 1),
+                (ROOM, "reply", "987654321", EVENT_TIME + 1, 244813135921,
+                 "取消\n引用：萌友小鹿机器人: ...", quoted,
+                 "wxid-player", "玩家#1234", 1, 0),
+            ],
+        )
+        connection.execute(
+            "insert into group_members values (?, ?, ?, 1)",
+            (ROOM, "wxid-player", "玩家#1234"),
+        )
+
+        events, _, _ = read_new_events(connection, _new_state(), [ROOM])
+
+        self.assertEqual(
+            [(item.kind, item.message_key, item.content) for item in events],
+            [("manual_void", "123456789", "reply")],
+        )
         connection.close()
 
     def test_realtime_season_switches_at_beijing_midnight(self) -> None:
@@ -300,6 +355,20 @@ class BotCommandParserTests(unittest.TestCase):
         self.assertFalse(is_scoring_candidate_text("", three))
         self.assertTrue(is_scoring_candidate_text("", four))
         self.assertTrue(is_scoring_candidate_text("", overlay))
+        mostly_unknown = (
+            "第一名:甲\n第二名:x\n第三名:×\n第四名:\n第五名:\n"
+            "第六名:x\n第七名:\n第八名:\n@萌友小鹿机器人"
+        )
+        self.assertEqual(recognized_score_participant_count("", mostly_unknown), 1)
+        self.assertTrue(is_scoring_candidate_text("", mostly_unknown))
+        self.assertFalse(is_scoring_candidate_text(
+            "",
+            "\n".join([
+                "第一名:", "第二名:x", "第三名:×", "第四名:",
+                "第五名:", "第六名:x", "第七名:", "第八名:",
+                "@萌友小鹿机器人",
+            ]),
+        ))
         self.assertFalse(is_scoring_candidate_text("", "@萌友小鹿机器人 查询积分 玩家#1234"))
         self.assertFalse(is_scoring_candidate_text("", "@萌友小鹿机器人 查询车夫"))
         self.assertFalse(is_scoring_candidate_text("", "@萌友小鹿机器人 夸我"))
