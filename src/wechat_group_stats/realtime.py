@@ -1094,12 +1094,21 @@ def _safe_sender_mention_name(
 QUOTED_VOID_COMMANDS = frozenset({"作废", "废除", "取消"})
 
 
-def parse_quoted_void_target(raw_content: str) -> tuple[str, str] | None:
+@dataclass(frozen=True)
+class QuotedVoidReference:
+    server_id: str
+    room_username: str
+    content: str
+    created_at: int
+
+
+def _parse_quoted_void_reference(raw_content: str) -> QuotedVoidReference | None:
     """Return the exact target for a quoted “作废/废除/取消” reply.
 
     Linux WeChat stores quoted replies as app-message XML (type 57), not as
-    ordinary text.  The target server ID is authoritative; quoted display text
-    is deliberately ignored so two identical score messages cannot be mixed up.
+    ordinary text.  The target server ID is authoritative. Complete quoted
+    content and time are retained only for the strict local-ID fallback used by
+    self-sent messages captured before WeChat assigns their server ID.
     """
     source = str(raw_content or "")
     # Most rows are ordinary text, images or relay XML. Avoid building an XML
@@ -1132,7 +1141,31 @@ def parse_quoted_void_target(raw_content: str) -> tuple[str, str] | None:
     quoted_room = str(refermsg.findtext("fromusr") or "").strip()
     if not re.fullmatch(r"[1-9]\d{5,24}", server_id):
         return None
-    return server_id, quoted_room
+    quoted_content = str(refermsg.findtext("content") or "")
+    quoted_created_at = str(refermsg.findtext("createtime") or "").strip()
+    created_at = int(quoted_created_at) if quoted_created_at.isdigit() else 0
+    return QuotedVoidReference(
+        server_id=server_id,
+        room_username=quoted_room,
+        content=quoted_content,
+        created_at=created_at,
+    )
+
+
+def parse_quoted_void_target(raw_content: str) -> tuple[str, str] | None:
+    """Return the server ID and room recorded by a quoted void command."""
+    reference = _parse_quoted_void_reference(raw_content)
+    if reference is None:
+        return None
+    return reference.server_id, reference.room_username
+
+
+def _quoted_body_key(value: str) -> str:
+    return (
+        unicodedata.normalize("NFKC", str(value or ""))
+        .replace("\r\n", "\n")
+        .strip()
+    )
 
 
 def read_new_events(
@@ -1193,7 +1226,7 @@ def read_new_events(
         # A pasted XML fragment in an ordinary text message is not a WeChat
         # quote and must never gain permission to invalidate another message.
         quoted_void = (
-            parse_quoted_void_target(original_raw_content)
+            _parse_quoted_void_reference(original_raw_content)
             if int(row["local_type"]) not in (1, 2)
             else None
         )
@@ -1201,9 +1234,9 @@ def read_new_events(
             quoted_void is not None
             and room in rooms
             and not bool(row["is_self_sent"])
-            and (not quoted_void[1] or quoted_void[1] == room)
+            and (not quoted_void.room_username or quoted_void.room_username == room)
         ):
-            target_server_id = quoted_void[0]
+            target_server_id = quoted_void.server_id
             server_id_clause = (
                 " or server_id = ?" if "server_id" in message_columns else ""
             )
@@ -1229,6 +1262,39 @@ def read_new_events(
                 """,
                 parameters,
             ).fetchone()
+            # A message sent by this bot can be captured before WeChat assigns
+            # its server ID, leaving only a local:* message key in the collector.
+            # The quote later contains the assigned svrid, so that identifier
+            # cannot resolve the original row.  Fall back only when the quoted
+            # room, timestamp and complete body select exactly one self-sent
+            # row; ambiguity deliberately fails closed.
+            if (
+                target is None
+                and "is_self_sent" in message_columns
+                and quoted_void.created_at > 0
+                and _quoted_body_key(quoted_void.content)
+            ):
+                candidates = connection.execute(
+                    f"""
+                    select message_key, created_at, local_type, content, raw_content,
+                           {sender_columns}
+                    from messages
+                    where room_username = ? and is_self_sent = 1
+                      and created_at between ? and ?
+                    order by rowid desc
+                    """,
+                    (room, quoted_void.created_at - 2, quoted_void.created_at + 2),
+                ).fetchall()
+                quoted_key = _quoted_body_key(quoted_void.content)
+                matches = [
+                    candidate for candidate in candidates
+                    if quoted_key in {
+                        _quoted_body_key(candidate["content"]),
+                        _quoted_body_key(candidate["raw_content"]),
+                    }
+                ]
+                if len(matches) == 1:
+                    target = matches[0]
             if target is not None:
                 target_raw = str(target["raw_content"] or "")
                 target_content = str(target["content"] or "")

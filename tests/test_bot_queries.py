@@ -186,13 +186,14 @@ class BotCommandParserTests(unittest.TestCase):
         )
         quoted = (
             f"wxid_sender:\n<msg><appmsg><title>取消</title><type>57</type>"
-            f"<refermsg><svrid>123456789</svrid><fromusr>{ROOM}</fromusr>"
+            f"<refermsg><svrid>5291259053213214385</svrid><fromusr>{ROOM}</fromusr>"
+            f"<createtime>{EVENT_TIME}</createtime><content>{score}</content>"
             "</refermsg></appmsg></msg>"
         )
         connection.executemany(
             "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                (ROOM, "123456789", "123456789", EVENT_TIME, 1, score, score,
+                (ROOM, "local:7600", "0", EVENT_TIME, 1, score, score,
                  "wxid-bot", "萌友小鹿机器人", 1, 1),
                 (ROOM, "reply", "987654321", EVENT_TIME + 1, 244813135921,
                  "取消\n引用：萌友小鹿机器人: ...", quoted,
@@ -208,8 +209,51 @@ class BotCommandParserTests(unittest.TestCase):
 
         self.assertEqual(
             [(item.kind, item.message_key, item.content) for item in events],
-            [("manual_void", "123456789", "reply")],
+            [("manual_void", "local:7600", "reply")],
         )
+        connection.close()
+
+    def test_quoted_void_self_sent_fallback_fails_closed_when_ambiguous(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        connection.executescript("""
+            create table messages (
+                room_username text, message_key text, server_id text,
+                created_at integer, local_type integer, content text,
+                raw_content text, sender_username text,
+                sender_room_nickname text,
+                sender_room_nickname_is_explicit integer, is_self_sent integer
+            );
+            create table recall_events (
+                room_username text, matched_message_key text, occurred_at integer
+            );
+            create table group_members (
+                room_username text, member_username text, room_nickname text,
+                active integer
+            );
+        """)
+        score = "第一名:甲\n第二名:x\n第三名:x\n第四名:x\n第五名:x\n第六名:x\n第七名:x\n第八名:x\n@萌友小鹿机器人"
+        quoted = (
+            f"<msg><appmsg><title>作废</title><type>57</type><refermsg>"
+            f"<svrid>5291259053213214385</svrid><fromusr>{ROOM}</fromusr>"
+            f"<createtime>{EVENT_TIME}</createtime><content>{score}</content>"
+            "</refermsg></appmsg></msg>"
+        )
+        connection.executemany(
+            "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (ROOM, "local:1", "0", EVENT_TIME, 1, score, score,
+                 "wxid-bot", "萌友小鹿机器人", 1, 1),
+                (ROOM, "local:2", "0", EVENT_TIME, 1, score, score,
+                 "wxid-bot", "萌友小鹿机器人", 1, 1),
+                (ROOM, "reply", "987654321", EVENT_TIME + 1, 244813135921,
+                 "作废", quoted, "wxid-player", "玩家#1234", 1, 0),
+            ],
+        )
+
+        events, _, _ = read_new_events(connection, _new_state(), [ROOM])
+
+        self.assertFalse(any(item.kind == "manual_void" for item in events))
         connection.close()
 
     def test_realtime_season_switches_at_beijing_midnight(self) -> None:
