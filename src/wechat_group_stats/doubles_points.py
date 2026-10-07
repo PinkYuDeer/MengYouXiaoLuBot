@@ -16,7 +16,12 @@ from typing import Any, Callable, Mapping, Sequence
 from openpyxl import Workbook, load_workbook
 
 from . import online_points
-from .points import load_aliases
+from .points import (
+    CAPTAIN_CONFIRMATIONS,
+    SCORE_CONFIRMATIONS,
+    SCORE_INVALIDATIONS,
+    load_aliases,
+)
 from .recall_sync import reconcile_log_line, request_recall_reconcile
 from .stats_cli import connect
 from .workbook_cli import _replace_when_output_is_available, combine_results
@@ -26,6 +31,10 @@ DEFAULT_START = date(2026, 9, 12)
 DEFAULT_OUTPUT = online_points.ROOT / "outputs/online/炉石萌友小酒馆双打积分表-测试发布源.xlsx"
 DEFAULT_NAME = "炉石萌友小酒馆【双打积分表】（小鹿测试版）.xlsx"
 GAMES_PER_SHEET = 50
+# The cache is deliberately a small metadata sidecar, not a second copy of all
+# analysis rows.  Bump this whenever the scoring algorithm or workbook layout
+# changes so a stale sidecar can never suppress a rebuild.
+DOUBLES_ANALYSIS_CACHE_SCHEMA = 1
 
 
 def _slice_matrix(
@@ -190,6 +199,123 @@ def _load_config(path: Path) -> tuple[str, Path, date, str]:
     return url, output.resolve(), start, name
 
 
+def _analysis_cache_path(output: Path) -> Path:
+    return output.with_suffix(".analysis-cache.json")
+
+
+def _read_analysis_cache(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"schema": DOUBLES_ANALYSIS_CACHE_SCHEMA, "seasons": {}}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {"schema": DOUBLES_ANALYSIS_CACHE_SCHEMA, "seasons": {}}
+    if not isinstance(payload, dict) or payload.get("schema") != DOUBLES_ANALYSIS_CACHE_SCHEMA:
+        return {"schema": DOUBLES_ANALYSIS_CACHE_SCHEMA, "seasons": {}}
+    seasons = payload.get("seasons")
+    if not isinstance(seasons, dict):
+        return {"schema": DOUBLES_ANALYSIS_CACHE_SCHEMA, "seasons": {}}
+    return {"schema": DOUBLES_ANALYSIS_CACHE_SCHEMA, "seasons": seasons}
+
+
+def _write_analysis_cache(path: Path, payload: Mapping[str, Any]) -> None:
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def _file_digest(path: Path) -> str:
+    if not path.is_file():
+        return "missing"
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _database_analysis_signature(
+    connection: sqlite3.Connection, start: date, end: date,
+) -> dict[str, int]:
+    """Return a cheap, season-scoped change marker for the read-only database.
+
+    New messages outside this season do not invalidate its cache. Recall events
+    and member-roster changes are included because either can alter old matches.
+    Manual void/confirmation CSVs are covered by the input-file digest below.
+    """
+    start_at, _ = online_points._day_bounds(start)
+    _, end_at = online_points._day_bounds(end)
+    start_at -= 2 * 60 * 60
+    end_at += 2 * 60 * 60
+    message = connection.execute(
+        """
+        select count(*), coalesce(max(rowid), 0), coalesce(max(collected_at), 0),
+               coalesce(sum(is_valid), 0), coalesce(sum(length(raw_content)), 0)
+        from messages where created_at >= ? and created_at < ?
+        """, (start_at, end_at),
+    ).fetchone()
+    recalls = connection.execute(
+        """
+        select count(*), coalesce(max(rowid), 0), coalesce(max(collected_at), 0)
+        from recall_events where occurred_at >= ? and occurred_at < ?
+        """, (start_at, end_at),
+    ).fetchone()
+    members = connection.execute(
+        """
+        select count(*), coalesce(max(last_seen_at), 0),
+               coalesce(sum(length(room_nickname) + length(global_nickname) +
+                           length(remark) + length(alias) + active), 0)
+        from group_members
+        """,
+    ).fetchone()
+    return {
+        "message_count": int(message[0]),
+        "message_rowid": int(message[1]),
+        "message_collected_at": int(message[2]),
+        "message_valid_sum": int(message[3]),
+        "message_text_size": int(message[4]),
+        "recall_count": int(recalls[0]),
+        "recall_rowid": int(recalls[1]),
+        "recall_collected_at": int(recalls[2]),
+        "member_count": int(members[0]),
+        "member_last_seen_at": int(members[1]),
+        "member_text_size": int(members[2]),
+    }
+
+
+def _season_analysis_key(
+    connection: sqlite3.Connection,
+    season: online_points.Season,
+    analysis_end: date,
+    rooms: Sequence[online_points.RoomRow],
+    aliases_path: Path,
+    args: argparse.Namespace,
+) -> str:
+    input_paths = (
+        args.rooms,
+        aliases_path,
+        args.seasons,
+        online_points.DEFAULT_GAME_ADJUSTMENTS,
+        SCORE_CONFIRMATIONS,
+        SCORE_INVALIDATIONS,
+        CAPTAIN_CONFIRMATIONS,
+    )
+    payload = {
+        "schema": DOUBLES_ANALYSIS_CACHE_SCHEMA,
+        "season": [season.name, season.start.isoformat(), season.end.isoformat(), analysis_end.isoformat()],
+        "rooms": [room.room_username for room in rooms],
+        "trust": bool(args.trust),
+        "inputs": {str(path.resolve()): _file_digest(path) for path in input_paths},
+        "database": _database_analysis_signature(connection, season.start, analysis_end),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
 def _save_url(path: Path, url: str) -> None:
     payload = json.loads(path.read_text(encoding="utf-8-sig"))
     payload["doubles_url"] = url
@@ -289,6 +415,12 @@ def run(
 
     output.parent.mkdir(parents=True, exist_ok=True)
     workbook = load_workbook(output) if output.is_file() else Workbook()
+    cache_path = _analysis_cache_path(output)
+    analysis_cache = _read_analysis_cache(cache_path)
+    next_cache: dict[str, Any] = {
+        "schema": DOUBLES_ANALYSIS_CACHE_SCHEMA,
+        "seasons": {},
+    }
     changed = not output.is_file()
     expected_sheets: list[str] = []
     aliases = load_aliases(args.aliases)
@@ -307,9 +439,42 @@ def run(
         )
         if day_result_callback is not None:
             day_result_callback(target_day, day_results)
+        # The day pass may learn a new room-nickname alias.  Season analysis
+        # must use that enriched table, and the cache key must describe the
+        # actual inputs used rather than the object loaded before the day pass.
+        aliases = load_aliases(args.aliases)
         expected_details: list[str] = []
         for season in publication_seasons:
             season_end = min(season.end, analysis_end)
+            cache_key = _season_analysis_key(
+                connection, season, season_end, rooms, args.aliases, args,
+            )
+            cached = analysis_cache["seasons"].get(season.name)
+            cached_names = (
+                cached.get("detail_sheets")
+                if isinstance(cached, dict) and cached.get("key") == cache_key
+                else None
+            )
+            cache_hit = (
+                output.is_file()
+                and isinstance(cached_names, list)
+                and all(isinstance(name, str) and name in workbook.sheetnames for name in cached_names)
+                and (f"{season.name}排行榜" in workbook.sheetnames)
+            )
+            if cache_hit:
+                print(
+                    f"  {season.name}：输入未变化，复用现有 {len(cached_names)} 个明细页，"
+                    "跳过全赛季分析。",
+                    flush=True,
+                )
+                detail_names = list(cached_names)
+                expected_details.extend(detail_names)
+                expected_sheets.extend(detail_names)
+                next_cache["seasons"][season.name] = {
+                    "key": cache_key, "detail_sheets": detail_names,
+                }
+                continue
+
             season_results = online_points._analyze_rooms(
                 connection,
                 rooms,
@@ -326,6 +491,7 @@ def run(
             game_columns = list(points["columns"])[1:-2]
             _reject_suspicious_history_drop(workbook, season, game_columns)
             range_occurrences: defaultdict[tuple[date, date], int] = defaultdict(int)
+            season_detail_names: list[str] = []
             for start_index in range(0, len(game_columns), GAMES_PER_SHEET):
                 end_index = min(start_index + GAMES_PER_SHEET, len(game_columns))
                 chunk_columns = game_columns[start_index:end_index]
@@ -357,8 +523,18 @@ def run(
                         title_override=title,
                     )
                     changed = True
+                season_detail_names.append(name)
                 expected_details.append(name)
                 expected_sheets.append(name)
+            next_cache["seasons"][season.name] = {
+                "key": _season_analysis_key(
+                    connection, season, season_end, rooms, args.aliases, args,
+                ),
+                "detail_sheets": season_detail_names,
+            }
+            # Drop the largest temporary matrices before the next season.  The
+            # scoring result has already been materialized into workbook cells.
+            del season_results, ranks, points
         stale_details = [
             name for name in workbook.sheetnames
             if _is_generated_detail(name, publication_seasons)
@@ -433,6 +609,7 @@ def run(
     else:
         workbook.close()
         online_points._verify_workbook(output, expected_sheets)
+    _write_analysis_cache(cache_path, next_cache)
 
     uploaded = False
     client: online_points.KdocsClient | None = None

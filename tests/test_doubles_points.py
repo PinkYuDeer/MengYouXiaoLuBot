@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import unittest
 from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from openpyxl import Workbook
 
 from wechat_group_stats.doubles_points import (
     GAMES_PER_SHEET,
     _detail_sheet_identity,
+    _analysis_cache_path,
+    _read_analysis_cache,
+    _write_analysis_cache,
     _reject_suspicious_history_drop,
     _seasons_through,
     _slice_matrix,
@@ -17,6 +22,19 @@ from wechat_group_stats.online_points import Season
 
 
 class DoublesWorkbookTest(unittest.TestCase):
+    def test_analysis_cache_is_small_metadata_sidecar_and_round_trips(self) -> None:
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "points.xlsx"
+            cache = _analysis_cache_path(output)
+            payload = {
+                "schema": 1,
+                "seasons": {"S4": {"key": "abc", "detail_sheets": ["S4(10.7)"]}},
+            }
+            _write_analysis_cache(cache, payload)
+
+            self.assertEqual(_read_analysis_cache(cache), payload)
+            self.assertEqual(cache.name, "points.analysis-cache.json")
+
     def test_matrix_is_split_without_losing_totals(self) -> None:
         game_columns = [
             f"3群-车{index:02d}_09-{12 + (index - 1) // 10:02d}_20-00"
