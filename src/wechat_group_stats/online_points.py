@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time as time_module
 import unicodedata
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
@@ -2069,6 +2070,22 @@ class KdocsError(RuntimeError):
     pass
 
 
+KDOCS_TRANSIENT_ERROR_RE = re.compile(
+    r"context deadline exceeded|timed? out|timeout|connection reset|connection refused|"
+    r"temporarily unavailable|service unavailable|bad gateway|gateway timeout|"
+    r"\bHTTP\s*(?:502|503|504)\b",
+    re.I,
+)
+KDOCS_REPLACE_RETRY_DELAYS = (2.0, 5.0)
+
+
+def _is_transient_kdocs_error(error: BaseException) -> bool:
+    """Return whether a failed KDocs request is safe to retry after verification."""
+    return isinstance(error, KdocsError) and bool(
+        KDOCS_TRANSIENT_ERROR_RE.search(str(error))
+    )
+
+
 class KdocsClient:
     def __init__(self, executable: Path | None = None):
         self.executable = executable or self.find_executable()
@@ -2144,14 +2161,36 @@ class KdocsClient:
     def replace(self, info: Mapping[str, Any], source: Path) -> str:
         payload = source.read_bytes()
         digest = hashlib.sha1(payload).hexdigest()
-        self.call(
-            "drive",
-            "upload-replace-file",
-            {
-                "file_id": str(info["id"]),
-                "content_base64": base64.b64encode(payload).decode("ascii"),
-            },
-        )
+        request = {
+            "file_id": str(info["id"]),
+            "content_base64": base64.b64encode(payload).decode("ascii"),
+        }
+        link_url = str(info.get("link_url") or "")
+        for attempt in range(len(KDOCS_REPLACE_RETRY_DELAYS) + 1):
+            try:
+                self.call("drive", "upload-replace-file", request)
+                break
+            except KdocsError as error:
+                if not _is_transient_kdocs_error(error) or attempt >= len(
+                    KDOCS_REPLACE_RETRY_DELAYS
+                ):
+                    raise
+                # The gateway can time out after accepting the upload.  Read
+                # the remote hash before retrying so a completed request is
+                # never sent again just because its response was lost.
+                if link_url:
+                    try:
+                        observed = self.file_info(link_url)
+                    except KdocsError as verify_error:
+                        if not _is_transient_kdocs_error(verify_error):
+                            raise
+                    else:
+                        remote_digest = _cloud_digest(
+                            (observed.get("hash") or {}).get("sum")
+                        )
+                        if remote_digest and remote_digest == digest:
+                            return digest
+                time_module.sleep(KDOCS_REPLACE_RETRY_DELAYS[attempt])
         verified = self.file_info(str(info.get("link_url") or ""))
         cloud_digest = str((verified.get("hash") or {}).get("sum") or "")
         if cloud_digest and cloud_digest.casefold() != digest.casefold():

@@ -38,6 +38,9 @@ from wechat_group_stats.online_points import (
     _sheet_day,
     _sync_points_daily_from_cloud,
     _hide_leaderboard_total_column,
+    KdocsClient,
+    KdocsError,
+    _is_transient_kdocs_error,
     _seasons_started_through,
     apply_game_adjustments,
     daily_rows,
@@ -95,6 +98,67 @@ class SeasonConfigTest(unittest.TestCase):
         self.assertEqual(selected.name, "S2")
         self.assertEqual(selected.automatic_start, date(2026, 7, 20))
         self.assertEqual(seasons[0].legacy_sheets, ("old",))
+
+
+class KdocsUploadRetryTest(unittest.TestCase):
+    def test_transient_timeout_accepts_upload_when_remote_hash_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "points.xlsx"
+            source.write_bytes(b"known-good-workbook")
+            digest = hashlib.sha1(source.read_bytes()).hexdigest()
+            client = KdocsClient.__new__(KdocsClient)
+            calls = []
+            client.call = lambda service, action, payload: calls.append(action) or (_ for _ in ()).throw(
+                KdocsError("金山文档调用失败：context deadline exceeded while awaiting headers")
+            )
+            client.file_info = lambda _url: {"hash": {"sum": digest}}
+
+            with patch("wechat_group_stats.online_points.time_module.sleep") as sleep:
+                self.assertEqual(
+                    client.replace(
+                        {"id": "file-1", "link_url": "https://kdocs.test/file"},
+                        source,
+                    ),
+                    digest,
+                )
+
+        self.assertEqual(calls, ["upload-replace-file"])
+        sleep.assert_not_called()
+
+    def test_transient_timeout_retries_only_after_remote_hash_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "points.xlsx"
+            source.write_bytes(b"new-workbook")
+            digest = hashlib.sha1(source.read_bytes()).hexdigest()
+            client = KdocsClient.__new__(KdocsClient)
+            calls = []
+            remote_hashes = iter(["old-hash", digest])
+
+            def call(_service, action, _payload):
+                calls.append(action)
+                if len(calls) == 1:
+                    raise KdocsError("drive.upload-replace-file: context deadline exceeded")
+                return {"ok": True}
+
+            client.call = call
+            client.file_info = lambda _url: {"hash": {"sum": next(remote_hashes)}}
+
+            with patch("wechat_group_stats.online_points.time_module.sleep") as sleep:
+                self.assertEqual(
+                    client.replace(
+                        {"id": "file-1", "link_url": "https://kdocs.test/file"},
+                        source,
+                    ),
+                    digest,
+                )
+
+        self.assertEqual(calls, ["upload-replace-file", "upload-replace-file"])
+        sleep.assert_called_once_with(2.0)
+
+    def test_non_transient_kdocs_error_is_not_retried(self) -> None:
+        error = KdocsError("金山文档调用失败（drive.upload-replace-file）：HTTP 401 Unauthorized")
+        self.assertFalse(_is_transient_kdocs_error(error))
+        self.assertTrue(_is_transient_kdocs_error(KdocsError("context deadline exceeded")))
 
     def test_cloud_daily_matrices_exclude_target_and_keep_typed_values(self) -> None:
         seasons = (
