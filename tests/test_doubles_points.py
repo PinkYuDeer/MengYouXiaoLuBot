@@ -13,6 +13,7 @@ from wechat_group_stats.doubles_points import (
     _analysis_cache_path,
     _read_analysis_cache,
     _write_analysis_cache,
+    DOUBLES_ANALYSIS_CACHE_SCHEMA,
     _reject_suspicious_history_drop,
     _seasons_through,
     _slice_matrix,
@@ -27,7 +28,7 @@ class DoublesWorkbookTest(unittest.TestCase):
             output = Path(directory) / "points.xlsx"
             cache = _analysis_cache_path(output)
             payload = {
-                "schema": 1,
+                "schema": DOUBLES_ANALYSIS_CACHE_SCHEMA,
                 "seasons": {"S4": {"key": "abc", "detail_sheets": ["S4(10.7)"]}},
             }
             _write_analysis_cache(cache, payload)

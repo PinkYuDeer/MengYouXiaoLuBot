@@ -34,7 +34,7 @@ GAMES_PER_SHEET = 50
 # The cache is deliberately a small metadata sidecar, not a second copy of all
 # analysis rows.  Bump this whenever the scoring algorithm or workbook layout
 # changes so a stale sidecar can never suppress a rebuild.
-DOUBLES_ANALYSIS_CACHE_SCHEMA = 1
+DOUBLES_ANALYSIS_CACHE_SCHEMA = 2
 
 
 def _slice_matrix(
