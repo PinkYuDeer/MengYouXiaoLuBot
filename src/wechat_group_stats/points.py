@@ -2284,6 +2284,7 @@ def analyze_points(
     score_confirmations_path: Path = SCORE_CONFIRMATIONS,
     score_invalidations_path: Path = SCORE_INVALIDATIONS,
     captain_confirmations_path: Path = CAPTAIN_CONFIRMATIONS,
+    compact: bool = False,
 ) -> dict[str, Any]:
     def notify(percent: int, message: str) -> None:
         if progress:
@@ -2489,15 +2490,33 @@ def analyze_points(
     notify(78, "Building rank and points tables")
     for row in rejected:
         row["sent_at"] = _format_time(row["created_at"], timezone)
-    all_messages = _all_message_payloads(
-        all_rows,
-        kept,
-        pending,
-        deduplicated,
-        rejected,
-        timezone,
-    )
-    notify(86, f"Classified {len(all_messages)} messages")
+    if compact:
+        # Doubles season rebuilds only need the two matrices.  The detailed
+        # payloads are still generated for the target-day pass, while this
+        # branch avoids retaining every message/car audit row for a historical
+        # season in the realtime worker's heap.
+        all_messages: list[dict[str, Any]] = []
+        valid_messages: list[dict[str, Any]] = []
+        pending_messages: list[dict[str, Any]] = []
+        pending_matches: list[dict[str, Any]] = []
+        auto_confirmed_matches: list[dict[str, Any]] = []
+        used_aliases: list[dict[str, Any]] = []
+        deduplicated_messages: list[dict[str, Any]] = []
+        rejected_messages: list[dict[str, Any]] = []
+        car_table: list[dict[str, Any]] = []
+        notify(86, f"Classified {len(all_rows)} messages (compact)")
+    else:
+        valid_messages = [_record_payload(record, timezone) for record in kept]
+        pending_messages = [_record_payload(record, timezone) for record in pending]
+        all_messages = _all_message_payloads(
+            all_rows,
+            kept,
+            pending,
+            deduplicated,
+            rejected,
+            timezone,
+        )
+        notify(86, f"Classified {len(all_messages)} messages")
     pending_ids_by_key = {
         record.message_key: list(
             dict.fromkeys(
@@ -2514,17 +2533,19 @@ def analyze_points(
         )
         for record in pending
     }
-    car_table = _build_car_table_payloads(
-        structurally_valid,
-        all_rows,
-        member_index,
-        timezone,
-        valid_keys={record.message_key for record in kept},
-        pending_ids_by_key=pending_ids_by_key,
-        captain_confirmations=captain_confirmations,
-    )
-    notify(96, f"Built {len(car_table)} car rows")
+    if not compact:
+        car_table = _build_car_table_payloads(
+            structurally_valid,
+            all_rows,
+            member_index,
+            timezone,
+            valid_keys={record.message_key for record in kept},
+            pending_ids_by_key=pending_ids_by_key,
+            captain_confirmations=captain_confirmations,
+        )
+        notify(96, f"Built {len(car_table)} car rows")
     total_points = sum(int(row.get("合计") or 0) for row in points_table["rows"])
+    all_message_count = len(all_rows) if compact else len(all_messages)
     display_start_timestamp = (
         int(all_rows[0]["created_at"])
         if start_timestamp == 0 and all_rows
@@ -2544,7 +2565,7 @@ def analyze_points(
         "trust_context": trust_context,
         "candidate_message_count": len(rows),
         "car_count": len(structurally_valid),
-        "all_message_count": len(all_messages),
+        "all_message_count": all_message_count,
         "valid_message_count": len(kept),
         "pending_message_count": len(pending),
         "counted_member_count": len(points_table["rows"]),
@@ -2552,17 +2573,13 @@ def analyze_points(
         "deduplicated_message_count": len(deduplicated),
         "cross_room_deduplicated_message_count": len(cross_room_duplicates),
         "rejected_message_count": len(rejected),
-        "valid_messages": [_record_payload(record, timezone) for record in kept],
-        "pending_messages": [_record_payload(record, timezone) for record in pending],
-        "pending_matches": _pending_match_payloads(
-            pending,
-            timezone,
-            trust_context=trust_context,
+        "valid_messages": valid_messages,
+        "pending_messages": pending_messages,
+        "pending_matches": pending_matches if compact else _pending_match_payloads(
+            pending, timezone, trust_context=trust_context,
         ),
-        "auto_confirmed_matches": _auto_confirmed_match_payloads(
-            kept,
-            timezone,
-            enabled=trust_context,
+        "auto_confirmed_matches": auto_confirmed_matches if compact else _auto_confirmed_match_payloads(
+            kept, timezone, enabled=trust_context,
         ),
         "aliases_table": [
             {
@@ -2578,7 +2595,7 @@ def analyze_points(
                 ),
             )
         ],
-        "used_aliases": [
+        "used_aliases": used_aliases if compact else [
             {
                 "template_id": row.template_id,
                 "room_nickname_id": row.room_nickname_id,
@@ -2591,8 +2608,10 @@ def analyze_points(
             )
         ],
         "car_table": car_table,
-        "deduplicated_messages": [_record_payload(record, timezone) for record in deduplicated],
-        "rejected_messages": rejected,
+        "deduplicated_messages": deduplicated_messages if compact else [
+            _record_payload(record, timezone) for record in deduplicated
+        ],
+        "rejected_messages": rejected_messages if compact else rejected,
         "all_messages": all_messages,
         "rank_table": rank_table,
         "points_table": points_table,

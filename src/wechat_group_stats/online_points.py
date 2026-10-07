@@ -716,6 +716,7 @@ def _analyze_rooms(
     label: str,
     *,
     aliases_path: Path | None = None,
+    compact: bool = False,
 ) -> list[dict[str, Any]]:
     start, _ = _day_bounds(start_day)
     _, end = _day_bounds(end_day)
@@ -731,6 +732,7 @@ def _analyze_rooms(
             timezone=TIMEZONE,
             aliases=enriched_aliases,
             trust_context=trust,
+            compact=compact,
         )
         alias_rows = result.get("aliases_table")
         if isinstance(alias_rows, list):

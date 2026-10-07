@@ -484,6 +484,7 @@ def run(
                 args.trust,
                 f"双打{season.name}赛季积分",
                 aliases_path=args.aliases,
+                compact=True,
             )
             ranks, points = combine_results(season_results)
             ranks = _sort_matrix_game_columns(ranks, season)
