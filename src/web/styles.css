@@ -257,7 +257,7 @@ input, select, textarea { min-width: 0; max-width: 100%; color: var(--ink); back
 .hero-viewport { position: sticky; top: var(--nav-height,84px); height: calc(100svh - var(--nav-height,84px)); overflow: hidden; isolation: isolate; }
 .hero-background { transform: translate3d(calc(var(--mouse-x) * -.65),calc(var(--mouse-y) * -.65),0) scale(calc(1.08 - var(--entry) * .045)); will-change: transform; }
 .hero-background::after { background: linear-gradient(90deg,#1c142ed9 0%,#221535a0 38%,#211a3026 73%),linear-gradient(0deg,#181422,transparent 30%); }
-.door-stage { position: absolute; inset: auto 0 0; height: auto; aspect-ratio: 16 / 9; max-height: 100%; perspective: 1300px; transform: translate3d(var(--mouse-x),var(--mouse-y),0); opacity: clamp(0,calc((1 - var(--entry)) * 4),1); pointer-events: none; }
+.door-stage { position: absolute; inset: auto 0 0; height: auto; aspect-ratio: 16 / 9; max-height: 100%; perspective: 1300px; transform: translate3d(calc(var(--mouse-x) * -.1),calc(var(--mouse-y) * -.1),0); opacity: clamp(0,calc((1 - var(--entry)) * 4),1); pointer-events: none; }
 .door-leaf { position: absolute; width: 50%; height: 100%; top: 0; background: url("assets/tavern-doors.webp") 0 0 / 200% 100% no-repeat; backface-visibility: hidden; will-change: transform; }
 .door-left { left: 0; transform-origin: left center; transform: rotateY(calc(var(--entry) * 103deg)); }
 .door-right { right: 0; background-position: right top; transform-origin: right center; transform: rotateY(calc(var(--entry) * -103deg)); }

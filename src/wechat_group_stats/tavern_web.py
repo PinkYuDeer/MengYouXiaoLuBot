@@ -358,8 +358,9 @@ class RoomStore:
             return self._get_room(connection, room_id)
 
     @staticmethod
-    def _require_captain(room: Mapping[str, Any], profile: Mapping[str, str]) -> None:
-        if profile["id"] != room["captain_id"]:
+    def _require_captain(room: Mapping[str, Any], profile: Mapping[str, str], *, allow_same_identity: bool = False) -> None:
+        same_identity = allow_same_identity and profile["battletag"].casefold() == room["captain_tag"].casefold()
+        if profile["id"] != room["captain_id"] and not same_identity:
             raise TavernError("只有这辆车的队长可以执行此操作", 403)
 
     @staticmethod
@@ -388,7 +389,7 @@ class RoomStore:
             if action in {"eliminate", "undo", "finish"} and room["status"] != "playing":
                 raise TavernError("比赛尚未开始", 409)
             if action not in {"join", "leave"}:
-                self._require_captain(room, profile)
+                self._require_captain(room, profile, allow_same_identity=action == "cancel")
             if action == "join":
                 if any(player["id"] == profile["id"] for player in room["players"]):
                     raise TavernError("你已经在这辆车中", 409)

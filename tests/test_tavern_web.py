@@ -117,6 +117,16 @@ class RoomStoreTest(unittest.TestCase):
         self.assertIsNone(self.store.session(token))
         self.store.delete_session(token)
 
+    def test_same_battletag_session_can_cancel_own_waiting_room(self):
+        room = self.create_room()
+        _, second_token = self.store.create_session("队长#1000")
+        self.assertIsNone(self.store.action(second_token, room["id"], action="cancel", revision=room["revision"]))
+
+    def test_same_battletag_session_cannot_control_playing_room(self):
+        room, _ = self.started_room()
+        _, second_token = self.store.create_session("队长#1000")
+        self.assert_error(403, self.store.action, second_token, room["id"], action="eliminate", revision=room["revision"], target=room["players"][0]["id"])
+
     def test_group_mode_and_title_validation(self):
         for group, mode in [("5", "solo"), ("all", "solo"), (True, "solo"), ("3", "solo"), ("3", "overlay"), ("1", "unknown"), ("1", [])]:
             with self.subTest(group=group, mode=mode):
@@ -200,7 +210,7 @@ class RoomStoreTest(unittest.TestCase):
         room, tokens = self.filled_room()
         _, impostor = self.store.create_session(self.captain["battletag"])
         for token in [tokens[1], impostor]:
-            for action in ["start", "shuffle", "cancel"]:
+            for action in ["start", "shuffle"]:
                 self.assert_error(403, self.store.action, token, room["id"], action=action, revision=room["revision"])
         self.assert_error(401, self.store.action, self.captain["id"], room["id"], action="start", revision=room["revision"])
         self.assertEqual(self.store.get_room(room["id"]), room)
