@@ -98,8 +98,10 @@
   }
   async function api(path, body, method = "GET") {
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 10000);
+    const basePath = location.pathname === "/meng" || location.pathname.startsWith("/meng/") ? "/meng" : "";
+    const requestPath = basePath && path.startsWith("/api/") ? `${basePath}${path}` : path;
     try {
-      const response = await fetch(path, { method, credentials: "same-origin", cache: "no-store", signal: controller.signal, ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) });
+      const response = await fetch(requestPath, { method, credentials: "same-origin", cache: "no-store", signal: controller.signal, ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) });
       const data = await response.json(); connection(true);
       if (!response.ok) { const error = new Error(data.error || "操作未成功，请重试"); error.status = response.status; throw error; }
       return data;

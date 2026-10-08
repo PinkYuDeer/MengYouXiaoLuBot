@@ -25,7 +25,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import ClientDisconnect, Request
-from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
@@ -595,7 +595,8 @@ def _origin(value: str) -> tuple[str, str, int | None] | None:
 
 class RequestSafetyMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: Callable[..., Any]) -> Response:
-        if request.url.path.startswith("/api/") and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        is_api = request.url.path.startswith(("/api/", "/meng/api/"))
+        if is_api and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             expected = _origin(f"{request.url.scheme}://{request.url.netloc}")
             if not expected or _origin(request.headers.get("origin", "")) != expected:
                 return _error("请从本站页面执行操作，跨站请求已拒绝", 403)
@@ -606,7 +607,7 @@ class RequestSafetyMiddleware(BaseHTTPMiddleware):
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "same-origin"
         response.headers["Content-Security-Policy"] = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
-        if request.url.path.startswith("/api/"):
+        if is_api:
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -698,6 +699,11 @@ def create_app(database: str | Path = DEFAULT_DATABASE, *, static_directory: str
             raise HTTPException(404)
         return FileResponse(path)
 
+    async def meng_redirect(request: Request) -> Response:
+        # Keep relative asset URLs under the /meng namespace.  The query string
+        # (including room short codes) is preserved by Starlette's URL builder.
+        return RedirectResponse(url=request.url.replace(path="/meng/"), status_code=307)
+
     async def handle_tavern_error(request: Request, error: TavernError) -> Response:
         return _error(str(error), error.status_code)
 
@@ -719,7 +725,15 @@ def create_app(database: str | Path = DEFAULT_DATABASE, *, static_directory: str
             Route("/api/rooms", rooms, methods=["GET", "POST"]),
             Route("/api/rooms/{room_id}", room, methods=["GET"]),
             Route("/api/rooms/{room_id}/actions", action, methods=["POST"]),
+            Route("/meng/api/health", health, methods=["GET"]),
+            Route("/meng/api/session", session, methods=["GET", "POST", "DELETE"]),
+            Route("/meng/api/rooms", rooms, methods=["GET", "POST"]),
+            Route("/meng/api/rooms/{room_id}", room, methods=["GET"]),
+            Route("/meng/api/rooms/{room_id}/actions", action, methods=["POST"]),
             Route("/", index, methods=["GET"]),
+            Route("/meng", meng_redirect, methods=["GET"]),
+            Route("/meng/", index, methods=["GET"]),
+            Mount("/meng", app=StaticFiles(directory=static_directory, check_dir=False)),
             Mount("/", app=StaticFiles(directory=static_directory, check_dir=False)),
         ],
         exception_handlers={TavernError: handle_tavern_error, HTTPException: handle_http_error,

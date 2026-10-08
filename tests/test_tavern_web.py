@@ -456,6 +456,19 @@ class TavernApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["cache-control"], "no-store")
         self.assertEqual(response.headers["x-content-type-options"], "nosniff")
 
+    async def test_meng_namespace_serves_relative_assets_and_api_aliases(self):
+        redirect = await self.client.get("/meng?r=ABC234")
+        self.assertEqual(redirect.status_code, 307)
+        self.assertEqual(redirect.headers["location"], "http://testserver/meng/?r=ABC234")
+        self.assertEqual((await self.client.get("/meng/")).status_code, 200)
+        self.assertEqual((await self.client.get("/meng/app.js")).status_code, 200)
+        self.assertEqual((await self.client.get("/meng/api/health")).json(), {"status": "ok"})
+        response = await self.client.post("/meng/api/session", json={"battletag": "萌友#1234"}, headers={"Origin": "https://evil.example"})
+        self.assertEqual(response.status_code, 403)
+        response = await self.client.post("/meng/api/session", json={"battletag": "萌友#1234"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((await self.client.get("/meng/api/session")).json(), {"profile": response.json()["profile"]})
+
     async def test_secure_cookie_on_https(self):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="https://testserver",
                                      headers={"Origin": "https://testserver"}) as client:
