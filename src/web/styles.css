@@ -342,8 +342,9 @@ input, select, textarea { min-width: 0; max-width: 100%; color: var(--ink); back
 [data-theme="light"] .seat-color-7 { background: #e8e0ef; }
 .player-card.out { filter: saturate(.18) grayscale(.55); opacity: .62; background: linear-gradient(145deg,#54545d,#262630 58%,#17171d 100%); border-color: #8e8e9a66; }
 button.player-card.out:not(:disabled) { cursor: pointer; }
-button.player-card.out:not(:disabled):hover, button.player-card.out:not(:disabled):focus-visible { filter: saturate(.6) grayscale(.15); opacity: .95; border-color: #e36f76; box-shadow: inset 0 0 25px #b83d4c66, inset 0 0 0 1px #f29a9a99, 0 0 26px #b83d4c55, 0 10px 24px #07050f35; }
-button.player-card.elimination-target:not(.out):not(:disabled):hover, button.player-card.elimination-target:not(.out):not(:disabled):focus-visible { border-color: #e36f76; box-shadow: inset 0 0 25px #b83d4c4d, inset 0 0 0 1px #f29a9a88, 0 0 26px #b83d4c4d, 0 10px 24px #07050f35; }
+button.player-card.out:not(:disabled):hover, button.player-card.out:not(:disabled):focus-visible { filter: saturate(.6) grayscale(.15); opacity: .95; border-color: #ff6875; box-shadow: inset 0 0 0 2px #ff7b83aa, inset 0 0 32px 9px #c62d4fa8, inset 0 -18px 28px #4e102388, 0 0 30px #db3b5f82, 0 10px 24px #07050f35; }
+button.player-card.elimination-target:not(.out):not(:disabled):hover, button.player-card.elimination-target:not(.out):not(:disabled):focus-visible { border-color: #ff6875; background: radial-gradient(circle at 50% 52%,#b5284938 0%,transparent 64%),linear-gradient(145deg,var(--card-a) 0%,var(--card-b) 58%,#171525 100%); box-shadow: inset 0 0 0 2px #ff7b83cc, inset 0 0 32px 9px #c62d4fa8, inset 0 -18px 28px #4e102388, 0 0 30px #db3b5f82, 0 10px 24px #07050f35; }
+button.player-card.elimination-target:not(.out):not(:disabled):hover::after, button.player-card.elimination-target:not(.out):not(:disabled):focus-visible::after { content: ""; position: absolute; inset: 7px; border: 1px solid #ff8188b8; border-radius: 7px; box-shadow: inset 0 0 18px #ed3b587a; pointer-events: none; }
 .player-card.winner { border: 2px solid var(--gold); }
 .player-card.captain:not(.winner) { border-color: #edcb7070; }
 .page-wrap:has(.progress-steps) .page-heading h1 { font-size: clamp(29px,3.3vw,45px); }
