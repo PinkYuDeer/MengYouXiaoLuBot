@@ -105,6 +105,11 @@ h3 { font-size: 19px; line-height: 1.4; }
 .notice-panel { padding: 28px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
 .notice-panel h3 { margin-top: 7px; margin-bottom: 14px; }
 .notice-panel p { color: var(--muted); font-size: 13px; margin-top: 12px; }
+.demo-notice { display: flex; gap: 14px; align-items: flex-start; margin: 0 0 25px; padding: 15px 18px; border: 1px solid #b99a5c66; border-radius: 10px; background: linear-gradient(120deg, #2d2541cc, #171525cc); }
+.demo-notice > span { color: var(--gold); font-size: 22px; line-height: 1; }
+.demo-notice b { color: var(--ink); }
+.demo-notice p { color: var(--muted); font-size: 12px; margin-top: 5px; }
+.demo-steps small { display: block; color: var(--muted); margin-top: 4px; }
 .reward-types { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 17px; }
 .reward-types span { border: 1px solid var(--line); padding: 4px 10px; border-radius: 4px; font-size: 12px; }
 .resource-banner { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-bottom: 24px; }
@@ -205,6 +210,11 @@ button.player-card.swap-target { cursor: pointer; }
 .player-name { font-size: 14px; font-weight: 650; line-height: 1.5; }
 .player-tag { font-size: 11px; color: var(--muted); line-height: 1.5; }
 .player-state { margin-top: auto; color: var(--muted); font-size: 11px; }
+.state-hover { display: none; }
+button.player-card.elimination-target:not(.out):not(:disabled):hover .state-default,
+button.player-card.elimination-target:not(.out):not(:disabled):focus-visible .state-default { display: none; }
+button.player-card.elimination-target:not(.out):not(:disabled):hover .state-hover,
+button.player-card.elimination-target:not(.out):not(:disabled):focus-visible .state-hover { display: inline; }
 .card-action, .player-copy { position: relative; z-index: 4; display: inline-flex; align-items: center; justify-content: center; border: 1px solid #d7b76e99; background: #171323cc; color: #f4d98f; border-radius: 999px; cursor: pointer; user-select: none; }
 .card-action { padding: 4px 12px; margin-top: 5px; font-size: 10px; letter-spacing: .08em; }
 .card-action:hover, .card-action:focus-visible { border-color: var(--gold); background: #2a203b; }
@@ -342,9 +352,8 @@ input, select, textarea { min-width: 0; max-width: 100%; color: var(--ink); back
 [data-theme="light"] .seat-color-7 { background: #e8e0ef; }
 .player-card.out { filter: saturate(.18) grayscale(.55); opacity: .62; background: linear-gradient(145deg,#54545d,#262630 58%,#17171d 100%); border-color: #8e8e9a66; }
 button.player-card.out:not(:disabled) { cursor: pointer; }
-button.player-card.out:not(:disabled):hover, button.player-card.out:not(:disabled):focus-visible { filter: saturate(.6) grayscale(.15); opacity: .95; border-color: #ff6875; box-shadow: inset 0 0 0 2px #ff7b83aa, inset 0 0 32px 9px #c62d4fa8, inset 0 -18px 28px #4e102388, 0 0 30px #db3b5f82, 0 10px 24px #07050f35; }
-button.player-card.elimination-target:not(.out):not(:disabled):hover, button.player-card.elimination-target:not(.out):not(:disabled):focus-visible { border-color: #ff6875; background: radial-gradient(circle at 50% 52%,#b5284938 0%,transparent 64%),linear-gradient(145deg,var(--card-a) 0%,var(--card-b) 58%,#171525 100%); box-shadow: inset 0 0 0 2px #ff7b83cc, inset 0 0 32px 9px #c62d4fa8, inset 0 -18px 28px #4e102388, 0 0 30px #db3b5f82, 0 10px 24px #07050f35; }
-button.player-card.elimination-target:not(.out):not(:disabled):hover::after, button.player-card.elimination-target:not(.out):not(:disabled):focus-visible::after { content: ""; position: absolute; inset: 7px; border: 1px solid #ff8188b8; border-radius: 7px; box-shadow: inset 0 0 18px #ed3b587a; pointer-events: none; }
+button.player-card.out:not(:disabled):hover, button.player-card.out:not(:disabled):focus-visible { filter: saturate(.6) grayscale(.15); opacity: .95; border-color: #ff6875; box-shadow: inset 0 0 32px 9px #c62d4fa8, inset 0 -18px 28px #4e102388, 0 0 30px #db3b5f82, 0 10px 24px #07050f35; }
+button.player-card.elimination-target:not(.out):not(:disabled):hover, button.player-card.elimination-target:not(.out):not(:disabled):focus-visible { border-color: #ff6875; background: radial-gradient(circle at 50% 52%,#b5284938 0%,transparent 64%),linear-gradient(145deg,var(--card-a) 0%,var(--card-b) 58%,#171525 100%); box-shadow: inset 0 0 32px 9px #c62d4fa8, inset 0 -18px 28px #4e102388, 0 0 30px #db3b5f82, 0 10px 24px #07050f35; }
 .player-card.winner { border: 2px solid var(--gold); }
 .player-card.captain:not(.winner) { border-color: #edcb7070; }
 .page-wrap:has(.progress-steps) .page-heading h1 { font-size: clamp(29px,3.3vw,45px); }

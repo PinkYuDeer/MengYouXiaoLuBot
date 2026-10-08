@@ -2,10 +2,11 @@
   "use strict";
   const T = window.Tavern, E = T.escape, app = document.getElementById("app");
   const modal = document.getElementById("modal"), toastEl = document.getElementById("toast");
-  const state = { profile: null, rooms: [], room: null, filter: "all", group: "all", busy: false, signature: "", epoch: 0 };
+  const state = { profile: null, rooms: [], room: null, demo: null, filter: "all", group: "all", busy: false, signature: "", epoch: 0 };
   let toastTimer, identityCallback = null, sceneCleanup = null;
   const GROUPS = ["2", "4", "3", "1", "6", "7", "0"];
   const CREATE_GROUPS = ["2", "4"];
+  const DEMO_NAMES = ["云上听风", "暮色长歌", "青岚入梦", "星河拾光", "松间照影", "浮生若梦", "月下观澜", "清霜落笔", "南枝寄雪", "澄怀观道", "一枕星河", "远山含黛"];
   const LINKS = [
     ["①", "内战积分表", "单打赛季积分与排名", "https://www.kdocs.cn/l/ccdcw0YaJky1"],
     ["②", "双打积分表", "和搭子一起，走得更远", "https://www.kdocs.cn/l/ctJmXYLzlpRW"],
@@ -21,7 +22,71 @@
     const shortCode = new URLSearchParams(location.search).get("r");
     if (!location.hash && shortCode) return { page: "car", id: shortCode.trim().toUpperCase(), section: null };
     const parts = path.split("/");
-    return { page: ["home", "hall", "history", "car"].includes(parts[0]) ? parts[0] : "home", id: parts[1], section: new URLSearchParams(query).get("section") };
+    return { page: ["home", "hall", "history", "car", "demo"].includes(parts[0]) ? parts[0] : "home", id: parts[1], section: new URLSearchParams(query).get("section") };
+  }
+  function createDemoRoom() {
+    const roster = Array.from({ length: DEMO_NAMES.length }, (_, index) => DEMO_NAMES[index]).sort(() => Math.random() - .5).slice(0, 8).map((name, index) => ({ id: `demo-player-${index + 1}`, battletag: `${name}#${1000 + Math.floor(Math.random() * 899000)}` }));
+    return { id: "demo", code: "DEMO", title: "游客演示房间", group: "演示", mode: "solo", status: "waiting", captain_id: roster[0].id, captain_tag: roster[0].battletag, players: [], roster, teams: [], eliminations: [], demo_order: [], revision: 1, created_at: new Date().toISOString(), started_at: null, finished_at: null, result_text: "" };
+  }
+  function ensureDemoRoom() { if (!state.demo) state.demo = createDemoRoom(); return state.demo; }
+  function demoTeams(room) {
+    if (room.mode === "solo") return [];
+    return room.teams?.length ? room.teams : Array.from({ length: 4 }, (_, index) => room.players.slice(index * 2, index * 2 + 2).map(player => player.id));
+  }
+  function demoResultText(room) {
+    const ranks = T.rankMap(room), players = Object.fromEntries(room.players.map(player => [player.id, player])), order = T.eliminationTargets(room).sort((a, b) => ranks[a] - ranks[b]);
+    const name = id => players[id]?.battletag || "演示玩家";
+    if (room.mode === "overlay") return [`积分叠加日模板 游客演示 队长 ${room.captain_tag}`, ...demoTeams(room).map(team => `${name(team[0])} ${ranks[team[0]] ? 9 - ranks[team[0]] : "X"}  ${name(team[1])} ${ranks[team[1]] ? 9 - ranks[team[1]] : "X"}`), "@萌友小鹿机器人"].join("\n");
+    if (room.mode === "doubles") return ["八排双打 游客演示", `队长 ${room.captain_tag}`, ...order.flatMap((group, rank) => demoTeams(room)[Number(group)].map(id => `第${["一", "二", "三", "四"][rank]}名：${name(id)}`)), "@萌友小鹿机器人"].join("\n");
+    return ["八排内战 游客演示", `队长 ${room.captain_tag}`, ...order.map((id, rank) => `第${["一", "二", "三", "四", "五", "六", "七", "八"][rank]}名：${name(id)}`), "@萌友小鹿机器人"].join("\n");
+  }
+  function demoModeMarkup(room) {
+    const mode = room.mode;
+    return `<section class="page-wrap demo-mode-panel"><div class="panel"><div class="panel-heading"><div><p class="eyebrow">DEMO MODE</p><h2>切换演示积分模板</h2><p>仅影响这次演示，不会创建真实车次。叠加模式按周日模板，双打模式按四组积分。</p></div><select data-demo-mode aria-label="演示积分模式"><option value="solo" ${mode === "solo" ? "selected" : ""}>八排单打</option><option value="overlay" ${mode === "overlay" ? "selected" : ""}>周日叠加</option><option value="doubles" ${mode === "doubles" ? "selected" : ""}>双打内战</option></select></div></div></section>`;
+  }
+  function demoCopyMarkup(room) {
+    return `<section class="page-wrap demo-copy-panel"><div class="panel"><div class="panel-heading"><div><p class="eyebrow">COPY THE DEMO REPORT</p><h2>一键复制积分消息</h2><p>可切换单打、周日叠加或双打后重新演示；这段消息仅供体验。</p></div></div><textarea id="demo-result-text" class="result-text" readonly spellcheck="false">${E(room.result_text || demoResultText(room))}</textarea><div class="panel-actions"><button class="button primary" data-action="demo-copy-result">复制演示积分消息 ↗</button><button class="button" data-action="demo-reset">从头开始演示 ↻</button></div></div></section>`;
+  }
+  function demoTeamCard(room, team, index, rank) {
+    const clickable = room.status === "playing" && !rank, undoable = room.status === "playing" && rank > 1;
+    const action = clickable ? `data-action="demo-eliminate" data-target="${index}"` : undoable ? `data-action="demo-undo" data-target="${index}"` : 'data-action="card-noop"';
+    const stateMarkup = clickable ? `<span class="player-state"><span class="state-default">仍在场上</span><span class="state-hover">点击整组登记出局 ↘</span></span>` : `<span class="player-state">${rank === 1 ? "本组胜者" : rank ? `第 ${rank} 组 · 点击撤回` : "仍在场上"}</span>`;
+    return `<button type="button" class="player-card team-card seat-color-${index} ${rank === 1 ? "winner" : rank ? "out" : ""} ${clickable || undoable ? "elimination-target" : ""}" ${action} aria-label="第${index + 1}组，${team.map(id => E(room.players.find(player => player.id === id)?.battletag || "演示玩家")).join("、")}"><span class="team-label">TEAM ${String(index + 1).padStart(2, "0")}</span><span class="avatar">Ⅱ</span>${team.map(id => `<span class="team-member">${E(room.players.find(player => player.id === id)?.battletag || "演示玩家")}</span>`).join("")}${stateMarkup}</button>`;
+  }
+  function demoPlayerCard(room, player, index, rank) {
+    if (!player) return `<div class="player-card empty"><span class="seat-number">${String(index + 1).padStart(2, "0")}</span><span class="avatar">＋</span><span class="player-name">等待模拟玩家</span><span class="player-state">点击上方一键入座</span></div>`;
+    const undoable = room.status === "playing" && rank > 1, clickable = room.status === "playing" && !rank;
+    const action = clickable ? `data-action="demo-eliminate" data-target="${E(player.id)}"` : undoable ? `data-action="demo-undo" data-target="${E(player.id)}"` : 'data-action="card-noop"';
+    const stateText = rank === 1 ? "最后的胜者" : rank ? undoable ? `第 ${rank} 名 · 点击撤回` : `第 ${rank} 名 · 已出局` : "已入座";
+    const stateMarkup = clickable ? `<span class="player-state"><span class="state-default">仍在场上</span><span class="state-hover">点击登记出局 ↘</span></span>` : `<span class="player-state">${stateText}</span>`;
+    return `<button type="button" class="player-card seat-color-${index % 8} ${rank === 1 ? "winner" : rank ? "out" : ""} ${clickable || undoable ? "elimination-target" : ""}" ${action} aria-label="${E(player.battletag)}${rank ? undoable ? `，第${rank}名，点击撤回出局` : `，第${rank}名` : clickable ? "，点击登记出局" : "，已入座"}"><span class="seat-number">${String(index + 1).padStart(2, "0")}</span>${rank ? `<span class="rank-stamp">${rank === 1 ? "01" : String(rank).padStart(2, "0")}</span>` : `<span class="avatar">${E(T.initials(player.battletag))}</span>`}<span class="player-name">${E(T.shortName(player.battletag))}</span><span class="player-tag">#${E(player.battletag.split("#").pop())}</span>${stateMarkup}</button>`;
+  }
+  function demoSettledMarkup(room) {
+    const entries = T.results(room).sort((a, b) => a.rank - b.rank);
+    return `<div class="page-wrap"><div class="breadcrumb"><a href="#/home">小酒馆</a><span>/</span><span>游客演示</span></div><div class="page-heading"><div><p class="eyebrow">GUEST DEMO / COMPLETE</p><h1>演示结算，<em>完成啦。</em></h1><p class="description">以下内容只用于体验，不会写入真实车次或积分表。</p></div></div><div class="settlement-layout"><section class="panel"><div class="panel-heading"><div><p class="eyebrow">THE DEMO RESULTS</p><h2>本局名次</h2><p>你刚刚完成了一次完整的出局登记流程。</p></div></div><table class="results-table"><thead><tr><th>名次</th><th>指挥官</th><th>演示积分</th></tr></thead><tbody>${entries.map(player => `<tr><td>${String(player.rank).padStart(2, "0")}</td><td>${E(T.shortName(player.battletag))} <span class="tag-suffix">#${E(player.battletag.split("#").pop())}</span></td><td>${player.points}</td></tr>`).join("")}</tbody></table><p class="copy-note">演示房间不会上传在线文档，也不会进入真实排行榜。</p><button class="button primary full" data-action="demo-reset">从头开始演示 ↻</button></section><section class="panel"><div class="panel-heading"><div><p class="eyebrow">WHAT YOU JUST TRIED</p><h2>从入座到结算</h2><p>游客可以重复体验完整流程。</p></div></div><ol class="steps demo-steps"><li><span class="step-number">01</span><div><b>一键模拟 8 人上车</b><small>快速查看满员状态</small></div></li><li><span class="step-number">02</span><div><b>游客下一步</b><small>开始对局并模拟出局</small></div></li><li><span class="step-number">03</span><div><b>点击从头开始</b><small>重新体验，不保留演示数据</small></div></li></ol></section></div></div>`;
+  }
+  function demoMarkup(room) {
+    const ranks = T.rankMap(room), done = T.complete(room), full = room.players.length === 8;
+    const waiting = room.status === "waiting", teams = demoTeams(room), demoOrder = room.demo_order?.length ? room.demo_order : T.eliminationTargets(room), nextTarget = demoOrder.find(target => !room.eliminations.includes(target)), nextPlayer = room.mode === "doubles" ? (nextTarget === undefined ? -1 : Number(nextTarget)) : room.players.find(player => player.id === nextTarget);
+    const nextAction = waiting ? "demo-start" : done ? "demo-finish" : "demo-next";
+    const nextAvailable = room.mode === "doubles" ? nextPlayer >= 0 : Boolean(nextPlayer);
+    const nextText = room.mode === "doubles" ? `第 ${nextPlayer >= 0 ? nextPlayer + 1 : "下一"} 组` : nextPlayer ? T.shortName(nextPlayer.battletag) : "下一位";
+    const nextLabel = waiting ? "游客下一步：开始本局 →" : done ? "完赛结算 →" : `游客下一步：登记 ${nextText} 出局 →`;
+    const lineup = room.mode === "doubles" && !waiting ? teams.map((team, index) => demoTeamCard(room, team, index, ranks[String(index)])).join("") : Array.from({ length: 8 }, (_, index) => demoPlayerCard(room, room.players[index], index, ranks[room.players[index]?.id])).join("");
+    return `<div class="page-wrap demo-room"><div class="breadcrumb"><a href="#/home">小酒馆</a><span>/</span><span>游客演示</span></div><div class="page-heading"><div><p class="eyebrow">GUEST DEMO / NO LOGIN REQUIRED</p><h1>游客演示<em>房间。</em></h1><p class="description">这里的操作不会写入真实车次、积分或在线文档，可以放心体验。</p></div><a class="button" href="#/hall">返回内战大厅 ↗</a></div>${progress(room)}<div class="demo-notice"><span>✦</span><div><b>演示模式</b><p>不需要登录。点击按钮模拟上车、开局、登记出局和完赛。</p></div></div><div class="match-layout"><section class="panel"><div class="panel-heading"><div><p class="eyebrow">${waiting ? "TAKE YOUR DEMO SEAT" : "ONE BY ONE, TO THE FINISH"}</p><h2>${waiting ? full ? "人齐了，准备出发。" : "先模拟几位伙伴。" : done ? "名次已齐，漂亮的演示。" : `下一位，第 ${room.mode === "doubles" ? 4 - room.eliminations.length : 8 - room.eliminations.length} 名。`}</h2><p>${waiting ? "一键加入 8 名演示玩家，然后游客可以继续下一步。" : done ? "点击完赛进入演示结算页。" : "悬浮或点击卡片登记出局，也可以用右侧游客下一步。"}</p></div><span class="counter">${waiting ? room.players.length + " / 8 已上车" : Object.keys(ranks).length + " / " + (room.mode === "doubles" ? "4 组" : "8 人") + " 已登记"}</span></div><div class="lineup">${lineup}</div><div class="panel-actions"><button class="button primary" data-action="${nextAction}" ${waiting && !full || room.status === "playing" && !done && !nextAvailable ? "disabled" : ""}>${nextLabel}</button>${waiting ? `<button class="button" data-action="demo-join" ${full ? "disabled" : ""}>一键模拟 8 人上车 ↗</button>` : `<button class="button" data-action="demo-reset">从头开始 ↶</button>`}</div></section><aside class="panel side-panel"><div><p class="aside-title">DEMO FLOW</p><h3>游客也能走完整流程。</h3><p>不需要填写战网 ID，不会触发真实接口。每一步都可以重新开始。</p></div><div><hr><p class="aside-title">THIS DEMO</p><h3>${T.MODES[room.mode].name}</h3><p>${T.MODES[room.mode].rule}。</p><p>红色悬浮态表示这张卡片可以登记出局；灰色卡片可以点击撤回。</p></div></aside></div></div>`;
+  }
+  function demoAction(action, target) {
+    const room = ensureDemoRoom();
+    if (action === "demo-reset") state.demo = createDemoRoom();
+    else if (action === "demo-mode" && ["solo", "overlay", "doubles"].includes(target) && room.status === "waiting") { room.mode = target; room.eliminations = []; room.demo_order = []; room.teams = target === "solo" ? [] : Array.from({ length: 4 }, (_, index) => room.players.slice(index * 2, index * 2 + 2).map(player => player.id)); }
+    else if (action === "demo-join") { room.players = room.roster.map(player => ({ ...player })); room.teams = room.mode === "solo" ? [] : Array.from({ length: 4 }, (_, index) => room.players.slice(index * 2, index * 2 + 2).map(player => player.id)); }
+    else if (action === "demo-start" && room.players.length === 8) { room.status = "playing"; room.started_at = new Date().toISOString(); room.demo_order = [...T.eliminationTargets(room)].sort(() => Math.random() - .5).slice(0, T.eliminationTargets(room).length - 1); }
+    else if (action === "demo-eliminate" && room.status === "playing" && !room.eliminations.includes(target) && room.eliminations.length < 7) room.eliminations.push(target);
+    else if (action === "demo-undo") room.eliminations = room.eliminations.filter(id => id !== target);
+    else if (action === "demo-next" && room.status === "playing" && room.eliminations.length < T.eliminationTargets(room).length - 1) { const next = (room.demo_order?.length ? room.demo_order : T.eliminationTargets(room)).find(targetId => !room.eliminations.includes(targetId)); if (next !== undefined) room.eliminations.push(next); }
+    else if (action === "demo-finish" && room.status === "playing" && T.complete(room)) { room.status = "finished"; room.finished_at = new Date().toISOString(); room.result_text = demoResultText(room); }
+    else if (action === "demo-copy-result") return copy(room.result_text || demoResultText(room), "演示积分消息已复制。", document.getElementById("demo-result-text"));
+    room.revision += 1; render();
   }
   function toast(message, error = false) {
     clearTimeout(toastTimer); toastEl.textContent = message; toastEl.classList.toggle("error", error); toastEl.hidden = false;
@@ -55,7 +120,7 @@
       <div class="hero-viewport">
         <div class="hero-background" aria-hidden="true"></div>
         <div class="door-stage" aria-hidden="true"><div class="door-leaf door-left">${doorDepth}<span class="door-back"></span><span class="door-face"></span></div><div class="door-leaf door-right">${doorDepth}<span class="door-back"></span><span class="door-face"></span></div></div>
-        <div class="hero-welcome"><div class="hero-inner"><p class="eyebrow">MENGYOU TAVERN / AT THE HEARTH</p><h1>好久不见，<br>炉边<em>坐坐。</em></h1><p class="hero-description">这里有一群热爱炉石的朋友。<br>来一场内战，找一个搭子，<br>或只是聊聊今天的好牌。</p><div class="hero-actions"><button class="button primary large" data-action="enter-tavern">推门进酒馆 <span aria-hidden="true">↓</span></button><a class="button text" href="#/hall">直接进入内战 ↗</a></div></div></div>
+        <div class="hero-welcome"><div class="hero-inner"><p class="eyebrow">MENGYOU TAVERN / AT THE HEARTH</p><h1>好久不见，<br>炉边<em>坐坐。</em></h1><p class="hero-description">这里有一群热爱炉石的朋友。<br>来一场内战，找一个搭子，<br>或只是聊聊今天的好牌。</p><div class="hero-actions"><button class="button primary large" data-action="enter-tavern">推门进酒馆 <span aria-hidden="true">↓</span></button><a class="button text" href="#/hall">直接进入内战 ↗</a><a class="button text" href="#/demo">游客演示 ↗</a></div></div></div>
         <div class="hero-inside" inert aria-hidden="true"><div class="hero-inner"><p class="eyebrow">THE HEARTH IS WARM</p><h1>炉火正旺，<br>牌桌<em>等你。</em></h1><p class="hero-description">八人一桌，高手与新朋友都欢迎。<br>从入座，到每一局结算，<br>小鹿已经替你准备好了。</p><div class="hero-actions"><a class="button primary large" href="#/hall">进入内战 <span aria-hidden="true">↗</span></a><button class="button text" data-action="view-community">认识一下小酒馆 ↓</button></div></div></div>
         <div class="hero-bottom"><div class="hero-facts"><span><strong>08</strong> 同场伙伴</span><span><strong>07</strong> 特色分群</span><span><strong>∞</strong> 炉边故事</span></div><button class="scroll-cue" data-action="enter-tavern"><span id="entry-caption">向下滚动 · 推开酒馆大门</span><span aria-hidden="true">↓</span></button></div>
       </div>
@@ -107,15 +172,17 @@
     const undoable = room.status === "playing" && rank > 1;
     const canRequestSwap = waiting && mine && !canControl && !isCurrentPlayer(player) && !pending;
     const action = clickable ? `data-action="eliminate" data-target="${E(target)}"` : undoable ? `data-action="undo" data-target="${E(target)}"` : kickable ? `data-action="kick-player" data-target="${E(target)}"` : 'data-action="card-noop"';
-    const stateText = rank === 1 ? "最后的胜者" : rank ? undoable ? canControl ? `第 ${rank} 名 · 点击撤回` : `第 ${rank} 名 · 登录后可撤回` : `第 ${rank} 名 · 已出局` : room.status === "playing" ? clickable ? canControl ? "点击登记出局 ↘" : "点击登记出局 · 需登录" : "仍在场上" : player.id === state.profile?.id ? "你已上车" : kickable ? "点击移出队员" : pending ? "等待对方确认换座" : canRequestSwap ? "点击下方换座" : "已上车";
+    const stateText = rank === 1 ? "最后的胜者" : rank ? undoable ? canControl ? `第 ${rank} 名 · 点击撤回` : `第 ${rank} 名 · 登录后可撤回` : `第 ${rank} 名 · 已出局` : room.status === "playing" ? clickable ? "仍在场上" : "仍在场上" : player.id === state.profile?.id ? "你已上车" : kickable ? "点击移出队员" : pending ? "等待对方确认换座" : canRequestSwap ? "点击下方换座" : "已上车";
+    const stateMarkup = clickable ? `<span class="player-state"><span class="state-default">仍在场上</span><span class="state-hover">${canControl ? "点击登记出局 ↘" : "点击登记出局 · 需登录"}</span></span>` : `<span class="player-state">${stateText}</span>`;
     const cardAction = canRequestSwap ? `<span class="card-action" role="button" tabindex="0" data-action="request-swap" data-target="${E(target)}">换座</span>` : "";
     const copyAction = waiting ? "" : `<span class="player-copy" role="button" tabindex="0" data-action="copy-player" data-player="${E(player.battletag)}" title="点击复制完整战网 ID">${E(player.battletag)}<small>点击复制</small></span>`;
-    return `<button type="button" class="player-card seat-color-${index % 8} ${player.id === room.captain_id ? "captain" : ""} ${rank === 1 ? "winner" : rank ? "out" : ""} ${clickable || undoable ? "elimination-target" : ""} ${canRequestSwap || kickable ? "swap-target" : ""}" ${action} aria-label="${E(player.battletag)}${rank ? undoable ? canControl ? `，第${rank}名，点击撤回出局` : `，第${rank}名，登录后可撤回出局` : `，第${rank}名` : clickable ? canControl ? "，点击登记出局" : "，点击登记出局，需先登录" : kickable ? "，点击移出队员" : canRequestSwap ? "，点击下方换座" : "，已上车"}"><span class="seat-number">${String(index + 1).padStart(2, "0")}</span>${player.id === room.captain_id ? '<span class="captain-badge">队长</span>' : ""}${rank ? `<span class="rank-stamp">${rank === 1 ? "01" : String(rank).padStart(2, "0")}</span>` : `<span class="avatar">${E(T.initials(player.battletag))}</span>`}<span class="player-name">${E(T.shortName(player.battletag))}</span><span class="player-tag">#${E(player.battletag.split("#").pop())}</span><span class="player-state">${stateText}</span>${cardAction}${copyAction}</button>`;
+    return `<button type="button" class="player-card seat-color-${index % 8} ${player.id === room.captain_id ? "captain" : ""} ${rank === 1 ? "winner" : rank ? "out" : ""} ${clickable || undoable ? "elimination-target" : ""} ${canRequestSwap || kickable ? "swap-target" : ""}" ${action} aria-label="${E(player.battletag)}${rank ? undoable ? canControl ? `，第${rank}名，点击撤回出局` : `，第${rank}名，登录后可撤回出局` : `，第${rank}名` : clickable ? canControl ? "，点击登记出局" : "，点击登记出局，需先登录" : kickable ? "，点击移出队员" : canRequestSwap ? "，点击下方换座" : "，已上车"}"><span class="seat-number">${String(index + 1).padStart(2, "0")}</span>${player.id === room.captain_id ? '<span class="captain-badge">队长</span>' : ""}${rank ? `<span class="rank-stamp">${rank === 1 ? "01" : String(rank).padStart(2, "0")}</span>` : `<span class="avatar">${E(T.initials(player.battletag))}</span>`}<span class="player-name">${E(T.shortName(player.battletag))}</span><span class="player-tag">#${E(player.battletag.split("#").pop())}</span>${stateMarkup}${cardAction}${copyAction}</button>`;
   }
   function teamCard(room, team, index, canControl, rank) {
     const clickable = !rank, undoable = rank > 1;
     const action = clickable ? `data-action="eliminate" data-target="${index}"` : undoable ? `data-action="undo" data-target="${index}"` : "disabled";
-    return `<button type="button" class="player-card team-card seat-color-${index} ${rank === 1 ? "winner" : rank ? "out" : ""} ${clickable || undoable ? "elimination-target" : ""}" ${action} aria-label="第${index + 1}组 ${E(team.map(id => nameById(room, id)).join('、'))}${rank ? undoable ? canControl ? `，第${rank}名，点击撤回出局` : `，第${rank}名，登录后可撤回出局` : `，第${rank}名` : '，登记出局'}"><span class="team-label">TEAM ${String(index + 1).padStart(2, "0")}</span>${rank ? `<span class="rank-stamp">${String(rank).padStart(2, "0")}</span>` : '<span class="avatar">Ⅱ</span>'}${team.map(id => `<span class="team-member">${E(nameById(room, id))}</span>`).join("")}<span class="player-state">${rank === 1 ? "本局胜者" : rank ? undoable ? canControl ? `第 ${rank} 名 · 点击撤回` : `第 ${rank} 名 · 登录后可撤回` : `第 ${rank} 名 · 已出局` : clickable ? canControl ? "点击整组登记出局 ↘" : "点击整组登记 · 需登录" : "仍在场上"}</span></button>`;
+    const stateMarkup = clickable ? `<span class="player-state"><span class="state-default">仍在场上</span><span class="state-hover">${canControl ? "点击整组登记出局 ↘" : "点击整组登记 · 需登录"}</span></span>` : `<span class="player-state">${rank === 1 ? "本局胜者" : rank ? undoable ? canControl ? `第 ${rank} 名 · 点击撤回` : `第 ${rank} 名 · 登录后可撤回` : `第 ${rank} 名 · 已出局` : "仍在场上"}</span>`;
+    return `<button type="button" class="player-card team-card seat-color-${index} ${rank === 1 ? "winner" : rank ? "out" : ""} ${clickable || undoable ? "elimination-target" : ""}" ${action} aria-label="第${index + 1}组 ${E(team.map(id => nameById(room, id)).join('、'))}${rank ? undoable ? canControl ? `，第${rank}名，点击撤回出局` : `，第${rank}名，登录后可撤回出局` : `，第${rank}名` : '，登记出局'}"><span class="team-label">TEAM ${String(index + 1).padStart(2, "0")}</span>${rank ? `<span class="rank-stamp">${String(rank).padStart(2, "0")}</span>` : '<span class="avatar">Ⅱ</span>'}${team.map(id => `<span class="team-member">${E(nameById(room, id))}</span>`).join("")}${stateMarkup}</button>`;
   }
   function progress(room) {
     const stages = ["集结上车", "出局登记", "完赛结算"], index = room.status === "waiting" ? 0 : room.status === "playing" ? 1 : 2;
@@ -162,6 +229,7 @@
     document.querySelectorAll("[data-nav]").forEach(el => el.classList.toggle("active", el.dataset.nav === (current.section ? "resources" : current.page === "car" ? state.room?.status === "finished" ? "history" : "hall" : current.page)));
     if (current.page === "home") { app.innerHTML = homeMarkup(); sceneCleanup = setupScene(); }
     else if (current.page === "hall" || current.page === "history") app.innerHTML = hallMarkup(current.page === "history");
+    else if (current.page === "demo") { const demo = ensureDemoRoom(); app.innerHTML = demo.status === "finished" ? `${demoSettledMarkup(demo)}${demoCopyMarkup(demo)}` : `${demoMarkup(demo)}${demo.status === "waiting" ? demoModeMarkup(demo) : ""}`; }
     else if (state.room) app.innerHTML = state.room.status === "finished" ? settledMarkup(state.room) : playingMarkup(state.room);
     else app.innerHTML = '<section class="loading-view"><p class="eyebrow">THE TAVERN</p><h1>正在找到你的牌桌。</h1><p>请稍等片刻。</p></section>';
     app.querySelectorAll('[data-action]:not([data-action="copy-result"]):not([data-action="share-room"]):not([data-action="enter-tavern"]):not([data-action="view-community"])').forEach(el => { if (state.busy) el.disabled = true; });
@@ -170,6 +238,7 @@
   async function refresh(force = false, initial = false) {
     const current = route(), epoch = state.epoch;
     try {
+      if (current.page === "demo") { ensureDemoRoom(); render(); return; }
       const data = current.page === "car" ? await api(`/api/rooms/${encodeURIComponent(current.id || "")}`) : current.page === "home" ? null : await api(`/api/rooms?history=${current.page === "history" ? 1 : 0}&group=${state.group}`);
       if (epoch !== state.epoch) return;
       if (data?.room) state.room = data.room;
@@ -193,18 +262,31 @@
     }
     openModal(`${modalTop("TAKE YOUR SEAT", "先登记战网 ID")}<p class="modal-intro">需要先登录本网站，才能上车、登记出局或撤回出局。</p><form id="identity-form"><label class="field"><span class="field-label">你的战网 ID</span><input name="battletag" placeholder="例如：炉边旅人#12345" maxlength="64" autocomplete="off" autocapitalize="off" required><small>格式为 名字#数字。全角 ＃ 也可以；请勿使用群昵称简写。</small></label><p id="form-error" class="form-error" role="alert" hidden></p><button class="button primary full" type="submit">记住身份，继续 →</button></form><p class="muted-note">身份仅用于本网站房间，不登录你的战网或微信账号。</p>`);
   }
+  function shanghaiIsSunday() {
+    return new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Shanghai", weekday: "short" }).format(new Date()) === "Sun";
+  }
+  function createModeForGroup(group) {
+    return group === "3" ? "doubles" : shanghaiIsSunday() ? "overlay" : "solo";
+  }
   function createModal() {
     if (!state.profile) return identity(createModal);
-    const weekday = Number(new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Shanghai", weekday: "short" }).format(new Date()) === "Sun");
-    const mode = weekday ? "overlay" : "solo";
-    openModal(`${modalTop("YOU ARE THE CAPTAIN", "准备开一桌？")}<p class="modal-intro">你将作为队长，带这辆车从集结走到完赛。</p><form id="create-form"><label class="field"><span class="field-label">这一车的附言 / 名称</span><input name="title" value="${E(state.profile.battletag)}" maxlength="80" required><small>默认使用队长战网 ID；你也可以改成“晚饭后第一局”等附言。报分会自动带上车号。</small></label><div class="field-row"><label class="field"><span class="field-label">发到哪个群</span><select name="group">${CREATE_GROUPS.map(group => `<option value="${group}">${group} 群</option>`).join("")}</select></label><label class="field"><span class="field-label">本局模式</span><select name="mode"><option value="solo" ${mode === "solo" ? "selected" : ""}>八排单打</option><option value="overlay" ${mode === "overlay" ? "selected" : ""}>周日叠加</option><option value="doubles">双打内战</option></select></label></div><p id="mode-help" class="modal-intro">${T.MODES[mode].rule}。${weekday ? "今天是周日，单打默认叠加，可手动更改。" : "满 8 人后，队长开始本局。"}</p><p id="form-error" class="form-error" role="alert" hidden></p><button class="button primary full" type="submit">创建并入座 →</button></form>`);
+    const weekday = shanghaiIsSunday(), mode = createModeForGroup(CREATE_GROUPS[0]);
+    const modeOptions = `<option value="${mode}" selected disabled>${T.MODES[mode].name}（按日期自动）</option><option value="doubles">双打内战</option>`;
+    openModal(`${modalTop("YOU ARE THE CAPTAIN", "准备开一桌？")}<p class="modal-intro">你将作为队长，带这辆车从集结走到完赛。</p><form id="create-form"><label class="field"><span class="field-label">这一车的附言 / 名称</span><input name="title" value="${E(state.profile.battletag)}" maxlength="80" required><small>默认使用队长战网 ID；你也可以改成“晚饭后第一局”等附言。报分会自动带上车号。</small></label><div class="field-row"><label class="field"><span class="field-label">发到哪个群</span><select name="group">${CREATE_GROUPS.map(group => `<option value="${group}">${group} 群</option>`).join("")}</select></label><label class="field"><span class="field-label">本局模式</span><select name="mode">${modeOptions}</select></label></div><p id="mode-help" class="modal-intro">${T.MODES[mode].rule}。${weekday ? "今天是周日，单打自动使用叠加规则；不能手动改为普通单打。" : "今天按普通单打规则；选择双打后会自动切换到 3 群。"}</p><p id="form-error" class="form-error" role="alert" hidden></p><button class="button primary full" type="submit">创建并入座 →</button></form>`);
   }
-  function syncCreateGroups(form, doubles) {
+  function syncCreateGroups(form, doubles = form.elements.mode.value === "doubles") {
     const select = form.elements.group;
     const groups = doubles ? ["3"] : CREATE_GROUPS;
     const selected = groups.includes(select.value) ? select.value : groups[0];
     select.innerHTML = groups.map(group => `<option value="${group}">${group} 群${doubles ? "（双打固定）" : ""}</option>`).join("");
     select.value = selected;
+    const mode = createModeForGroup(selected), modeSelect = form.elements.mode;
+    modeSelect.innerHTML = doubles ? `<option value="doubles">双打内战</option><option value="auto">按日期自动单打</option>` : `<option value="${mode}" selected disabled>${T.MODES[mode].name}（按日期自动）</option><option value="doubles">双打内战</option>`;
+    modeSelect.value = mode;
+    document.getElementById("mode-help").textContent = mode === "doubles"
+      ? "3 群自动使用双打规则；周日双打不叠加。"
+      : shanghaiIsSunday() ? "今天是周日，单打自动使用叠加规则；不能手动改为普通单打。"
+        : "今天按普通单打规则；满 8 人后，队长开始本局。";
   }
   async function mutate(type, extra = {}) {
     if (state.busy || !state.room) return;
@@ -270,6 +352,7 @@
     else if (action === "view-community") document.getElementById("community").scrollIntoView();
     else if (action === "copy-result") await copy(state.room.result_text, "积分消息已复制。请发到原群，并在微信中真正 @ 小鹿。", document.getElementById("result-text"));
     else if (action === "copy-player") await copy(button.dataset.player, `已复制完整战网 ID：${button.dataset.player}`);
+    else if (action.startsWith("demo-")) await demoAction(action, button.dataset.target);
     else if (action === "share-room") {
       const link = new URL(location.origin + location.pathname);
       link.searchParams.set("r", state.room.code);
@@ -297,6 +380,7 @@
   document.addEventListener("click", event => { const filter = event.target.closest("[data-filter]"); if (filter && !event.target.closest("[data-action]")) { state.filter = filter.dataset.filter; render(); } });
   document.addEventListener("change", async event => {
     if (event.target.id === "group-filter") { state.group = event.target.value; state.epoch++; await refresh(true); }
+    if (event.target.matches("[data-demo-mode]")) demoAction("demo-mode", event.target.value);
     const form = event.target.closest("#create-form");
     if (form && ["group", "mode"].includes(event.target.name)) {
       if (event.target.name === "group") form.elements.mode.value = form.elements.group.value === "3" ? "doubles" : form.elements.mode.value === "doubles" ? "solo" : form.elements.mode.value;
@@ -312,7 +396,7 @@
     try {
       const data = Object.fromEntries(new FormData(form));
       if (form.id === "identity-form") { const result = await api("/api/session", data, "POST"); state.profile = result.profile; updateIdentity(); modal.close(); const callback = identityCallback; identityCallback = null; render(); if (callback) callback(); }
-      else { const result = await api("/api/rooms", data, "POST"); modal.close(); state.room = result.room; location.hash = `#/car/${result.room.id}`; toast("发车成功。你是这辆车的队长。"); }
+      else { data.mode = createModeForGroup(data.group); const result = await api("/api/rooms", data, "POST"); modal.close(); state.room = result.room; location.hash = `#/car/${result.room.id}`; toast("发车成功。你是这辆车的队长。"); }
     } catch (error) { errorEl.textContent = error.message; errorEl.hidden = false; }
     finally { submit.disabled = false; }
   });
@@ -327,7 +411,7 @@
   modal.addEventListener("click", event => { if (event.target === modal) { const rect = modal.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) modal.close(); } });
   modal.addEventListener("close", () => { if (!modal.open) identityCallback = null; });
   let polling = false;
-  setInterval(async () => { if (document.hidden || state.busy || polling || route().page === "home") return; polling = true; try { await refresh(); } finally { polling = false; } }, 2000);
+  setInterval(async () => { if (document.hidden || state.busy || polling || ["home", "demo"].includes(route().page)) return; polling = true; try { await refresh(); } finally { polling = false; } }, 2000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(true); });
   async function boot() { render(); try { state.profile = (await api("/api/session")).profile; } catch (error) { toast(error.message, true); } updateIdentity(); await refresh(true, true); }
   boot();
