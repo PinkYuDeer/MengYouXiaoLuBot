@@ -5,6 +5,7 @@
   const state = { profile: null, rooms: [], room: null, filter: "all", group: "all", busy: false, signature: "", epoch: 0 };
   let toastTimer, identityCallback = null, sceneCleanup = null;
   const GROUPS = ["2", "4", "3", "1", "6", "7", "0"];
+  const CREATE_GROUPS = ["2", "4"];
   const LINKS = [
     ["①", "内战积分表", "单打赛季积分与排名", "https://www.kdocs.cn/l/ccdcw0YaJky1"],
     ["②", "双打积分表", "和搭子一起，走得更远", "https://www.kdocs.cn/l/ctJmXYLzlpRW"],
@@ -153,7 +154,15 @@
   function createModal() {
     if (!state.profile) return identity(createModal);
     const weekday = Number(new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Shanghai", weekday: "short" }).format(new Date()) === "Sun");
-    openModal(`${modalTop("YOU ARE THE CAPTAIN", "准备开一桌？")}<p class="modal-intro">你将作为队长，带这辆车从集结走到完赛。</p><form id="create-form"><label class="field"><span class="field-label">这一车的附言 / 名称</span><input name="title" placeholder="例如：晚饭后第一局" maxlength="80" required><small>报分会自动带上车号，连续同人开车也能区分。</small></label><div class="field-row"><label class="field"><span class="field-label">发到哪个群</span><select name="group">${GROUPS.map(group => `<option value="${group}">${group === "0" ? "管理群" : group + " 群"}</option>`).join("")}</select></label><label class="field"><span class="field-label">本局模式</span><select name="mode"><option value="solo" ${weekday ? "" : "selected"}>八排单打</option><option value="overlay" ${weekday ? "selected" : ""}>周日叠加</option><option value="doubles">双打内战</option></select></label></div><p id="mode-help" class="modal-intro">${T.MODES[weekday ? "overlay" : "solo"].rule}。${weekday ? "今天是周日，单打默认叠加，可手动更改。" : "满 8 人后，队长开始本局。"}</p><p id="form-error" class="form-error" role="alert" hidden></p><button class="button primary full" type="submit">创建并入座 →</button></form>`);
+    const mode = weekday ? "overlay" : "solo";
+    openModal(`${modalTop("YOU ARE THE CAPTAIN", "准备开一桌？")}<p class="modal-intro">你将作为队长，带这辆车从集结走到完赛。</p><form id="create-form"><label class="field"><span class="field-label">这一车的附言 / 名称</span><input name="title" value="${E(state.profile.battletag)}" maxlength="80" required><small>默认使用队长战网 ID；你也可以改成“晚饭后第一局”等附言。报分会自动带上车号。</small></label><div class="field-row"><label class="field"><span class="field-label">发到哪个群</span><select name="group">${CREATE_GROUPS.map(group => `<option value="${group}">${group} 群</option>`).join("")}</select></label><label class="field"><span class="field-label">本局模式</span><select name="mode"><option value="solo" ${mode === "solo" ? "selected" : ""}>八排单打</option><option value="overlay" ${mode === "overlay" ? "selected" : ""}>周日叠加</option><option value="doubles">双打内战</option></select></label></div><p id="mode-help" class="modal-intro">${T.MODES[mode].rule}。${weekday ? "今天是周日，单打默认叠加，可手动更改。" : "满 8 人后，队长开始本局。"}</p><p id="form-error" class="form-error" role="alert" hidden></p><button class="button primary full" type="submit">创建并入座 →</button></form>`);
+  }
+  function syncCreateGroups(form, doubles) {
+    const select = form.elements.group;
+    const groups = doubles ? ["3"] : CREATE_GROUPS;
+    const selected = groups.includes(select.value) ? select.value : groups[0];
+    select.innerHTML = groups.map(group => `<option value="${group}">${group} 群${doubles ? "（双打固定）" : ""}</option>`).join("");
+    select.value = selected;
   }
   async function mutate(type, extra = {}) {
     if (state.busy || !state.room) return;
@@ -230,8 +239,7 @@
     const form = event.target.closest("#create-form");
     if (form && ["group", "mode"].includes(event.target.name)) {
       if (event.target.name === "group") form.elements.mode.value = form.elements.group.value === "3" ? "doubles" : form.elements.mode.value === "doubles" ? "solo" : form.elements.mode.value;
-      else if (form.elements.mode.value === "doubles") form.elements.group.value = "3";
-      else if (form.elements.group.value === "3") form.elements.group.value = "2";
+      else syncCreateGroups(form, form.elements.mode.value === "doubles");
       document.getElementById("mode-help").textContent = T.MODES[form.elements.mode.value].rule + (form.elements.mode.value === "doubles" ? "。周日双打不叠加。" : "。");
     }
   });
