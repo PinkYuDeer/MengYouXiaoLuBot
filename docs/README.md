@@ -5,6 +5,7 @@
 - [Linux 原生部署与日常运维](operations/linux.md)
 - [Windows 与 Docker 测试环境](operations/windows-docker.md)
 - [Windows 交付版操作手册](operations/windows-delivery.md)
+- [小酒馆网站](operations/tavern-web.md)
 
 ## 设计与开发
 

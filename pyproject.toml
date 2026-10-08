@@ -20,6 +20,9 @@ dependencies = [
   "tzdata",
   # Portable Excel generation for delivery PCs; avoids a private, host-specific Node runtime.
   "openpyxl>=3.1,<4",
+  # Independent multiplayer tavern website (does not write the WeChat collector DB).
+  "starlette>=1.6,<2",
+  "uvicorn>=0.52,<1",
 ]
 
 [project.scripts]
@@ -34,6 +37,7 @@ wechat-activity-export = "wechat_group_stats.activity_stats:main"
 wechat-member-changes = "wechat_group_stats.member_changes:main"
 wechat-points-realtime = "wechat_group_stats.realtime:main"
 wechat-native-receiver = "wechat_group_stats.native_receiver:main"
+wechat-tavern-web = "wechat_group_stats.tavern_web:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/wechat_group_stats"]

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1c172d">
+  <meta name="description" content="炉石萌友小酒馆：找到伙伴，加入内战，登记成绩。从炉边相遇，到每一局精彩。">
+  <title>萌友小酒馆 · 炉边见</title>
+  <link rel="icon" href="assets/deer.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script src="model.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#app">跳到正文</a>
+  <header class="topbar">
+    <a class="brand" href="#/home" aria-label="萌友小酒馆首页"><span class="brand-mark"><img src="assets/deer.svg" alt="" width="36" height="36"></span><span>萌友小酒馆<small>HEARTHSIDE · TOGETHER</small></span></a>
+    <nav aria-label="主导航">
+      <a href="#/home" data-nav="home">小酒馆</a>
+      <a href="#/hall" data-nav="hall">内战大厅</a>
+      <a href="#/history" data-nav="history">历史房间</a>
+      <a href="#/home?section=resources" data-nav="resources">酒馆资料</a>
+    </nav>
+    <div class="header-actions"><button id="theme-toggle" class="icon-button" type="button" aria-label="切换浅色模式">☼</button><button id="identity-button" class="identity-button" type="button">登记战网 ID <span aria-hidden="true">↗</span></button></div>
+  </header>
+  <main id="app" tabindex="-1"><section class="loading-view"><p class="eyebrow">WELCOME TO THE TAVERN</p><h1>炉火已经点亮。</h1><p>正在准备你的座位……</p></section></main>
+  <footer class="footer"><a class="brand" href="#/home"><span>萌友小酒馆<small>好局，从相遇开始。</small></span></a><p>独立房间服务 · 战网 ID 自填，尚未验证账号归属</p><span id="connection-status" role="status">正在连接</span></footer>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <dialog id="modal" aria-labelledby="modal-title"></dialog>
+  <noscript><p class="noscript">请启用 JavaScript 后查看首页及使用内战大厅。</p></noscript>
+</body>
+</html>

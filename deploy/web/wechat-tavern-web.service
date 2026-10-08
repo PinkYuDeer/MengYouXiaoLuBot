@@ -1,0 +1,36 @@
+[Unit]
+Description=Tavern eight-player room website
+After=network.target
+
+[Service]
+Type=simple
+User=wechatpoints
+Group=wechatpoints
+WorkingDirectory=/opt/wechat-points
+Environment=PYTHONPATH=/opt/wechat-points/src
+Environment=PYTHONUTF8=1
+ExecStart=/opt/wechat-points/.venv/bin/python -m wechat_group_stats.tavern_web --host 127.0.0.1 --port 8765 --database /opt/wechat-points/data/web/tavern.db
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+# uv-managed Python may live under the service account's .local/share/uv.
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/opt/wechat-points/data/web
+InaccessiblePaths=-/opt/wechat-points/data/wechat-ai -/opt/wechat-points/.runtime -/opt/wechat-points/.env
+InaccessiblePaths=-/home/wechatpoints/xwechat_files -/home/wechatpoints/.config -/home/wechatpoints/.cache -/home/wechatpoints/.local/share/keyrings
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+TasksMax=64
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

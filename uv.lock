@@ -690,7 +690,9 @@ dependencies = [
     { name = "openpyxl" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
+    { name = "starlette" },
     { name = "tzdata" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
@@ -700,5 +702,7 @@ requires-dist = [
     { name = "openpyxl", specifier = ">=3.1,<4" },
     { name = "pydantic", specifier = "==2.11.7" },
     { name = "pydantic-settings", specifier = "==2.10.1" },
+    { name = "starlette", specifier = ">=1.6,<2" },
     { name = "tzdata" },
+    { name = "uvicorn", specifier = ">=0.52,<1" },
 ]

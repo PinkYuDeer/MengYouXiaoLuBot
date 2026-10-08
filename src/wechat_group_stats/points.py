@@ -54,6 +54,15 @@ SELF_DECLARED_BATTLE_ID_RE = re.compile(
 WEEKEND_HEADER = "积分叠加日模板"
 WEEKEND_HEADER_PREFIX = "积分叠加日"
 WEEKEND_HEADER_RE = re.compile(r"(?:积|计|记)分叠加日(?:模板)?|周末积分车")
+# Full BattleTags and separated personal points make these rows unambiguous,
+# even when a player's name resembles a template header or starts with digits.
+BATTLETAG_PAIR_RE = re.compile(
+    r"(?P<first_id>[^#@\s]+#[0-9]+)[^\S\r\n]+(?P<first_points>[1-8])"
+    r"[^\S\r\n]+(?P<second_id>[^#@\s]+#[0-9]+)[^\S\r\n]+(?P<second_points>[1-8])"
+)
+RANKED_ENTRY_RE = re.compile(
+    r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]*\s*(.*?)\s*$"
+)
 WEEKDAY_HEADER = "八排内战车队"
 # Some rooms identify the ordinary ranking template by group and car number,
 # for example "四群第一车！ 队长 小小彬". It has the same scoring rules as
@@ -1178,12 +1187,12 @@ def recognized_score_participant_count(raw_content: str, content: str) -> int:
     ):
         return 0
     clean_source = MENTION_RE.sub("", normalized)
-    rank_re = re.compile(
-        r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]*\s*(.*?)\s*$"
-    )
     ranked = 0
     for line in clean_source.splitlines():
-        match = rank_re.match(line.strip())
+        # A name such as 第一名Real is still a player in an explicit pair row.
+        if BATTLETAG_PAIR_RE.fullmatch(line.strip()):
+            continue
+        match = RANKED_ENTRY_RE.match(line.strip())
         if match is None:
             continue
         input_id = match.group(2).strip().strip(":：;；").strip()
@@ -1195,6 +1204,9 @@ def recognized_score_participant_count(raw_content: str, content: str) -> int:
     pairs = 0
     for raw_line in clean_source.splitlines():
         line = raw_line.strip()
+        if BATTLETAG_PAIR_RE.fullmatch(line):
+            pairs += 1
+            continue
         if not line or _has_weekend_header(line) or line.startswith("队长"):
             continue
         digit_positions = [
@@ -1257,7 +1269,10 @@ def _parse_weekend(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
     lines = []
     for raw_line in source.splitlines():
         line = raw_line.strip()
-        if not line or _has_weekend_header(line) or line.startswith("队长"):
+        if not line or (
+            BATTLETAG_PAIR_RE.fullmatch(line) is None
+            and (_has_weekend_header(line) or line.startswith("队长"))
+        ):
             continue
         lines.append(line)
 
@@ -1305,6 +1320,14 @@ def _parse_pair_line(
     line: str,
     member_index: MemberIndex,
 ) -> tuple[tuple[str, int, MatchResult], tuple[str, int, MatchResult]]:
+    explicit_pair = BATTLETAG_PAIR_RE.fullmatch(line.strip())
+    if explicit_pair:
+        first_id, first_points, second_id, second_points = explicit_pair.groups()
+        return (
+            (first_id, int(first_points), member_index.resolve(first_id)),
+            (second_id, int(second_points), member_index.resolve(second_id)),
+        )
+
     digit_positions = [index for index, character in enumerate(line) if character in "12345678"]
     candidates: list[
         tuple[float, tuple[str, int, MatchResult], tuple[str, int, MatchResult]]
@@ -1375,12 +1398,12 @@ def _parse_ranked_entries(
     # explicitly blank rank row is the community's implicit X marker. One can
     # be filled from a complete eight-player relay; multiple blanks remain
     # pending while every trustworthy named player is scored immediately.
-    rank_re = re.compile(
-        r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]*\s*(.*?)\s*$"
-    )
     entries: list[ScoreEntry] = []
     for line in source.splitlines():
-        match = rank_re.match(line.strip())
+        # The explicit two-player structure takes priority over rank-like names.
+        if BATTLETAG_PAIR_RE.fullmatch(line.strip()):
+            continue
+        match = RANKED_ENTRY_RE.match(line.strip())
         if not match:
             continue
         rank_token, input_id = match.groups()
@@ -1520,7 +1543,15 @@ def _template_header(source: str) -> tuple[str, str, str] | None:
         return normalize_identifier(captain_part), ""
 
     source = strip_mentions(source)
-    lines = [line.strip() for line in source.splitlines() if line.strip()]
+    # Result IDs may contain template keywords; only metadata lines can name
+    # the template or captain. Preserve the traditional header parsing below.
+    lines = [
+        line.strip()
+        for line in source.splitlines()
+        if line.strip()
+        and BATTLETAG_PAIR_RE.fullmatch(line.strip()) is None
+        and RANKED_ENTRY_RE.match(line.strip()) is None
+    ]
     for index, line in enumerate(lines):
         if _has_weekend_header(line):
             header = line

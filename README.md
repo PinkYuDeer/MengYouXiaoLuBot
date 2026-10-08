@@ -34,6 +34,7 @@ SQLite 采集库（权威消息记录）
 - [Linux 安装与运维](docs/operations/linux.md)
 - [Windows 与 Docker 测试](docs/operations/windows-docker.md)
 - [Windows 交付版使用说明](docs/operations/windows-delivery.md)
+- [小酒馆网站与多人内战大厅](docs/operations/tavern-web.md)
 - [系统架构](docs/architecture.md)
 - [文档导航](docs/README.md)
 
@@ -51,6 +52,7 @@ PYTHONPATH=src/plugins/group-stats-plugin/src uv run --with pytest pytest tests 
 | --- | --- |
 | `src/wechat_group_stats/` | 积分、工作簿、实时机器人和 Linux 服务源码 |
 | `src/plugins/` | 安装到 wechat-ai 的采集插件源码 |
+| `src/web/` | 小酒馆首页、多人内战大厅与结算界面 |
 | `config/` | 群组、赛季、别名、奖惩和在线文档配置 |
 | `deploy/` | Docker 等部署构建文件 |
 | `tools/` | Windows 工具、Linux 运维入口、交付构建和迁移工具 |
