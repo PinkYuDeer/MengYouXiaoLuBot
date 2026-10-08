@@ -182,6 +182,17 @@ class RoomStore:
                     result_text TEXT
                 );
                 CREATE INDEX IF NOT EXISTS rooms_status_group ON rooms(status, group_name);
+                CREATE TABLE IF NOT EXISTS seat_swap_requests (
+                    id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    requester_id TEXT NOT NULL,
+                    requester_tag TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    target_tag TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'rejected', 'cancelled')),
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS seat_swap_room_status ON seat_swap_requests(room_id, status);
                 PRAGMA application_id={DATABASE_APPLICATION_ID};
                 PRAGMA user_version=1;
                 COMMIT;
@@ -249,8 +260,36 @@ class RoomStore:
             "players": json.loads(row["players"]), "teams": json.loads(row["teams"]),
             "eliminations": json.loads(row["eliminations"]), "revision": row["revision"],
             "created_at": row["created_at"], "started_at": row["started_at"],
-            "finished_at": row["finished_at"], "result_text": row["result_text"],
+            "finished_at": row["finished_at"], "result_text": row["result_text"], "swap_requests": [],
         }
+
+    @staticmethod
+    def _pending_swap_requests(connection: sqlite3.Connection, room_id: str, profile: Mapping[str, str] | None) -> list[dict[str, str]]:
+        if not profile:
+            return []
+        rows = connection.execute(
+            """SELECT id, requester_id, requester_tag, target_id, target_tag, created_at
+               FROM seat_swap_requests
+               WHERE room_id = ? AND status = 'pending'
+               ORDER BY created_at, id""",
+            (room_id,),
+        )
+        profile_tag = profile["battletag"].casefold()
+        return [{
+            "id": row["id"], "requester_id": row["requester_id"], "requester_tag": row["requester_tag"],
+            "target_id": row["target_id"], "target_tag": row["target_tag"], "created_at": row["created_at"],
+        } for row in rows if row["requester_id"] == profile["id"] or row["target_id"] == profile["id"]
+        or row["requester_tag"].casefold() == profile_tag or row["target_tag"].casefold() == profile_tag]
+
+    def _view(self, connection: sqlite3.Connection, room: dict[str, Any], profile: Mapping[str, str] | None) -> dict[str, Any]:
+        room["swap_requests"] = self._pending_swap_requests(connection, room["id"], profile)
+        return room
+
+    @staticmethod
+    def _player_index(room: Mapping[str, Any], profile: Mapping[str, str]) -> int | None:
+        tag = profile["battletag"].casefold()
+        return next((index for index, player in enumerate(room["players"])
+                     if player["id"] == profile["id"] or player["battletag"].casefold() == tag), None)
 
     def _get_room(self, connection: sqlite3.Connection, room_id: str) -> dict[str, Any]:
         if not isinstance(room_id, str):
@@ -328,9 +367,10 @@ class RoomStore:
             rows = connection.execute(f"SELECT * FROM rooms WHERE {where} ORDER BY created_at DESC, id", params)
             return [self._room(row) for row in rows]
 
-    def get_room(self, room_id: str) -> dict[str, Any]:
+    def get_room(self, room_id: str, token: str | None = None) -> dict[str, Any]:
         with self._connection() as connection:
-            return self._get_room(connection, room_id)
+            profile = self._session(connection, token, required=False)
+            return self._view(connection, self._get_room(connection, room_id), profile)
 
     def create_room(self, token: str | None, *, title: Any, group: Any, mode: Any) -> dict[str, Any]:
         title = normalize_room_title(title)
@@ -355,7 +395,7 @@ class RoomStore:
                 (room_id, code, title, group, mode, profile["id"], profile["battletag"],
                  json.dumps([profile], ensure_ascii=False), self._timestamp()),
             )
-            return self._get_room(connection, room_id)
+            return self._view(connection, self._get_room(connection, room_id), profile)
 
     @staticmethod
     def _require_captain(room: Mapping[str, Any], profile: Mapping[str, str], *, allow_same_identity: bool = False) -> None:
@@ -370,9 +410,10 @@ class RoomStore:
             secrets.SystemRandom().shuffle(ids)
         return [ids[index:index + 2] for index in range(0, len(ids), 2)]
 
-    def action(self, token: str | None, room_id: str, *, action: Any, revision: Any, target: Any = None) -> dict[str, Any] | None:
+    def action(self, token: str | None, room_id: str, *, action: Any, revision: Any, target: Any = None, request_id: Any = None) -> dict[str, Any] | None:
         if not isinstance(action, str) or action not in {
-            "join", "leave", "start", "eliminate", "undo", "finish", "shuffle", "cancel",
+            "join", "leave", "request_swap", "respond_swap", "cancel_swap", "kick",
+            "start", "eliminate", "undo", "finish", "shuffle", "cancel",
         }:
             raise TavernError("无法识别这个车次操作")
         if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
@@ -384,14 +425,18 @@ class RoomStore:
                 raise TavernError("车次刚刚有更新，请刷新后重试", 409)
             if room["status"] == "finished":
                 raise TavernError("已结束的车次仅可查看", 409)
-            if action in {"join", "leave", "start", "shuffle", "cancel"} and room["status"] != "waiting":
+            if action in {"join", "leave", "request_swap", "respond_swap", "cancel_swap", "kick", "start", "shuffle", "cancel"} and room["status"] != "waiting":
                 raise TavernError("比赛已经开始，不能再执行此操作", 409)
             if action in {"eliminate", "undo", "finish"} and room["status"] != "playing":
                 raise TavernError("比赛尚未开始", 409)
-            if action not in {"join", "leave"}:
-                self._require_captain(room, profile, allow_same_identity=action == "cancel")
+            # Playing-room participation is collaborative: every seated player
+            # may record or undo an elimination and confirm a completed game.
+            if action not in {"join", "leave", "request_swap", "respond_swap", "cancel_swap", "eliminate", "undo", "finish"}:
+                self._require_captain(room, profile, allow_same_identity=action in {"start", "shuffle", "cancel", "kick"})
+            if action in {"eliminate", "undo", "finish"} and self._player_index(room, profile) is None:
+                raise TavernError("只有已入座的玩家可以登记本局", 403)
             if action == "join":
-                if any(player["id"] == profile["id"] for player in room["players"]):
+                if any(player["id"] == profile["id"] or player["battletag"].casefold() == profile["battletag"].casefold() for player in room["players"]):
                     raise TavernError("你已经在这辆车中", 409)
                 if len(room["players"]) >= 8:
                     raise TavernError("这辆车已经满员", 409)
@@ -400,13 +445,88 @@ class RoomStore:
                 room["players"].append(profile)
                 room["teams"] = []
             elif action == "leave":
-                if profile["id"] == room["captain_id"]:
-                    raise TavernError("队长不能退车；请取消车次或完成赛事", 409)
-                if not any(player["id"] == profile["id"] for player in room["players"]):
+                member_index = self._player_index(room, profile)
+                if member_index is None:
                     raise TavernError("你不在这辆车中", 409)
-                room["players"] = [player for player in room["players"] if player["id"] != profile["id"]]
+                if room["players"][member_index]["id"] == room["captain_id"]:
+                    raise TavernError("队长不能退车；请取消车次或完成赛事", 409)
+                leaving_id = room["players"][member_index]["id"]
+                room["players"] = [player for player in room["players"] if player["id"] != leaving_id]
                 room["teams"] = []
+                connection.execute(
+                    "DELETE FROM seat_swap_requests WHERE room_id = ? AND status = 'pending' AND (requester_id = ? OR target_id = ?)",
+                    (room_id, leaving_id, leaving_id),
+                )
+            elif action == "request_swap":
+                requester_index = self._player_index(room, profile)
+                if requester_index is None:
+                    raise TavernError("你不在这辆车中", 409)
+                requester_player = room["players"][requester_index]
+                if not isinstance(target, str) or target == requester_player["id"]:
+                    raise TavernError("请选择另一位已入座伙伴")
+                target_player = next((player for player in room["players"] if player["id"] == target), None)
+                if target_player is None:
+                    raise TavernError("请选择这辆车中的有效伙伴")
+                if connection.execute(
+                    "SELECT 1 FROM seat_swap_requests WHERE room_id = ? AND status = 'pending' AND (requester_id IN (?, ?) OR target_id IN (?, ?))",
+                    (room_id, requester_player["id"], target, requester_player["id"], target),
+                ).fetchone():
+                    raise TavernError("你或这位伙伴已有待处理的换座请求", 409)
+                connection.execute(
+                    "INSERT INTO seat_swap_requests VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+                    (uuid.uuid4().hex, room_id, requester_player["id"], requester_player["battletag"], target_player["id"], target_player["battletag"], self._timestamp()),
+                )
+            elif action == "respond_swap":
+                if not isinstance(target, str) or target not in {"accept", "reject"}:
+                    raise TavernError("换座请求的回应无效")
+                if not isinstance(request_id, str) or not request_id:
+                    raise TavernError("缺少换座请求")
+                request = connection.execute(
+                    "SELECT * FROM seat_swap_requests WHERE id = ? AND room_id = ? AND status = 'pending'",
+                    (request_id, room_id),
+                ).fetchone()
+                if request is not None and request["target_id"] != profile["id"] and request["target_tag"].casefold() != profile["battletag"].casefold():
+                    request = None
+                if request is None:
+                    raise TavernError("这条换座请求已失效，请刷新后重试", 409)
+                if target == "accept":
+                    requester_index = next((index for index, player in enumerate(room["players"]) if player["id"] == request["requester_id"]), None)
+                    target_index = next((index for index, player in enumerate(room["players"]) if player["id"] == request["target_id"]), None)
+                    if requester_index is None or target_index is None:
+                        raise TavernError("换座伙伴已经离开这辆车", 409)
+                    room["players"][requester_index], room["players"][target_index] = room["players"][target_index], room["players"][requester_index]
+                    room["teams"] = []
+                    connection.execute(
+                        "DELETE FROM seat_swap_requests WHERE room_id = ? AND status = 'pending' AND (requester_id IN (?, ?) OR target_id IN (?, ?))",
+                        (room_id, request["requester_id"], request["target_id"], request["requester_id"], request["target_id"]),
+                    )
+                else:
+                    connection.execute("DELETE FROM seat_swap_requests WHERE id = ?", (request_id,))
+            elif action == "cancel_swap":
+                if not isinstance(request_id, str) or not request_id:
+                    raise TavernError("缺少换座请求")
+                row = connection.execute("SELECT requester_id, requester_tag FROM seat_swap_requests WHERE id = ? AND room_id = ? AND status = 'pending'", (request_id, room_id)).fetchone()
+                deleted = 0
+                if row is not None and (row["requester_id"] == profile["id"] or row["requester_tag"].casefold() == profile["battletag"].casefold()):
+                    deleted = connection.execute("DELETE FROM seat_swap_requests WHERE id = ?", (request_id,)).rowcount
+                if not deleted:
+                    raise TavernError("这条换座请求已失效，请刷新后重试", 409)
+            elif action == "kick":
+                if not isinstance(target, str):
+                    raise TavernError("请选择要移出的队员")
+                target_index = next((index for index, player in enumerate(room["players"]) if player["id"] == target), None)
+                if target_index is None:
+                    raise TavernError("请选择这辆车中的有效队员")
+                if room["players"][target_index]["id"] == room["captain_id"]:
+                    raise TavernError("队长不能被移出自己的车", 409)
+                room["players"].pop(target_index)
+                room["teams"] = []
+                connection.execute(
+                    "DELETE FROM seat_swap_requests WHERE room_id = ? AND status = 'pending' AND (requester_id = ? OR target_id = ?)",
+                    (room_id, target, target),
+                )
             elif action == "cancel":
+                connection.execute("DELETE FROM seat_swap_requests WHERE room_id = ?", (room_id,))
                 connection.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
                 return None
             elif action in {"start", "shuffle"}:
@@ -419,6 +539,7 @@ class RoomStore:
                 if action == "start":
                     room["status"] = "playing"
                     room["started_at"] = self._timestamp()
+                    connection.execute("DELETE FROM seat_swap_requests WHERE room_id = ? AND status = 'pending'", (room_id,))
             elif action == "eliminate":
                 entities = [str(index) for index in range(4)] if room["mode"] == "doubles" else [player["id"] for player in room["players"]]
                 if not isinstance(target, str) or target not in entities:
@@ -431,8 +552,16 @@ class RoomStore:
             elif action == "undo":
                 if not room["eliminations"]:
                     raise TavernError("还没有可撤销的出局记录", 409)
-                room["eliminations"].pop()
+                if target is None:
+                    room["eliminations"].pop()
+                elif isinstance(target, str) and target in room["eliminations"]:
+                    room["eliminations"].remove(target)
+                else:
+                    raise TavernError("请选择已经登记出局的选手", 409)
             elif action == "finish":
+                entities = 4 if room["mode"] == "doubles" else 8
+                if len(room["eliminations"]) != entities - 1:
+                    raise TavernError("请先登记完所有出局名次", 409)
                 room["result_text"] = generate_result_text(room)
                 room["status"] = "finished"
                 room["finished_at"] = self._timestamp()
@@ -443,7 +572,7 @@ class RoomStore:
                  json.dumps(room["eliminations"]), room["status"], room["revision"],
                  room["started_at"], room["finished_at"], room["result_text"], room_id),
             )
-            return room
+            return self._view(connection, room, profile)
 
 
 def _error(message: str, status_code: int) -> JSONResponse:
@@ -555,12 +684,12 @@ def create_app(database: str | Path = DEFAULT_DATABASE, *, static_directory: str
         return JSONResponse({"room": room}, status_code=201)
 
     async def room(request: Request) -> Response:
-        return JSONResponse({"room": await run_in_threadpool(store.get_room, request.path_params["room_id"])})
+        return JSONResponse({"room": await run_in_threadpool(store.get_room, request.path_params["room_id"], request.cookies.get(SESSION_COOKIE))})
 
     async def action(request: Request) -> Response:
-        data = await _json_body(request, allowed={"type", "revision", "target"}, required={"type", "revision"})
+        data = await _json_body(request, allowed={"type", "revision", "target", "request_id"}, required={"type", "revision"})
         updated = await run_in_threadpool(store.action, request.cookies.get(SESSION_COOKIE), request.path_params["room_id"],
-                                         action=data["type"], revision=data["revision"], target=data.get("target"))
+                                         action=data["type"], revision=data["revision"], target=data.get("target"), request_id=data.get("request_id"))
         return JSONResponse({"room": updated})
 
     async def index(request: Request) -> Response:

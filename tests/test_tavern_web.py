@@ -122,10 +122,20 @@ class RoomStoreTest(unittest.TestCase):
         _, second_token = self.store.create_session("队长#1000")
         self.assertIsNone(self.store.action(second_token, room["id"], action="cancel", revision=room["revision"]))
 
-    def test_same_battletag_session_cannot_control_playing_room(self):
+    def test_same_battletag_session_can_record_playing_room(self):
         room, _ = self.started_room()
         _, second_token = self.store.create_session("队长#1000")
-        self.assert_error(403, self.store.action, second_token, room["id"], action="eliminate", revision=room["revision"], target=room["players"][0]["id"])
+        room = self.store.action(second_token, room["id"], action="eliminate", revision=room["revision"], target=room["players"][0]["id"])
+        self.assertEqual(room["eliminations"], [room["players"][0]["id"]])
+        room = self.store.action(second_token, room["id"], action="undo", revision=room["revision"], target=room["players"][0]["id"])
+        self.assertEqual(room["eliminations"], [])
+
+    def test_any_seated_player_can_confirm_completed_game(self):
+        room, tokens = self.started_room()
+        for player in room["players"][:7]:
+            room = self.store.action(self.captain_token, room["id"], action="eliminate", revision=room["revision"], target=player["id"])
+        room = self.store.action(tokens[1], room["id"], action="finish", revision=room["revision"])
+        self.assertEqual(room["status"], "finished")
 
     def test_group_mode_and_title_validation(self):
         for group, mode in [("5", "solo"), ("all", "solo"), (True, "solo"), ("3", "solo"), ("3", "overlay"), ("1", "unknown"), ("1", [])]:
@@ -173,6 +183,32 @@ class RoomStoreTest(unittest.TestCase):
         self.assertEqual(room["players"], [self.captain])
         self.store.delete_session(token)
 
+    def test_seat_swap_requires_target_consent_and_then_swaps_order(self):
+        room = self.create_room()
+        first, first_token = self.store.create_session("第一位#2001")
+        second, second_token = self.store.create_session("第二位#2002")
+        room = self.store.action(first_token, room["id"], action="join", revision=room["revision"])
+        room = self.store.action(second_token, room["id"], action="join", revision=room["revision"])
+        original = [player["id"] for player in room["players"]]
+        room = self.store.action(first_token, room["id"], action="request_swap", revision=room["revision"], target=second["id"])
+        request = self.store.get_room(room["id"], first_token)["swap_requests"][0]
+        self.assertEqual([player["id"] for player in room["players"]], original)
+        self.assertEqual(self.store.get_room(room["id"], second_token)["swap_requests"][0]["requester_tag"], first["battletag"])
+        room = self.store.action(second_token, room["id"], action="respond_swap", revision=room["revision"], target="accept", request_id=request["id"])
+        self.assertEqual([player["id"] for player in room["players"]], [original[0], original[2], original[1]])
+        self.assertEqual(room["swap_requests"], [])
+
+    def test_same_battletag_session_inherits_room_membership(self):
+        room = self.create_room()
+        original, original_token = self.store.create_session("同名玩家#2001")
+        room = self.store.action(original_token, room["id"], action="join", revision=room["revision"])
+        _, refreshed_token = self.store.create_session("同名玩家#2001")
+        refreshed_room = self.store.get_room(room["id"], refreshed_token)
+        self.assertEqual(refreshed_room["swap_requests"], [])
+        self.assert_error(409, self.store.action, refreshed_token, room["id"], action="join", revision=room["revision"])
+        room = self.store.action(refreshed_token, room["id"], action="leave", revision=room["revision"])
+        self.assertNotIn(original["id"], [player["id"] for player in room["players"]])
+
     def test_stale_revision_and_invalid_mutation_do_not_write(self):
         room = self.create_room()
         _, token = self.store.create_session("参加者#2000")
@@ -208,15 +244,42 @@ class RoomStoreTest(unittest.TestCase):
 
     def test_captain_permissions_cannot_be_forged_by_name_or_id(self):
         room, tokens = self.filled_room()
-        _, impostor = self.store.create_session(self.captain["battletag"])
-        for token in [tokens[1], impostor]:
+        for token in [tokens[1]]:
             for action in ["start", "shuffle"]:
                 self.assert_error(403, self.store.action, token, room["id"], action=action, revision=room["revision"])
         self.assert_error(401, self.store.action, self.captain["id"], room["id"], action="start", revision=room["revision"])
         self.assertEqual(self.store.get_room(room["id"]), room)
         room = self.store.action(self.captain_token, room["id"], action="start", revision=room["revision"])
-        for action in ["eliminate", "undo", "finish"]:
-            self.assert_error(403, self.store.action, tokens[1], room["id"], action=action, revision=room["revision"], target=room["players"][1]["id"])
+        room = self.store.action(tokens[1], room["id"], action="eliminate", revision=room["revision"], target=room["players"][1]["id"])
+        self.assertEqual(room["eliminations"], [room["players"][1]["id"]])
+        _, outsider_token = self.store.create_session("旁观者#9999")
+        self.assert_error(403, self.store.action, outsider_token, room["id"], action="eliminate", revision=room["revision"], target=room["players"][2]["id"])
+
+    def test_same_battletag_session_can_start_waiting_room(self):
+        room, _ = self.filled_room()
+        _, refreshed_token = self.store.create_session(self.captain["battletag"])
+        room = self.store.action(refreshed_token, room["id"], action="start", revision=room["revision"])
+        self.assertEqual(room["status"], "playing")
+
+    def test_captain_can_kick_waiting_player_but_not_after_start(self):
+        room, tokens = self.filled_room(count=3)
+        kicked_id = room["players"][1]["id"]
+        room = self.store.action(self.captain_token, room["id"], action="kick", revision=room["revision"], target=kicked_id)
+        self.assertNotIn(kicked_id, [player["id"] for player in room["players"]])
+        self.assertEqual(room["teams"], [])
+        room = self.store.action(tokens[1], room["id"], action="join", revision=room["revision"])
+        self.assertIn(kicked_id, [player["id"] for player in room["players"]])
+        self.store.action(self.captain_token, room["id"], action="cancel", revision=room["revision"])
+        room, _ = self.filled_room()
+        room = self.store.action(self.captain_token, room["id"], action="start", revision=room["revision"])
+        self.assert_error(409, self.store.action, self.captain_token, room["id"], action="kick", revision=room["revision"], target=room["players"][1]["id"])
+
+    def test_same_battletag_session_can_kick_waiting_player(self):
+        room, _ = self.filled_room(count=2)
+        _, refreshed_token = self.store.create_session(self.captain["battletag"])
+        kicked_id = room["players"][1]["id"]
+        room = self.store.action(refreshed_token, room["id"], action="kick", revision=room["revision"], target=kicked_id)
+        self.assertEqual([player["id"] for player in room["players"]], [self.captain["id"]])
 
     def test_start_freezes_roster_and_validates_all_eight_seats(self):
         room, tokens = self.started_room()
@@ -431,7 +494,7 @@ class TavernApiTest(unittest.IsolatedAsyncioTestCase):
     async def test_api_contract_revision_conflict_and_cancel_response(self):
         room = await self.room()
         expected_fields = {"id", "code", "title", "group", "mode", "status", "captain_id", "captain_tag", "players", "teams",
-                           "eliminations", "revision", "created_at", "started_at", "finished_at", "result_text"}
+                           "eliminations", "revision", "created_at", "started_at", "finished_at", "result_text", "swap_requests"}
         self.assertEqual(set(room), expected_fields)
         self.assertEqual((await self.client.get(f"/api/rooms/{room['id']}")).json(), {"room": room})
         self.assertEqual((await self.client.get(f"/api/rooms/{room['code'].lower()}")).json(), {"room": room})
