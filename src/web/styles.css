@@ -15,6 +15,7 @@
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; scroll-padding-top: 105px; }
 body { margin: 0; color: var(--ink); background: var(--bg); font: 16px/1.75 var(--font); }
+body.battle-view { background: linear-gradient(180deg,#171125e8 0%,#181422f2 45%,#181422 100%), url("assets/tavern-hero.webp") center top / cover fixed no-repeat; }
 button, input, select, textarea { font: inherit; }
 button, a { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
 button { cursor: pointer; }
@@ -182,6 +183,8 @@ h3 { font-size: 19px; line-height: 1.4; }
 button.player-card:not(:disabled):hover { border-color: var(--gold); transform: translateY(-2px); }
 .player-card:disabled { opacity: 1; cursor: default; }
 .player-card.empty { color: var(--muted); border-style: dashed; justify-content: center; }
+.player-card.empty.join-seat { cursor: pointer; }
+.player-card.empty.join-seat:hover { color: var(--gold); border-color: var(--gold); background: var(--panel-raised); transform: translateY(-2px); }
 .seat-number { position: absolute; top: 10px; left: 12px; font-size: 10px; color: var(--muted); }
 .player-card .avatar { width: 49px; height: 49px; font-size: 21px; margin: 9px 0 5px; color: var(--gold); }
 .player-name { font-size: 14px; font-weight: 650; line-height: 1.5; }
@@ -277,6 +280,7 @@ input, select, textarea { min-width: 0; max-width: 100%; color: var(--ink); back
   .hero-facts strong { font-size: 21px; }
   .management-strip { grid-template-columns: 1fr; gap: 12px; }
   .door-leaf { background-size: 200% 100%; }
+  .door-stage { inset: 0 0 auto; height: 56.25vw; max-height: 64svh; }
 }
 @media (max-height: 630px) and (min-width: 701px) { .hero h1 { font-size: 49px; margin-top: 12px; } .hero-description { font-size: 13px; margin-top: 15px; } .hero-actions { margin-top: 20px; } .hero-inner { padding-bottom: 70px; } }
 @media (prefers-reduced-motion: reduce) { .door-stage { opacity: clamp(0,calc(1 - var(--entry) * 2),1); } .door-leaf { transform: none; will-change: auto; } .hero-background, .hero-welcome, .hero-inside { transform: none; will-change: auto; } }

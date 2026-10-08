@@ -126,7 +126,8 @@ class RoomStoreTest(unittest.TestCase):
         room = self.create_room("doubles", "3")
         self.assertEqual(room["group"], "3")
         self.assertEqual(len(room["code"]), 6)
-        self.assertTrue(room["code"].isdigit())
+        self.assertTrue(room["code"].isalnum())
+        self.assertTrue(room["code"].isupper())
         self.assertEqual(room["players"], [self.captain])
         self.assertEqual(room["revision"], 1)
 
@@ -298,7 +299,7 @@ class RoomStoreTest(unittest.TestCase):
                 self.assertEqual({entry.member.username for entry in record.entries}, {player["id"] for player in room["players"]})
                 self.assertTrue(all(entry.is_confirmed for entry in record.entries))
                 self.assertEqual(_template_header(text)[1], normalize_identifier("RealCaptain"))
-                self.assertIn(room["code"], record.title_signature)
+                self.assertIn(room["code"].casefold(), record.title_signature)
                 if mode == "doubles":
                     expected = {player["id"]: (4 - index // 2, 2 + 2 * (index // 2)) for index, player in enumerate(room["players"])}
                 else:
@@ -423,6 +424,7 @@ class TavernApiTest(unittest.IsolatedAsyncioTestCase):
                            "eliminations", "revision", "created_at", "started_at", "finished_at", "result_text"}
         self.assertEqual(set(room), expected_fields)
         self.assertEqual((await self.client.get(f"/api/rooms/{room['id']}")).json(), {"room": room})
+        self.assertEqual((await self.client.get(f"/api/rooms/{room['code'].lower()}")).json(), {"room": room})
         response = await self.client.post(f"/api/rooms/{room['id']}/actions", json={"type": "cancel", "revision": room["revision"] + 1})
         self.assertEqual(response.status_code, 409)
         self.assertIn("error", response.json())

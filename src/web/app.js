@@ -18,6 +18,8 @@
   ];
   function route() {
     const hash = location.hash.slice(2) || "home", [path, query = ""] = hash.split("?");
+    const shortCode = new URLSearchParams(location.search).get("r");
+    if (!location.hash && shortCode) return { page: "car", id: shortCode.trim().toUpperCase(), section: null };
     const parts = path.split("/");
     return { page: ["home", "hall", "history", "car"].includes(parts[0]) ? parts[0] : "home", id: parts[1], section: new URLSearchParams(query).get("section") };
   }
@@ -90,7 +92,10 @@
   }
   function nameById(room, id) { return room.players.find(p => p.id === id)?.battletag || "—"; }
   function playerCard(room, player, index, captain, rank) {
-    if (!player) return `<div class="player-card empty"><span class="seat-number">${String(index + 1).padStart(2, "0")}</span><span class="avatar">＋</span><span class="player-name">等待伙伴</span><span class="player-state">还有一个好座位</span></div>`;
+    if (!player) {
+      const joinable = room.status === "waiting" && !room.players.some(p => p.id === state.profile?.id);
+      return joinable ? `<button type="button" class="player-card empty join-seat" data-action="join" aria-label="空座位，点击上车"><span class="seat-number">${String(index + 1).padStart(2, "0")}</span><span class="avatar">＋</span><span class="player-name">点击入座</span><span class="player-state">还有一个好座位</span></button>` : `<div class="player-card empty"><span class="seat-number">${String(index + 1).padStart(2, "0")}</span><span class="avatar">＋</span><span class="player-name">等待伙伴</span><span class="player-state">还有一个好座位</span></div>`;
+    }
     const target = player.id, clickable = captain && room.status === "playing" && !rank;
     return `<button type="button" class="player-card seat-color-${index % 8} ${player.id === room.captain_id ? "captain" : ""} ${rank === 1 ? "winner" : rank ? "out" : ""}" ${clickable ? `data-action="eliminate" data-target="${E(target)}"` : "disabled"} aria-label="${E(player.battletag)}${rank ? `，第${rank}名` : clickable ? "，点击登记出局" : "，已上车"}"><span class="seat-number">${String(index + 1).padStart(2, "0")}</span>${player.id === room.captain_id ? '<span class="captain-badge">队长</span>' : ""}${rank ? `<span class="rank-stamp">${rank === 1 ? "01" : String(rank).padStart(2, "0")}</span>` : `<span class="avatar">${E(T.initials(player.battletag))}</span>`}<span class="player-name">${E(T.shortName(player.battletag))}</span><span class="player-tag">#${E(player.battletag.split("#").pop())}</span><span class="player-state">${rank === 1 ? "最后的胜者" : rank ? `第 ${rank} 名 · 已出局` : room.status === "playing" ? clickable ? "点击登记出局 ↘" : "仍在场上" : player.id === state.profile?.id ? "你已上车" : "已上车"}</span></button>`;
   }
@@ -116,6 +121,7 @@
   }
   function render() {
     const current = route();
+    document.body.classList.toggle("battle-view", current.page === "car");
     if (sceneCleanup) { sceneCleanup(); sceneCleanup = null; }
     document.querySelectorAll("[data-nav]").forEach(el => el.classList.toggle("active", el.dataset.nav === (current.section ? "resources" : current.page === "car" ? state.room?.status === "finished" ? "history" : "hall" : current.page)));
     if (current.page === "home") { app.innerHTML = homeMarkup(); sceneCleanup = setupScene(); }
@@ -225,7 +231,11 @@
     else if (action === "enter-tavern") { const hero = document.getElementById("tavern-entry"), nav = document.querySelector(".topbar").offsetHeight; const progress = Number(hero.style.getPropertyValue("--entry")); if (progress > .85) document.getElementById("community").scrollIntoView(); else scrollTo({ top: hero.offsetTop + (hero.offsetHeight - innerHeight + nav) * .88 - nav, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" }); }
     else if (action === "view-community") document.getElementById("community").scrollIntoView();
     else if (action === "copy-result") await copy(state.room.result_text, "积分消息已复制。请发到原群，并在微信中真正 @ 小鹿。", document.getElementById("result-text"));
-    else if (action === "share-room") await copy(`${location.origin}${location.pathname}#/car/${state.room.id}`, "房间链接已复制。发给本车的伙伴吧。");
+    else if (action === "share-room") {
+      const link = new URL(location.origin + location.pathname);
+      link.searchParams.set("r", state.room.code);
+      await copy(link.toString(), "短房间链接已复制。发给本车的伙伴吧。");
+    }
     else if (action === "confirm-cancel") openModal(`${modalTop("CANCEL THIS TABLE", "确定取消这辆车？")}<p class="modal-intro">只会取消本车，不影响其他房间。已上车的伙伴会看到房间已取消；请同时在群里告知大家。</p><div class="modal-footer"><button class="button" data-action="close-modal">继续等人</button><button class="button danger" data-action="cancel">确认取消</button></div>`);
     else if (action === "logout") {
       try { await api("/api/session", undefined, "DELETE"); state.profile = null; updateIdentity(); identity(); await refresh(true); }

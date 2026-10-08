@@ -38,6 +38,8 @@ MAX_BODY_BYTES = 8 * 1024
 DATABASE_APPLICATION_ID = 0x54415652  # TAVR; reject accidentally selected other DBs.
 GROUPS = frozenset({"0", "1", "2", "3", "4", "6", "7"})
 MODES = frozenset({"solo", "overlay", "doubles"})
+ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+ROOM_CODE_RE = re.compile(r"^[A-Z0-9]{6}$")
 RANK_NAMES = tuple("一二三四五六七八")
 BOT_MENTION = "@萌友小鹿机器人"
 RESERVED_TITLE_SYNTAX = re.compile(
@@ -251,9 +253,17 @@ class RoomStore:
         }
 
     def _get_room(self, connection: sqlite3.Connection, room_id: str) -> dict[str, Any]:
-        if not isinstance(room_id, str) or len(room_id) != 32:
+        if not isinstance(room_id, str):
             raise TavernError("找不到这辆车", 404)
-        row = connection.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+        lookup = room_id
+        if len(room_id) == 32 and re.fullmatch(r"[0-9a-fA-F]{32}", room_id):
+            query = "SELECT * FROM rooms WHERE id = ?"
+        elif ROOM_CODE_RE.fullmatch(room_id.upper()):
+            query = "SELECT * FROM rooms WHERE code = ?"
+            lookup = room_id.upper()
+        else:
+            raise TavernError("找不到这辆车", 404)
+        row = connection.execute(query, (lookup,)).fetchone()
         if row is None:
             raise TavernError("找不到这辆车", 404)
         return self._room(row)
@@ -334,7 +344,7 @@ class RoomStore:
             if self._active_room(connection, profile, match_tag=True):
                 raise TavernError("你或相同战网 ID 已在未结束的车次中", 409)
             for _ in range(20):
-                code = f"{secrets.randbelow(900000) + 100000:06d}"
+                code = "".join(secrets.choice(ROOM_CODE_ALPHABET) for _ in range(6))
                 if connection.execute("SELECT 1 FROM rooms WHERE code = ?", (code,)).fetchone() is None:
                     break
             else:
