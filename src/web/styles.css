@@ -257,7 +257,7 @@ input, select, textarea { min-width: 0; max-width: 100%; color: var(--ink); back
 .hero-viewport { position: sticky; top: var(--nav-height,84px); height: calc(100svh - var(--nav-height,84px)); overflow: hidden; isolation: isolate; }
 .hero-background { transform: translate3d(calc(var(--mouse-x) * -.65),calc(var(--mouse-y) * -.65),0) scale(calc(1.08 - var(--entry) * .045)); will-change: transform; }
 .hero-background::after { background: linear-gradient(90deg,#1c142ed9 0%,#221535a0 38%,#211a3026 73%),linear-gradient(0deg,#181422,transparent 30%); }
-.door-stage { position: absolute; inset: -4px -8px; perspective: 1300px; transform: translate3d(var(--mouse-x),var(--mouse-y),0); opacity: clamp(0,calc((1 - var(--entry)) * 4),1); pointer-events: none; }
+.door-stage { position: absolute; inset: auto 0 0; height: auto; aspect-ratio: 16 / 9; max-height: 100%; perspective: 1300px; transform: translate3d(var(--mouse-x),var(--mouse-y),0); opacity: clamp(0,calc((1 - var(--entry)) * 4),1); pointer-events: none; }
 .door-leaf { position: absolute; width: 50%; height: 100%; top: 0; background: url("assets/tavern-doors.webp") 0 0 / 200% 100% no-repeat; backface-visibility: hidden; will-change: transform; }
 .door-left { left: 0; transform-origin: left center; transform: rotateY(calc(var(--entry) * 103deg)); }
 .door-right { right: 0; background-position: right top; transform-origin: right center; transform: rotateY(calc(var(--entry) * -103deg)); }
@@ -280,7 +280,7 @@ input, select, textarea { min-width: 0; max-width: 100%; color: var(--ink); back
   .hero-facts strong { font-size: 21px; }
   .management-strip { grid-template-columns: 1fr; gap: 12px; }
   .door-leaf { background-size: 200% 100%; }
-  .door-stage { inset: 0 0 auto; height: 56.25vw; max-height: 64svh; }
+  .door-stage { inset: auto 0 var(--hero-bottom-height, 105px); height: auto; max-height: 64svh; }
 }
 @media (max-height: 630px) and (min-width: 701px) { .hero h1 { font-size: 49px; margin-top: 12px; } .hero-description { font-size: 13px; margin-top: 15px; } .hero-actions { margin-top: 20px; } .hero-inner { padding-bottom: 70px; } }
 @media (prefers-reduced-motion: reduce) { .door-stage { opacity: clamp(0,calc(1 - var(--entry) * 2),1); } .door-leaf { transform: none; will-change: auto; } .hero-background, .hero-welcome, .hero-inside { transform: none; will-change: auto; } }
@@ -333,7 +333,8 @@ input, select, textarea { min-width: 0; max-width: 100%; color: var(--ink); back
   .hero { min-height: 650px; }
   .hero-background { background-position: 65% center; }
   .hero-background::after { background: linear-gradient(90deg,#1c142edd,#28193a99),linear-gradient(0deg,#181422,transparent 30%); }
-  .hero-inner { padding: 70px 5vw 62px; }
+  .hero-welcome, .hero-inside { align-items: flex-start; }
+  .hero-inner { padding: 35px 5vw 62px; }
   .hero h1 { font-size: 53px; letter-spacing: -2px; }
   .hero-description { font-size: 14px; }
   .hero .eyebrow { font-size: 9px; letter-spacing: 1.4px; }

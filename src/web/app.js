@@ -205,6 +205,7 @@
       raf = 0;
       const rect = hero.getBoundingClientRect(), navHeight = document.querySelector(".topbar").getBoundingClientRect().height;
       document.documentElement.style.setProperty("--nav-height", `${navHeight}px`);
+      document.documentElement.style.setProperty("--hero-bottom-height", `${hero.querySelector(".hero-bottom").getBoundingClientRect().height}px`);
       const length = Math.max(1, hero.offsetHeight - (innerHeight - navHeight));
       const progress = Math.max(0, Math.min(1, (navHeight - rect.top) / length));
       hero.style.setProperty("--entry", progress.toFixed(4));
