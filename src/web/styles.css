@@ -343,6 +343,7 @@ input, select, textarea { min-width: 0; max-width: 100%; color: var(--ink); back
 .player-card.out { filter: saturate(.18) grayscale(.55); opacity: .62; background: linear-gradient(145deg,#54545d,#262630 58%,#17171d 100%); border-color: #8e8e9a66; }
 button.player-card.out:not(:disabled) { cursor: pointer; }
 button.player-card.out:not(:disabled):hover, button.player-card.out:not(:disabled):focus-visible { filter: saturate(.6) grayscale(.15); opacity: .95; border-color: #e36f76; box-shadow: inset 0 0 25px #b83d4c66, inset 0 0 0 1px #f29a9a99, 0 0 26px #b83d4c55, 0 10px 24px #07050f35; }
+button.player-card.elimination-target:not(.out):not(:disabled):hover, button.player-card.elimination-target:not(.out):not(:disabled):focus-visible { border-color: #e36f76; box-shadow: inset 0 0 25px #b83d4c4d, inset 0 0 0 1px #f29a9a88, 0 0 26px #b83d4c4d, 0 10px 24px #07050f35; }
 .player-card.winner { border: 2px solid var(--gold); }
 .player-card.captain:not(.winner) { border-color: #edcb7070; }
 .page-wrap:has(.progress-steps) .page-heading h1 { font-size: clamp(29px,3.3vw,45px); }
