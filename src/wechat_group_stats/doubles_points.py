@@ -575,6 +575,7 @@ def run(
                     workbook, name, title, headers, rows, leaderboard=True,
                 )
                 changed = True
+            changed = online_points._refresh_leaderboard_summary_style(workbook[name]) or changed
             changed = online_points._hide_leaderboard_total_column(workbook[name]) or changed
             expected_sheets.append(name)
     finally:

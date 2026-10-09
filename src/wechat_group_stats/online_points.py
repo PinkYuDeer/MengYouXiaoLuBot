@@ -59,12 +59,17 @@ DEFAULT_HISTORICAL_BASELINE = ROOT / "data" / "赛季历史积分基线.csv"
 DEFAULT_LEGACY_WORKBOOK = ROOT / "data" / "炉石萌友小酒馆【内战积分表】.xlsx"
 DEFAULT_ONLINE_CONFIG = ROOT / "config" / "在线积分表.json"
 TIMEZONE = ZoneInfo("Asia/Shanghai")
-ONLINE_WORKBOOK_SCHEMA_VERSION = 15
+ONLINE_WORKBOOK_SCHEMA_VERSION = 16
 LEADERBOARD_HEADERS = [
     "排名", "战网ID", "总分", "分数排名", "参与局数", "局数排名",
     "场均分(10场以上）", "胜率", "夺冠", "夺冠率",
     "成就-连胜", "成就-连冠", "成就-连八",
 ]
+ACHIEVEMENT_NUMBER_FORMATS = {
+    "成就-连胜": "0",
+    "成就-连冠": "0",
+    "成就-连八": "0",
+}
 OVERLAY_COMMENT_MARKER = "weekend_overlay"
 OVERLAY_COMMENT_TEXT = "weekend_overlay: 个人积分（叠加后积分），场均分按个人积分计算"
 OVERLAY_SCORE_RE = re.compile(r"^\s*(\d+)\s*[（(]\s*(\d+)\s*[）)]\s*$")
@@ -123,6 +128,12 @@ SUMMARY_COLOR_SCALES = {
         Color(theme=0),
     ),
     "average": (Color(rgb="FFFCFCFF"), Color(rgb="FF63BE7B")),
+    "win_streak": (
+        Color(rgb="FFFCFCFF"), Color(rgb="FFB1DFBC"), Color(rgb="FF63BE7B"),
+    ),
+    "eighth_streak": (
+        Color(rgb="FFFFF5F5"), Color(rgb="FFF4CCCC"), Color(rgb="FFC0504D"),
+    ),
 }
 
 
@@ -186,9 +197,9 @@ class SeasonPerformance:
             self.wins / self.games if self.complete and self.games else None,
             self.championships if self.complete else None,
             self.championships / self.games if self.complete and self.games else None,
-            f"{self.longest_win_streak}连胜" if self.longest_win_streak > 6 else None,
-            f"{self.longest_championship_streak}连冠" if self.longest_championship_streak > 2 else None,
-            f"{self.longest_eighth_streak}连八" if self.longest_eighth_streak >= 3 else None,
+            self.longest_win_streak if self.longest_win_streak > 6 else None,
+            self.longest_championship_streak if self.longest_championship_streak > 2 else None,
+            self.longest_eighth_streak if self.longest_eighth_streak >= 3 else None,
         ]
 
 
@@ -1915,19 +1926,24 @@ def _summary_scale_kind(value: Any) -> str | None:
         return "total"
     if header in {"积分排名", "分数排名"}:
         return "rank"
-    if header in {"参与局数", "局数", "夺冠"}:
+    if header in {"参与局数", "局数", "夺冠", "夺冠率", "成就连冠"}:
         return "games"
     if header == "局数排名":
         return "games_rank"
-    if header.startswith("场均分") or header in {"胜率", "夺冠率"}:
+    if header.startswith("场均分") or header == "胜率":
         return "average"
+    if header == "成就连胜":
+        return "win_streak"
+    if header == "成就连八":
+        return "eighth_streak"
     return None
 
 
-def _apply_summary_color_scales(sheet: Worksheet, header_row: int = 2) -> None:
+def _apply_summary_color_scales(sheet: Worksheet, header_row: int = 2) -> bool:
     """Layer real conditional color scales over the summary-column base fills."""
     if sheet.max_row <= header_row:
-        return
+        return False
+    changed = False
     for column in range(1, sheet.max_column + 1):
         kind = _summary_scale_kind(sheet.cell(header_row, column).value)
         if kind is None:
@@ -1946,18 +1962,52 @@ def _apply_summary_color_scales(sheet: Worksheet, header_row: int = 2) -> None:
                 mid_value=50,
                 mid_color=colours[1],
             )
-        sheet.conditional_formatting.add(
-            f"{letter}1:{letter}1048576",
-            ColorScaleRule(**kwargs),
-        )
+        target = f"{letter}1:{letter}1048576"
+        rule = ColorScaleRule(**kwargs)
+        try:
+            existing = sheet.conditional_formatting[target]
+        except KeyError:
+            existing = []
+        # Reuse equal rules and refresh only the generated summary range.
+        # Ignore priority, which openpyxl assigns when each rule is added.
+        if (len(existing) == 1 and existing[0].type == "colorScale"
+                and existing[0].colorScale == rule.colorScale):
+            continue
+        if existing:
+            del sheet.conditional_formatting[target]
+        sheet.conditional_formatting.add(target, rule)
+        changed = True
+    return changed
 
 
-def _summary_header_fill(kind: str) -> PatternFill:
+def _summary_header_fill(kind: str, *, deepest: bool = False) -> PatternFill:
     colours = SUMMARY_COLOR_SCALES[kind]
-    # Headers mirror the maximum-value endpoint. Average is intentionally the
-    # exception requested by the workbook owner: use its minimum-value colour.
-    colour = colours[0] if kind in {"rank", "games_rank", "average"} else colours[-1]
+    # Rank scales run from darkest to lightest. Daily average headers keep
+    # their legacy minimum colour; leaderboard headers use the darkest endpoint.
+    colour = colours[0] if kind in {"rank", "games_rank"} or (kind == "average" and not deepest) else colours[-1]
     return PatternFill("solid", fgColor=copy.copy(colour))
+
+
+def _refresh_leaderboard_summary_style(sheet: Worksheet) -> bool:
+    """Refresh styles even when the leaderboard values have not changed."""
+    changed = False
+    for cell in sheet[2]:
+        kind = _summary_scale_kind(cell.value)
+        if kind is not None:
+            fill = _summary_header_fill(kind, deepest=True)
+            if cell.fill != fill:
+                cell.fill = fill
+                changed = True
+        header = str(cell.value or "")
+        number_format = ACHIEVEMENT_NUMBER_FORMATS.get(header)
+        if number_format is None:
+            continue
+        for row in range(3, sheet.max_row + 1):
+            body = sheet.cell(row, cell.column)
+            if body.number_format != number_format:
+                body.number_format = number_format
+                changed = True
+    return _apply_summary_color_scales(sheet) or changed
 
 
 def _hide_leaderboard_total_column(sheet: Worksheet) -> bool:
@@ -2008,16 +2058,15 @@ def _replace_sheet(
         fills = [TITLE_FILL, USER_FILL, TOTAL_FILL, RANK_FILL, GAMES_FILL, GAMES_FILL, AVERAGE_FILL]
         widths = [8, 20, 12, 12, 12, 12, 18]
         for header in headers[7:]:
-            fills.append(GAMES_FILL if header == "夺冠" else "E2EFDA")
+            fills.append(
+                GAMES_FILL if header in {"夺冠", "夺冠率", "成就-连冠"}
+                else "FCE4D6" if header == "成就-连八" else "E2EFDA"
+            )
             widths.append(14 if header.startswith("成就-") else 12)
         for column, (fill, width) in enumerate(zip(fills, widths, strict=True), start=1):
             sheet.column_dimensions[get_column_letter(column)].width = width
             for row in range(2, sheet.max_row + 1):
                 sheet.cell(row, column).fill = PatternFill("solid", fgColor=fill)
-        for column in range(3, columns + 1):
-            kind = _summary_scale_kind(sheet.cell(2, column).value)
-            if kind is not None:
-                sheet.cell(2, column).fill = _summary_header_fill(kind)
         for row in range(3, sheet.max_row + 1):
             sheet.cell(row, 7).number_format = "0.00"
             for column in range(8, columns + 1):
@@ -2041,7 +2090,7 @@ def _replace_sheet(
             sheet.cell(row, columns).number_format = "0.00"
     sheet.auto_filter.ref = f"A2:{get_column_letter(columns)}{sheet.max_row}"
     if leaderboard:
-        _apply_summary_color_scales(sheet)
+        _refresh_leaderboard_summary_style(sheet)
         _hide_leaderboard_total_column(sheet)
     sheet.sheet_view.showGridLines = False
     for column in range(1, columns + 1):
@@ -2928,6 +2977,7 @@ def run(
             if not _matrix_equal(existing, desired):
                 _replace_sheet(workbook, name, title, headers, rows, leaderboard=True)
                 changed = True
+            changed = _refresh_leaderboard_summary_style(workbook[name]) or changed
             changed = _hide_leaderboard_total_column(workbook[name]) or changed
             expected_sheets.append(name)
 
