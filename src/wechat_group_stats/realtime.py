@@ -2144,12 +2144,13 @@ def publish_day(
     dict[str, Any],
     dict[str, Any],
     list[Mapping[str, Any]],
-    dict[str, dict[str, dict[str, int]]],
+    dict[str, dict[str, dict[str, Any]]],
     Path,
     dict[str, Any],
 ]:
     captured: dict[str, list[Mapping[str, Any]]] = {}
-    leaderboards: dict[str, dict[str, dict[str, int]]] = {}
+    leaderboards: dict[str, dict[str, dict[str, Any]]] = {}
+    performances: dict[str, Mapping[str, online_points.SeasonPerformance]] = {}
 
     def capture(refresh_day: date, results: Sequence[Mapping[str, Any]]) -> None:
         if refresh_day.isoformat() == day:
@@ -2183,6 +2184,18 @@ def publish_day(
             for battle_id, value in totals.items()
         }
 
+    def capture_performance(
+        season: online_points.Season,
+        values: Mapping[str, online_points.SeasonPerformance],
+    ) -> None:
+        performances[season.name] = values
+
+    def capture_doubles_performance(
+        season: online_points.Season,
+        values: Mapping[str, online_points.SeasonPerformance],
+    ) -> None:
+        performances[f"doubles:{season.name}"] = values
+
     arguments = [
         "--date", day,
         "--database", str(database),
@@ -2201,6 +2214,7 @@ def publish_day(
             online_points.parser().parse_args(arguments),
             day_result_callback=capture,
             leaderboard_result_callback=capture_leaderboard,
+            performance_result_callback=capture_performance,
         )
         published_profiles["single"] = result
 
@@ -2218,6 +2232,7 @@ def publish_day(
             doubles_points.parser().parse_args(doubles_arguments),
             day_result_callback=capture,
             leaderboard_result_callback=capture_doubles_leaderboard,
+            performance_result_callback=capture_doubles_performance,
         )
         published_profiles["doubles"] = doubles_result
     if day not in captured:
@@ -2225,6 +2240,12 @@ def publish_day(
     season = str(next(iter(published_profiles.values())).get("season") or "")
     if not leaderboards:
         raise RuntimeError("实时发布没有返回赛季排行榜快照")
+    # Reuse the exact placement analysis used by the workbook. Queries read
+    # this completed snapshot without rescanning messages or opening Excel.
+    for key, board in leaderboards.items():
+        for battle_id, value in performances.get(key, {}).items():
+            if battle_id in board:
+                board[battle_id]["performance"] = asdict(value)
     snapshot_path, snapshot = write_day_snapshot(
         day,
         captured[day],
@@ -2587,14 +2608,14 @@ def _is_top_five_percent(
 
 def _validated_leaderboard(
     state: Mapping[str, Any], season_name: str,
-) -> dict[str, dict[str, int]] | None:
+) -> dict[str, dict[str, Any]] | None:
     snapshots = state.get("leaderboard_snapshots")
     if not isinstance(snapshots, Mapping):
         return None
     raw = snapshots.get(season_name)
     if not isinstance(raw, Mapping):
         return None
-    result: dict[str, dict[str, int]] = {}
+    result: dict[str, dict[str, Any]] = {}
     required = ("points", "games", "average_points", "average_games")
     for battle_id, row in raw.items():
         if not isinstance(battle_id, str) or not isinstance(row, Mapping):
@@ -2602,7 +2623,46 @@ def _validated_leaderboard(
         if any(type(row.get(field)) is not int for field in required):
             return None
         result[battle_id] = {field: int(row[field]) for field in required}
+        if isinstance(row.get("performance"), Mapping):
+            result[battle_id]["performance"] = row["performance"]
     return result
+
+
+def _query_performance_lines(totals: Mapping[str, Any]) -> list[str]:
+    raw = totals.get("performance")
+    counts = (
+        "games", "ranked_games", "wins", "championships", "longest_win_streak",
+        "longest_championship_streak", "longest_eighth_streak",
+    )
+    unavailable = ["胜率：暂无数据", "夺冠率：暂无数据"]
+    if not isinstance(raw, Mapping) or type(raw.get("complete")) is not bool:
+        return unavailable
+    if any(type(raw.get(key)) is not int or raw[key] < 0 for key in counts):
+        return unavailable
+    if (not raw["championships"] <= raw["wins"] <= raw["ranked_games"] <= raw["games"]
+            or any(raw[key] > raw["ranked_games"] for key in counts[4:])
+            or (raw["complete"] and raw["ranked_games"] != raw["games"])
+            or raw["games"] < totals["average_games"]
+            or (raw["complete"] and raw["games"] != totals["average_games"])):
+        return unavailable
+    performance = online_points.SeasonPerformance(
+        **{key: raw[key] for key in (*counts, "complete")},
+    )
+    win_rate, _crowns, crown_rate, win_streak, crown_streak, eighth_streak = (
+        performance.leaderboard_values()
+    )
+    rows = [
+        f"胜率：{win_rate:.1%}" if win_rate is not None else unavailable[0],
+        f"夺冠率：{crown_rate:.1%}" if crown_rate is not None else unavailable[1],
+    ]
+    achievements = [
+        f"{count}{label}"
+        for count, label in ((win_streak, "连胜"), (crown_streak, "连冠"), (eighth_streak, "连八"))
+        if count is not None
+    ]
+    if achievements:
+        rows.append("成就：" + " · ".join(achievements))
+    return rows
 
 
 def _query_battle_id(
@@ -3667,6 +3727,7 @@ def build_bot_response(
             f"场次：{games} 场",
             f"场次排名：第 {games_rank} 名",
             f"场均分：{average:.2f}",
+            *_query_performance_lines(totals),
         ]
         if captain_record is not None and captain_record[1] > 0:
             captain_text = f"开车次数：{captain_record[1]} 次"

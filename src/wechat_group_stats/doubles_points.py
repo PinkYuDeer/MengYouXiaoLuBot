@@ -374,6 +374,9 @@ def run(
     leaderboard_result_callback: Callable[
         [online_points.Season, Mapping[str, online_points.PointTotals]], None
     ] | None = None,
+    performance_result_callback: Callable[
+        [online_points.Season, Mapping[str, online_points.SeasonPerformance]], None
+    ] | None = None,
 ) -> dict[str, Any]:
     today = datetime.now(online_points.TIMEZONE).date()
     target_day = (
@@ -561,6 +564,8 @@ def run(
                 game_time=lambda header: _game_column_datetime(header, season),
             )
             online_points._log_incomplete_performance(season, performance)
+            if performance_result_callback is not None:
+                performance_result_callback(season, performance)
             if leaderboard_result_callback is not None:
                 leaderboard_result_callback(season, totals)
             name = f"{season.name}排行榜"

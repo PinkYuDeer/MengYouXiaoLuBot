@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import asdict
 from datetime import date, datetime
 from pathlib import Path
 from unittest import mock
@@ -689,6 +690,177 @@ class BotResponseTests(unittest.TestCase):
         self.assertNotIn("登记", games_response)
         self.assertNotIn("奖惩", games_response)
         self.assertIn("数据截至", games_response)
+
+    def test_summary_adds_three_performance_lines_after_average(self) -> None:
+        player = leaderboard_row(120, 22)
+        player["average_points"] = 60
+        player["average_games"] = 12
+        player["performance"] = asdict(online_points.SeasonPerformance(
+            games=12, ranked_games=12, wins=8, championships=3,
+            longest_win_streak=7, longest_championship_streak=3,
+            longest_eighth_streak=3,
+        ))
+
+        response = self.build(self.event("bot_summary"), self.state(player))
+
+        self.assertIn("场次：22 场", response)
+        self.assertIn(
+            "场均分：5.00\n胜率：66.7%\n夺冠率：25.0%\n成就：7连胜 · 3连冠 · 3连八",
+            response,
+        )
+        self.assertNotIn("夺冠：", response)
+        self.assertEqual(response.count("成就："), 1)
+
+    def test_summary_achievement_thresholds_and_partial_achievement_line(self) -> None:
+        cases = (
+            ((6, 2, 2), None),
+            ((7, 2, 2), "成就：7连胜"),
+            ((6, 3, 2), "成就：3连冠"),
+            ((6, 2, 3), "成就：3连八"),
+            ((9, 4, 2), "成就：9连胜 · 4连冠"),
+        )
+        for streaks, expected in cases:
+            with self.subTest(streaks=streaks):
+                player = leaderboard_row(80, 20)
+                player["performance"] = asdict(online_points.SeasonPerformance(
+                    games=20, ranked_games=20, wins=12, championships=4,
+                    longest_win_streak=streaks[0],
+                    longest_championship_streak=streaks[1],
+                    longest_eighth_streak=streaks[2],
+                ))
+                response = self.build(self.event("bot_summary"), self.state(player))
+                achievements = [
+                    line for line in response.splitlines() if line.startswith("成就：")
+                ]
+                self.assertEqual(achievements, [] if expected is None else [expected])
+                self.assertIn("胜率：60.0%\n夺冠率：20.0%", response)
+
+    def test_summary_real_zero_rates_are_not_unknown(self) -> None:
+        player = leaderboard_row(5, 5)
+        player["performance"] = asdict(online_points.SeasonPerformance(
+            games=5, ranked_games=5,
+        ))
+
+        response = self.build(self.event("bot_summary"), self.state(player))
+
+        self.assertIn("胜率：0.0%\n夺冠率：0.0%", response)
+        self.assertNotIn("暂无数据", response)
+        self.assertNotIn("成就：", response)
+
+    def test_summary_empty_and_incomplete_placements_show_unknown_rates(self) -> None:
+        for performance in (
+            online_points.SeasonPerformance(),
+            online_points.SeasonPerformance(
+                games=12, ranked_games=9, wins=8, championships=3, complete=False,
+            ),
+        ):
+            with self.subTest(performance=performance):
+                player = leaderboard_row(60, 12)
+                player["performance"] = asdict(performance)
+                response = self.build(self.event("bot_summary"), self.state(player))
+                self.assertIn("积分：60 分", response)
+                self.assertIn("胜率：暂无数据\n夺冠率：暂无数据", response)
+                self.assertNotIn("成就：", response)
+
+    def test_summary_incomplete_rates_keep_verified_achievements(self) -> None:
+        player = leaderboard_row(60, 12)
+        # Fixed historical games can lack personal score/average counters.
+        player["average_games"] = 9
+        player["performance"] = asdict(online_points.SeasonPerformance(
+            games=12, ranked_games=9, wins=8, championships=3,
+            longest_win_streak=7, longest_championship_streak=3, complete=False,
+        ))
+
+        response = self.build(self.event("bot_summary"), self.state(player))
+
+        self.assertIn(
+            "胜率：暂无数据\n夺冠率：暂无数据\n成就：7连胜 · 3连冠",
+            response,
+        )
+
+    def test_summary_legacy_snapshot_does_not_guess_placement_rates(self) -> None:
+        response = self.build(
+            self.event("bot_summary"), self.state(leaderboard_row(80, 20)),
+        )
+
+        self.assertIn("积分：80 分", response)
+        self.assertIn("胜率：暂无数据\n夺冠率：暂无数据", response)
+        self.assertNotIn("成就：", response)
+
+    def test_summary_malformed_performance_keeps_existing_score_query(self) -> None:
+        valid = asdict(online_points.SeasonPerformance(
+            games=12, ranked_games=12, wins=8, championships=3,
+        ))
+        cases = (
+            None,
+            "broken",
+            [],
+            {},
+            {**valid, "games": "12"},
+            {**valid, "games": -1},
+            {**valid, "wins": True},
+            {**valid, "wins": 8.0},
+            {**valid, "wins": 13},
+            {**valid, "championships": -1},
+            {**valid, "championships": 9},
+            {**valid, "ranked_games": 11},
+            {**valid, "longest_win_streak": 13},
+            {**valid, "games": 13, "ranked_games": 13},
+            {**valid, "complete": "false"},
+        )
+        for performance in cases:
+            with self.subTest(performance=performance):
+                player = leaderboard_row(60, 12)
+                player["performance"] = performance
+                state = self.state(player)
+                response = self.build(self.event("bot_summary"), state)
+                self.assertIn("积分：60 分", response)
+                self.assertIn("场次：12 场", response)
+                self.assertIn("胜率：暂无数据\n夺冠率：暂无数据", response)
+                self.assertNotIn("成就：", response)
+                points_response = self.build(self.event("bot_points"), state)
+                self.assertIn("已有积分：60 分", points_response)
+
+    def test_doubles_summary_uses_own_performance_snapshot(self) -> None:
+        single = leaderboard_row(120, 12)
+        single["performance"] = asdict(online_points.SeasonPerformance(
+            games=12, ranked_games=12, wins=9, championships=3,
+            longest_win_streak=7,
+        ))
+        doubles = leaderboard_row(42, 7)
+        doubles["average_games"] = 4
+        doubles["performance"] = asdict(online_points.SeasonPerformance(
+            games=4, ranked_games=4, wins=2, championships=1,
+        ))
+        state = self.state(single)
+        state["leaderboard_snapshots"]["doubles:S3"] = {"玩家#1234": doubles}
+
+        with mock.patch.object(realtime, "_room_mode", return_value="doubles"):
+            response = self.build(self.event("bot_summary"), state)
+
+        self.assertIn("积分：42 分", response)
+        self.assertIn("场次：7 场", response)
+        self.assertIn("胜率：50.0%\n夺冠率：25.0%", response)
+        self.assertNotIn("胜率：75.0%", response)
+        self.assertNotIn("成就：", response)
+
+    def test_simple_queries_and_praise_omit_performance_lines(self) -> None:
+        player = leaderboard_row(120, 12)
+        player["performance"] = asdict(online_points.SeasonPerformance(
+            games=12, ranked_games=12, wins=9, championships=3,
+            longest_win_streak=7, longest_championship_streak=3,
+            longest_eighth_streak=3,
+        ))
+        state = self.state(player)
+        for kind in ("bot_points", "bot_games", "bot_captain", "bot_praise"):
+            with self.subTest(kind=kind):
+                response = self.build(
+                    self.event(kind), state,
+                    captain_snapshot=({"玩家#1234": 3}, EVENT_TIME),
+                )
+                self.assertNotIn("胜率：", response)
+                self.assertNotIn("夺冠率：", response)
+                self.assertNotIn("成就：", response)
 
     def test_explicit_battletag_queries_that_player(self) -> None:
         state = self.state(leaderboard_row(10, 2))

@@ -287,11 +287,19 @@ class RealtimeEventTests(unittest.TestCase):
         class SeasonStub:
             name = "S3"
 
-        def publish_points(args, *, day_result_callback, leaderboard_result_callback):
+        def publish_points(args, *, day_result_callback, leaderboard_result_callback, performance_result_callback):
             self.assertTrue(args.local_authoritative)
             self.assertFalse(hasattr(args, "skip_reconcile"))
             day_result_callback(date(2026, 9, 9), [])
-            leaderboard_result_callback(SeasonStub(), {})
+            leaderboard_result_callback(SeasonStub(), {
+                "玩家#1234": realtime.online_points.PointTotals(24, 15, 24, 5),
+            })
+            performance_result_callback(SeasonStub(), {
+                "玩家#1234": realtime.online_points.SeasonPerformance(
+                    games=5, ranked_games=5, wins=3, championships=1,
+                    longest_win_streak=2, longest_championship_streak=1,
+                ),
+            })
             return {"season": "S3"}
 
         def publish_captains(_args, *, precomputed_day_results, reconcile):
@@ -312,7 +320,7 @@ class RealtimeEventTests(unittest.TestCase):
             "wechat_group_stats.realtime.write_day_snapshot",
             return_value=(Path("snapshot.json"), {"input_digest": "test"}),
         ):
-            result, captains, _, _, _, _ = publish_day(
+            result, captains, _, boards, _, _ = publish_day(
                 "2026-09-09",
                 trust=True,
                 online_config=Path("online.json"),
@@ -322,6 +330,12 @@ class RealtimeEventTests(unittest.TestCase):
             )
         self.assertEqual(result, {"season": "S3"})
         self.assertEqual(captains, {"ok": True})
+        player = boards["S3"]["玩家#1234"]
+        self.assertEqual(player["games"], 15)
+        self.assertEqual(player["performance"]["games"], 5)
+        self.assertEqual(realtime._query_performance_lines(player), [
+            "胜率：60.0%", "夺冠率：20.0%",
+        ])
 
     def test_realtime_doubles_publish_rebuilds_shared_captain_board(self) -> None:
         class SeasonStub:
@@ -329,9 +343,17 @@ class RealtimeEventTests(unittest.TestCase):
 
         captured = [{"room_username": "doubles@chatroom", "car_table": []}]
 
-        def publish_doubles(_args, *, day_result_callback, leaderboard_result_callback):
+        def publish_doubles(_args, *, day_result_callback, leaderboard_result_callback, performance_result_callback):
             day_result_callback(date(2026, 9, 9), captured)
-            leaderboard_result_callback(SeasonStub(), {})
+            leaderboard_result_callback(SeasonStub(), {
+                "玩家#1234": realtime.online_points.PointTotals(24, 4, 24, 4),
+            })
+            performance_result_callback(SeasonStub(), {
+                "玩家#1234": realtime.online_points.SeasonPerformance(
+                    games=4, ranked_games=4, wins=3, championships=2,
+                    longest_win_streak=3, longest_championship_streak=2,
+                ),
+            })
             return {"season": "S3"}
 
         def publish_captains(args, *, precomputed_day_results, reconcile):
@@ -359,7 +381,7 @@ class RealtimeEventTests(unittest.TestCase):
             "wechat_group_stats.realtime.write_day_snapshot",
             return_value=(Path("snapshot.json"), {"input_digest": "test"}),
         ):
-            result, captains, results, _, _, _ = publish_day(
+            result, captains, results, boards, _, _ = publish_day(
                 "2026-09-09",
                 trust=True,
                 online_config=Path("online.json"),
@@ -372,6 +394,11 @@ class RealtimeEventTests(unittest.TestCase):
         self.assertEqual(result["profiles"]["doubles"]["season"], "S3")
         self.assertEqual(captains, {"ok": "doubles"})
         self.assertEqual(results, captured)
+        self.assertNotIn("S3", boards)
+        player = boards["doubles:S3"]["玩家#1234"]
+        self.assertEqual(realtime._query_performance_lines(player), [
+            "胜率：75.0%", "夺冠率：50.0%",
+        ])
 
     def test_publish_phase_falls_back_to_offline_build_after_daily_quota(self) -> None:
         reset_at = int(datetime(
