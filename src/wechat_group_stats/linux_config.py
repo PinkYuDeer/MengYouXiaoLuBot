@@ -126,6 +126,13 @@ def load_settings(path: Path = DEFAULT_CONFIG) -> dict[str, Any]:
         raise ValueError("Invalid login_email.recipient")
     if mail["enabled"] and not recipient:
         raise ValueError("login_email.recipient is required")
+    approval_senders = mail.get("approval_senders", [])
+    if not isinstance(approval_senders, list) or any(
+        not isinstance(sender, str)
+        or not re.fullmatch(r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+", sender)
+        for sender in approval_senders
+    ):
+        raise ValueError("login_email.approval_senders must be an array of email addresses")
     return settings
 
 

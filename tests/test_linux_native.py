@@ -20,6 +20,25 @@ from wechat_group_stats.notifications import notify_anomalies, resolve_recipient
 
 
 class NativeConfigurationTests(unittest.TestCase):
+    def test_login_approval_list_is_validated_and_old_config_stays_supported(self):
+        from wechat_group_stats.linux_config import DEFAULT_CONFIG
+        source = DEFAULT_CONFIG.read_text(encoding='utf-8')
+        sender_line = 'approval_senders = ["356929932@qq.com", "song383772265@qq.com"]'
+        settings = load_settings()
+        self.assertEqual(settings['login_email']['recipient'], '356929932@qq.com')
+        self.assertEqual(settings['login_email']['approval_senders'], [
+            '356929932@qq.com', 'song383772265@qq.com',
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.toml'
+            path.write_text(source.replace(sender_line, ''), encoding='utf-8')
+            self.assertNotIn('approval_senders', load_settings(path)['login_email'])
+            for value in ('"anyone@example.com"', '["bad address"]', '[true]', '[1]', '[""]'):
+                with self.subTest(value=value):
+                    path.write_text(source.replace(sender_line, 'approval_senders = ' + value), encoding='utf-8')
+                    with self.assertRaisesRegex(ValueError, 'approval_senders'):
+                        load_settings(path)
+
     def test_collector_includes_announcement_only_room_without_scoring_alias(self):
         targets = collector_target_room_usernames(
             ["49288330907@chatroom", "48872334474@chatroom"],

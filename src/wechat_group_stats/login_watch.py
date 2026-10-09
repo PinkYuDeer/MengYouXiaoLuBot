@@ -11,6 +11,7 @@ import ssl
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from email import policy
 from email.header import decode_header, make_header
 from email.message import EmailMessage
@@ -158,8 +159,10 @@ def _first_plain_text_line(message: Any) -> str:
     return ""
 
 
-def _is_login_approval(message: Any, sender: str) -> bool:
-    if parseaddr(str(message.get("From") or ""))[1].casefold() != sender.casefold():
+def _is_login_approval(message: Any, sender: str | Sequence[str]) -> bool:
+    senders = (sender,) if isinstance(sender, str) else sender
+    allowed = {value.casefold() for value in senders}
+    if parseaddr(str(message.get("From") or ""))[1].casefold() not in allowed:
         return False
     # Only an exact subject or the first nonempty plain-text line authorizes a
     # login. Quoted copies of the alert therefore cannot approve themselves.
@@ -167,7 +170,7 @@ def _is_login_approval(message: Any, sender: str) -> bool:
 
 
 def approved_login_uid(
-    credentials: dict[str, Any], sender: str, after_uid: int,
+    credentials: dict[str, Any], sender: str | Sequence[str], after_uid: int,
 ) -> int | None:
     """Return the newest explicit approval newer than one incident's UID floor."""
     client = _imap_client(credentials)
@@ -175,7 +178,10 @@ def approved_login_uid(
         status, rows = client.uid("search", None, f"UID {max(1, after_uid + 1)}:*")
         if status != "OK":
             raise RuntimeError("IMAP approval search failed")
-        values = [int(value) for row in rows for value in row.split()][-100:]
+        # An IMAP range beyond the last UID may still include that last UID.
+        # Enforce the incident boundary locally, too, to avoid replaying mail.
+        values = sorted({int(value) for row in rows for value in row.split()
+                         if int(value) > after_uid})[-100:]
         for uid in reversed(values):
             status, payload = client.uid("fetch", str(uid), "(RFC822)")
             if status != "OK":
@@ -323,7 +329,7 @@ def check_once(root: Path, settings: dict[str, Any], *, now: float | None = None
                probe: Callable[..., dict[str, str]] = probe_subprocess,
                sender: Callable[..., None] = send_mail,
                uid_watermark: Callable[[dict[str, Any]], int] = mailbox_uid_watermark,
-               approval_reader: Callable[[dict[str, Any], str, int], int | None] = approved_login_uid,
+               approval_reader: Callable[[dict[str, Any], str | Sequence[str], int], int | None] = approved_login_uid,
                window_cleaner: Callable[[Path], int] = clear_other_wechat_windows) -> str:
     mail = settings["login_email"]
     if not mail["enabled"]:
@@ -393,9 +399,17 @@ def check_once(root: Path, settings: dict[str, Any], *, now: float | None = None
     ):
         return "cooldown"
     if not approved_pending:
+        configured_senders = mail.get("approval_senders") or []
+        unique_senders: dict[str, str] = {}
+        for allowed_sender in [mail["recipient"], *configured_senders]:
+            unique_senders.setdefault(allowed_sender.casefold(), allowed_sender)
+        approval_senders = (
+            tuple(unique_senders.values())
+            if configured_senders else mail["recipient"]
+        )
         approved_uid = approval_reader(
             credentials,
-            mail["recipient"],
+            approval_senders,
             int(state.get("approval_uid_floor") or 0),
         )
         if approved_uid is None:

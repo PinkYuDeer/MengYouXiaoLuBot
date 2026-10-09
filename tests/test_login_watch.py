@@ -10,6 +10,7 @@ from unittest.mock import ANY, Mock, patch
 from wechat_group_stats.linux_config import load_settings
 from wechat_group_stats.login_watch import (
     _is_login_approval,
+    approved_login_uid,
     check_once,
     clear_other_wechat_windows,
     mail_credentials,
@@ -36,6 +37,9 @@ class LoginWatchTests(unittest.TestCase):
         self.secret.chmod(0o600)
         self.settings = copy.deepcopy(load_settings())
         self.settings["login_email"]["enabled"] = True
+        self.settings["login_email"]["approval_senders"] = [
+            "356929932@qq.com", "song383772265@qq.com",
+        ]
         self.sender = Mock()
         self.uid_watermark = Mock(return_value=50)
         self.approval_reader = Mock(return_value=None)
@@ -77,7 +81,29 @@ class LoginWatchTests(unittest.TestCase):
         self.assertEqual(self.sender.call_count, 2)
         self.assertEqual(self.sender.call_args.args[2:], ("login_qr", qr))
         self.window_cleaner.assert_called_once_with(self.root)
-        self.approval_reader.assert_called_with(ANY, "356929932@qq.com", 50)
+        self.approval_reader.assert_called_with(
+            ANY, ("356929932@qq.com", "song383772265@qq.com"), 50,
+        )
+        self.assertEqual(self.sender.call_args.args[1], "356929932@qq.com")
+
+    def test_legacy_config_only_accepts_recipient_for_approval(self):
+        self.settings["login_email"].pop("approval_senders")
+        self.check("login_required", 100)
+        self.check("login_required", 160)
+        self.assertEqual(self.check("login_required", 220), "awaiting_approval")
+        self.approval_reader.assert_called_once_with(ANY, "356929932@qq.com", 50)
+
+    def test_approval_senders_include_recipient_and_deduplicate_addresses(self):
+        self.settings["login_email"]["approval_senders"] = [
+            "song383772265@qq.com", "SONG383772265@QQ.COM",
+        ]
+        self.check("login_required", 100)
+        self.check("login_required", 160)
+        self.check("login_required", 220)
+        self.approval_reader.assert_called_once_with(
+            ANY, ("356929932@qq.com", "song383772265@qq.com"), 50,
+        )
+        self.assertEqual(self.sender.call_args.args[1], "356929932@qq.com")
 
     def test_unknown_requires_new_consecutive_offline_checks(self):
         self.check("login_required", 100)
@@ -156,6 +182,91 @@ class LoginWatchTests(unittest.TestCase):
         self.assertFalse(_is_login_approval(message, "356929932@qq.com"))
         message.replace_header("Subject", "可以登录")
         self.assertTrue(_is_login_approval(message, "356929932@qq.com"))
+
+    def test_both_allowed_senders_can_approve_without_accepting_near_matches(self):
+        allowed = ("356929932@qq.com", "song383772265@qq.com")
+        message = EmailMessage()
+        message["From"] = "值班 <356929932@qq.com>"
+        message["Subject"] = "Re: 微信积分机器人已掉线"
+        message.set_content("\n\n可以登录\n现在扫码。")
+        for address in ("356929932@qq.com", "SONG383772265@QQ.COM"):
+            with self.subTest(address=address):
+                message.replace_header("From", f"值班 <{address}>")
+                self.assertTrue(_is_login_approval(message, allowed))
+        for address in (
+            "unknown@qq.com", "356929932@qq.com.evil.com",
+            "song383772265+other@qq.com", "song38377226@qq.com",
+        ):
+            with self.subTest(address=address):
+                message.replace_header("From", f"值班 <{address}>")
+                self.assertFalse(_is_login_approval(message, allowed))
+        message.replace_header("From", '"song383772265@qq.com" <unknown@qq.com>')
+        self.assertFalse(_is_login_approval(message, allowed))
+
+    def test_allowed_robot_sender_cannot_authorize_with_quoted_alert(self):
+        message = EmailMessage()
+        message["From"] = "song383772265@qq.com"
+        message["Subject"] = "Re: 微信积分机器人已掉线，等待登录许可"
+        for text in ("> 可以登录", "好的\n\n> 可以登录", "请回复：可以登录"):
+            with self.subTest(text=text):
+                message.set_content(text)
+                self.assertFalse(_is_login_approval(
+                    message, ("356929932@qq.com", "song383772265@qq.com"),
+                ))
+        message.set_content("可以登录了")
+        self.assertFalse(_is_login_approval(message, "song383772265@qq.com"))
+
+    def test_old_imap_uid_range_results_are_not_fetched_or_reused(self):
+        client = Mock()
+        client.uid.return_value = ("OK", [b"49 50"])
+        with patch("wechat_group_stats.login_watch._imap_client", return_value=client):
+            self.assertIsNone(approved_login_uid(
+                {}, ("356929932@qq.com", "song383772265@qq.com"), 50,
+            ))
+        client.uid.assert_called_once_with("search", None, "UID 51:*")
+        client.logout.assert_called_once()
+
+    def test_latest_new_approval_uid_accepts_either_allowed_sender(self):
+        for address in ("356929932@qq.com", "song383772265@qq.com"):
+            with self.subTest(address=address):
+                message = EmailMessage()
+                message["From"] = address
+                message["Subject"] = "可以登录"
+                message.set_content("现在扫码")
+                client = Mock()
+                client.uid.side_effect = [
+                    ("OK", [b"49 50 51 52"]),
+                    ("OK", [(b"52 (RFC822)", message.as_bytes())]),
+                ]
+                with patch("wechat_group_stats.login_watch._imap_client", return_value=client):
+                    self.assertEqual(approved_login_uid(
+                        {}, ("356929932@qq.com", "song383772265@qq.com"), 50,
+                    ), 52)
+                client.uid.assert_any_call("fetch", "52", "(RFC822)")
+                self.assertEqual(client.uid.call_count, 2)
+                client.logout.assert_called_once()
+
+    def test_reader_skips_newer_nonapproval_and_accepts_fresh_recipient_reply(self):
+        reply = EmailMessage()
+        reply["From"] = "356929932@qq.com"
+        reply["Subject"] = "Re: 微信积分机器人已掉线"
+        reply.set_content("可以登录")
+        quoted = EmailMessage()
+        quoted["From"] = "song383772265@qq.com"
+        quoted["Subject"] = "Re: 微信积分机器人已掉线"
+        quoted.set_content("好的\n\n> 可以登录")
+        client = Mock()
+        client.uid.side_effect = [
+            ("OK", [b"50 51 52"]),
+            ("OK", [(b"52 (RFC822)", quoted.as_bytes())]),
+            ("OK", [(b"51 (RFC822)", reply.as_bytes())]),
+        ]
+        with patch("wechat_group_stats.login_watch._imap_client", return_value=client):
+            self.assertEqual(approved_login_uid({}, "356929932@qq.com", 50), 51)
+        self.assertEqual(
+            [(call.args[0], call.args[1]) for call in client.uid.call_args_list],
+            [("search", None), ("fetch", "52"), ("fetch", "51")],
+        )
 
     def test_window_cleanup_only_closes_non_login_wechat_windows(self):
         listing = (
