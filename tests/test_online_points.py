@@ -160,6 +160,36 @@ class KdocsUploadRetryTest(unittest.TestCase):
         self.assertFalse(_is_transient_kdocs_error(error))
         self.assertTrue(_is_transient_kdocs_error(KdocsError("context deadline exceeded")))
 
+    def test_last_upload_timeout_verifies_remote_before_reporting_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "points.xlsx"
+            source.write_bytes(b"last-upload-accepted")
+            digest = hashlib.sha1(source.read_bytes()).hexdigest()
+            client = KdocsClient.__new__(KdocsClient)
+            calls = []
+            client.call = lambda _service, action, _payload: calls.append(action) or (_ for _ in ()).throw(
+                KdocsError("upload-replace-file: context deadline exceeded")
+            )
+            hashes = iter(["old", "old", digest])
+            client.file_info = lambda _url: {"hash": {"sum": next(hashes)}}
+            with patch("wechat_group_stats.online_points.time_module.sleep") as sleep:
+                self.assertEqual(client.replace({"id": "file", "link_url": "https://kdocs.test/file"}, source), digest)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_last_upload_timeout_still_fails_when_cloud_hash_does_not_match(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "points.xlsx"
+            source.write_bytes(b"not-uploaded")
+            client = KdocsClient.__new__(KdocsClient)
+            client.call = lambda *_args: (_ for _ in ()).throw(KdocsError("context deadline exceeded"))
+            checks = []
+            client.file_info = lambda url: checks.append(url) or {"hash": {"sum": "old"}}
+            with patch("wechat_group_stats.online_points.time_module.sleep"):
+                with self.assertRaises(KdocsError):
+                    client.replace({"id": "file", "link_url": "https://kdocs.test/file"}, source)
+        self.assertEqual(len(checks), 3)
+
     def test_cloud_daily_matrices_exclude_target_and_keep_typed_values(self) -> None:
         seasons = (
             Season("S3", date(2026, 8, 3), date(2026, 9, 15), date(2026, 8, 31), ()),

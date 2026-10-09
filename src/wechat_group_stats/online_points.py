@@ -62,7 +62,8 @@ TIMEZONE = ZoneInfo("Asia/Shanghai")
 ONLINE_WORKBOOK_SCHEMA_VERSION = 15
 LEADERBOARD_HEADERS = [
     "排名", "战网ID", "总分", "分数排名", "参与局数", "局数排名",
-    "场均分(10场以上）", "胜率", "夺冠", "夺冠率", "成就",
+    "场均分(10场以上）", "胜率", "夺冠", "夺冠率",
+    "成就-连胜", "成就-连冠", "成就-连八",
 ]
 OVERLAY_COMMENT_MARKER = "weekend_overlay"
 OVERLAY_COMMENT_TEXT = "weekend_overlay: 个人积分（叠加后积分），场均分按个人积分计算"
@@ -177,19 +178,17 @@ class SeasonPerformance:
     championships: int = 0
     longest_win_streak: int = 0
     longest_championship_streak: int = 0
+    longest_eighth_streak: int = 0
     complete: bool = True
 
     def leaderboard_values(self) -> list[Any]:
-        achievements = []
-        if self.longest_win_streak > 6:
-            achievements.append(f"{self.longest_win_streak}连胜")
-        if self.longest_championship_streak > 2:
-            achievements.append(f"{self.longest_championship_streak}连冠")
         return [
             self.wins / self.games if self.complete and self.games else None,
             self.championships if self.complete else None,
             self.championships / self.games if self.complete and self.games else None,
-            "、".join(achievements) or None,
+            f"{self.longest_win_streak}连胜" if self.longest_win_streak > 6 else None,
+            f"{self.longest_championship_streak}连冠" if self.longest_championship_streak > 2 else None,
+            f"{self.longest_eighth_streak}连八" if self.longest_eighth_streak >= 3 else None,
         ]
 
 
@@ -1802,9 +1801,10 @@ def _detail_sheets_performance(
     for battle_id, expected in totals.items():
         ordered = sorted(events.get(battle_id, ()), key=lambda item: item[0])
         ranked = wins = championships = streak = crown_streak = best = best_crown = 0
+        eighth_streak = best_eighth = 0
         for _, personal in ordered:
             if personal is None:
-                streak = crown_streak = 0
+                streak = crown_streak = eighth_streak = 0
                 continue
             ranked += 1
             won = personal >= (6 if doubles else 5)
@@ -1813,7 +1813,9 @@ def _detail_sheets_performance(
             championships += int(crowned)
             streak = streak + 1 if won else 0
             crown_streak = crown_streak + 1 if crowned else 0
+            eighth_streak = eighth_streak + 1 if personal == (2 if doubles else 1) else 0
             best, best_crown = max(best, streak), max(best_crown, crown_streak)
+            best_eighth = max(best_eighth, eighth_streak)
         result[battle_id] = SeasonPerformance(
             games=expected.games,
             ranked_games=ranked,
@@ -1821,6 +1823,7 @@ def _detail_sheets_performance(
             championships=championships,
             longest_win_streak=best,
             longest_championship_streak=best_crown,
+            longest_eighth_streak=best_eighth,
             complete=ranked == len(ordered) == expected.games,
         )
     return result
@@ -2006,7 +2009,7 @@ def _replace_sheet(
         widths = [8, 20, 12, 12, 12, 12, 18]
         for header in headers[7:]:
             fills.append(GAMES_FILL if header == "夺冠" else "E2EFDA")
-            widths.append(26 if header == "成就" else 12)
+            widths.append(14 if header.startswith("成就-") else 12)
         for column, (fill, width) in enumerate(zip(fills, widths, strict=True), start=1):
             sheet.column_dimensions[get_column_letter(column)].width = width
             for row in range(2, sheet.max_row + 1):
@@ -2351,9 +2354,7 @@ class KdocsClient:
                 self.call("drive", "upload-replace-file", request)
                 break
             except KdocsError as error:
-                if not _is_transient_kdocs_error(error) or attempt >= len(
-                    KDOCS_REPLACE_RETRY_DELAYS
-                ):
+                if not _is_transient_kdocs_error(error):
                     raise
                 # The gateway can time out after accepting the upload.  Read
                 # the remote hash before retrying so a completed request is
@@ -2370,6 +2371,10 @@ class KdocsClient:
                         )
                         if remote_digest and remote_digest == digest:
                             return digest
+                # Even the last upload attempt can have succeeded upstream
+                # before its response timed out. Verify it before exhaustion.
+                if attempt >= len(KDOCS_REPLACE_RETRY_DELAYS):
+                    raise
                 time_module.sleep(KDOCS_REPLACE_RETRY_DELAYS[attempt])
         verified = self.file_info(str(info.get("link_url") or ""))
         cloud_digest = str((verified.get("hash") or {}).get("sum") or "")
