@@ -2102,7 +2102,10 @@ def initialize_document(path: Path = DEFAULT_ONLINE_CONFIG) -> tuple[str, Path, 
     payload = official_output.read_bytes()
     local_digest = hashlib.sha1(payload).hexdigest()
     remote_digest = str((official_info.get("hash") or {}).get("sum") or "").casefold()
-    if len(remote_digest) == 40 and remote_digest != local_digest:
+    if (len(remote_digest) == 40 and remote_digest != local_digest
+            and not online_points._cloud_baseline_is_current(
+                official_output, official_url, remote_digest,
+            )):
         raise RuntimeError("正式积分本地缓存与云端版本不一致；先完成一次正式发布再建立实时快照")
     realtime_output.parent.mkdir(parents=True, exist_ok=True)
     temporary = realtime_output.with_name(f".{realtime_output.name}.snapshot")
@@ -2112,9 +2115,18 @@ def initialize_document(path: Path = DEFAULT_ONLINE_CONFIG) -> tuple[str, Path, 
     finally:
         temporary.unlink(missing_ok=True)
     name = _realtime_name(str(official_info.get("name") or official_output.name))
-    created = client.upload_new(realtime_output, name=name)
+    seasons = online_points.load_seasons(online_points.DEFAULT_SEASONS)
+    baseline = online_points._read_legacy_state(online_points._legacy_state_path(official_output))
+    cloud_path = online_points._cloud_publication_path(
+        realtime_output, seasons, legacy_groups=baseline.get("legacy_groups"),
+    )
+    created = client.upload_new(cloud_path, name=name)
     realtime_url = str(created["link_url"])
     save_realtime_target(path, realtime_url, name)
+    online_points._record_cloud_baseline(
+        realtime_output, realtime_url, hashlib.sha1(cloud_path.read_bytes()).hexdigest(),
+        published_path=cloud_path,
+    )
     return realtime_url, realtime_output, True
 
 

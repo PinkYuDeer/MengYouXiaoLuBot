@@ -25,6 +25,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell.cell import MergedCell
 from openpyxl.comments import Comment
 from openpyxl.formatting.rule import ColorScaleRule
 from openpyxl.styles import Alignment, Border, Color, Font, PatternFill, Side
@@ -43,6 +44,7 @@ from .points import (
     write_aliases,
 )
 from .rooms import RoomRow, load_room_table
+from .cloud_workbook import prepare_cloud_workbook
 from .recall_sync import reconcile_log_line, request_recall_reconcile
 from .stats_cli import connect
 from .workbook_cli import _replace_when_output_is_available, combine_results
@@ -59,16 +61,23 @@ DEFAULT_HISTORICAL_BASELINE = ROOT / "data" / "赛季历史积分基线.csv"
 DEFAULT_LEGACY_WORKBOOK = ROOT / "data" / "炉石萌友小酒馆【内战积分表】.xlsx"
 DEFAULT_ONLINE_CONFIG = ROOT / "config" / "在线积分表.json"
 TIMEZONE = ZoneInfo("Asia/Shanghai")
-ONLINE_WORKBOOK_SCHEMA_VERSION = 16
+ONLINE_WORKBOOK_SCHEMA_VERSION = 17
 LEADERBOARD_HEADERS = [
-    "排名", "战网ID", "总分", "分数排名", "参与局数", "局数排名",
+    "排名", "战网ID", "总分", "分数排名", "局数", "局数排名",
     "场均分(10场以上）", "胜率", "夺冠", "夺冠率",
-    "成就-连胜", "成就-连冠", "成就-连八",
+    "连胜", "连冠", "连八",
 ]
 ACHIEVEMENT_NUMBER_FORMATS = {
-    "成就-连胜": "0",
-    "成就-连冠": "0",
-    "成就-连八": "0",
+    "连胜": "0",
+    "连冠": "0",
+    "连八": "0",
+}
+EMPTY_DATA_FILL = PatternFill("solid", fgColor="E7E6E6")
+LEADERBOARD_COLUMN_WIDTHS = {
+    "排名": 7, "战网ID": 20, "总分": 10, "分数排名": 10,
+    "局数": 8, "参与局数": 8, "局数排名": 10,
+    "胜率": 9, "夺冠": 8, "夺冠率": 9,
+    "连胜": 8, "连冠": 8, "连八": 8,
 }
 OVERLAY_COMMENT_MARKER = "weekend_overlay"
 OVERLAY_COMMENT_TEXT = "weekend_overlay: 个人积分（叠加后积分），场均分按个人积分计算"
@@ -1244,7 +1253,7 @@ def _cloud_baseline_is_current(
     *,
     state: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Whether a local file is a known-good copy of the current cloud target.
+    """Whether complete local data and its verified cloud view are current.
 
     Normal Linux publishing first writes locally and then replaces the Kdocs
     file.  Once that replacement is confirmed, the persistent output and its
@@ -1273,12 +1282,14 @@ def _record_cloud_baseline(
     output_path: Path,
     url: str,
     remote_digest: Any,
+    *,
+    published_path: Path | None = None,
 ) -> None:
-    """Record a verified local/cloud workbook pair for future fast starts."""
+    """Record full local data alongside its verified compact cloud view."""
     digest = _cloud_digest(remote_digest)
     if not digest or not output_path.is_file():
         return
-    local_digest = hashlib.sha1(output_path.read_bytes()).hexdigest()
+    local_digest = hashlib.sha1((published_path or output_path).read_bytes()).hexdigest()
     if local_digest.casefold() != digest:
         raise RuntimeError("云端文件哈希与本地文件不一致，不能缓存在线基准")
     signature = _legacy_source_signature(output_path)
@@ -1292,6 +1303,24 @@ def _record_cloud_baseline(
         "output_signature": signature,
     }
     _write_persistent_state(path, payload)
+
+
+def _cloud_publication_path(
+    output_path: Path, seasons: Sequence[Season], *,
+    publication_day: date | None = None,
+    legacy_groups: Mapping[str, Sequence[str]] | None = None,
+) -> Path:
+    day = publication_day or datetime.now(TIMEZONE).date()
+    started = [season for season in seasons if season.start <= day]
+    if not started:
+        raise ValueError("没有已开始的赛季，无法生成云端积分表")
+    current = max(started, key=lambda season: season.start)
+    cloud_path = prepare_cloud_workbook(
+        output_path, season_names=[season.name for season in seasons],
+        current_season=current.name, legacy_groups=legacy_groups,
+    )
+    print(f"  云端精简版：保留 {current.name} 明细及历史排行榜；本地完整历史不变。", flush=True)
+    return cloud_path
 
 
 def _legacy_source_signature(path: Path) -> list[int] | None:
@@ -1869,8 +1898,40 @@ def _cell_matrix(sheet: Worksheet) -> list[list[Any]]:
     ]
 
 
-def _desired_matrix(title: str, headers: Sequence[Any], rows: Sequence[Sequence[Any]]) -> list[list[Any]]:
-    return [[title, *([None] * (len(headers) - 1))], list(headers), *[list(row) for row in rows]]
+def _leaderboard_header_rows(headers: Sequence[Any]) -> list[list[Any]]:
+    """Keep the three achievement counts under one compact group heading."""
+    if tuple(headers[-3:]) != tuple(ACHIEVEMENT_NUMBER_FORMATS):
+        return [list(headers)]
+    top = list(headers)
+    for column, header in enumerate(top):
+        match = re.fullmatch(r"(场均分)\s*([（(].*)", str(header), re.DOTALL)
+        if match:
+            top[column] = f"{match.group(1)}\n{match.group(2)}"
+    top[-3:] = ["成就", None, None]
+    return [top, [None] * (len(headers) - 3) + list(headers[-3:])]
+
+
+def _desired_matrix(
+    title: str, headers: Sequence[Any], rows: Sequence[Sequence[Any]],
+    *, leaderboard: bool = False,
+) -> list[list[Any]]:
+    header_rows = _leaderboard_header_rows(headers) if leaderboard else [list(headers)]
+    return [[title, *([None] * (len(headers) - 1))], *header_rows, *[list(row) for row in rows]]
+
+
+def _grouped_leaderboard_headers(sheet: Worksheet) -> bool:
+    return (
+        sheet.max_column >= 3
+        and sheet.cell(2, sheet.max_column - 2).value == "成就"
+        and tuple(sheet.cell(3, column).value for column in range(sheet.max_column - 2, sheet.max_column + 1))
+        == tuple(ACHIEVEMENT_NUMBER_FORMATS)
+    )
+
+
+def _summary_header_value(sheet: Worksheet, column: int, header_row: int = 2) -> Any:
+    if header_row == 2 and _grouped_leaderboard_headers(sheet) and column >= sheet.max_column - 2:
+        return sheet.cell(3, column).value
+    return sheet.cell(header_row, column).value
 
 
 def _matrix_equal(sheet: Worksheet | None, desired: Sequence[Sequence[Any]]) -> bool:
@@ -1926,15 +1987,15 @@ def _summary_scale_kind(value: Any) -> str | None:
         return "total"
     if header in {"积分排名", "分数排名"}:
         return "rank"
-    if header in {"参与局数", "局数", "夺冠", "夺冠率", "成就连冠"}:
+    if header in {"参与局数", "局数", "夺冠", "夺冠率", "连冠"}:
         return "games"
     if header == "局数排名":
         return "games_rank"
     if header.startswith("场均分") or header == "胜率":
         return "average"
-    if header == "成就连胜":
+    if header == "连胜":
         return "win_streak"
-    if header == "成就连八":
+    if header == "连八":
         return "eighth_streak"
     return None
 
@@ -1945,7 +2006,7 @@ def _apply_summary_color_scales(sheet: Worksheet, header_row: int = 2) -> bool:
         return False
     changed = False
     for column in range(1, sheet.max_column + 1):
-        kind = _summary_scale_kind(sheet.cell(header_row, column).value)
+        kind = _summary_scale_kind(_summary_header_value(sheet, column, header_row))
         if kind is None:
             continue
         colours = SUMMARY_COLOR_SCALES[kind]
@@ -1991,21 +2052,61 @@ def _summary_header_fill(kind: str, *, deepest: bool = False) -> PatternFill:
 def _refresh_leaderboard_summary_style(sheet: Worksheet) -> bool:
     """Refresh styles even when the leaderboard values have not changed."""
     changed = False
-    for cell in sheet[2]:
-        kind = _summary_scale_kind(cell.value)
+    grouped = _grouped_leaderboard_headers(sheet)
+    header_end = 3 if grouped else 2
+    data_start = header_end + 1
+    for row in range(2, header_end + 1):
+        height = 16.5 if grouped else 32
+        if sheet.row_dimensions[row].height != height:
+            sheet.row_dimensions[row].height = height
+            changed = True
+    freeze = f"A{data_start}"
+    if sheet.freeze_panes != freeze:
+        sheet.freeze_panes = freeze
+        changed = True
+    filter_range = f"A{header_end}:{get_column_letter(sheet.max_column)}{sheet.max_row}"
+    if sheet.auto_filter.ref != filter_range:
+        sheet.auto_filter.ref = filter_range
+        changed = True
+    header_alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    for column in range(1, sheet.max_column + 1):
+        cells = [sheet.cell(row, column) for row in range(2, header_end + 1)]
+        for cell in cells:
+            if isinstance(cell, MergedCell):
+                continue
+            if cell.alignment != header_alignment:
+                cell.alignment = copy.copy(header_alignment)
+                changed = True
+        header = str(_summary_header_value(sheet, column) or "")
+        width = LEADERBOARD_COLUMN_WIDTHS.get(header, 13 if header.startswith("场均分") else None)
+        dimension = sheet.column_dimensions[get_column_letter(column)]
+        if width is not None and dimension.width != width:
+            dimension.width = width
+            changed = True
+        kind = _summary_scale_kind(header)
         if kind is not None:
             fill = _summary_header_fill(kind, deepest=True)
-            if cell.fill != fill:
-                cell.fill = fill
-                changed = True
-        header = str(cell.value or "")
+            for cell in cells:
+                if isinstance(cell, MergedCell):
+                    continue
+                # The merged achievement heading has one colour; each child
+                # heading retains the colour of its own numerical scale.
+                header_fill = (
+                    _summary_header_fill("win_streak", deepest=True)
+                    if grouped and column >= sheet.max_column - 2 and cell.row == 2
+                    else fill
+                )
+                if cell.fill != header_fill:
+                    cell.fill = copy.copy(header_fill)
+                    changed = True
         number_format = ACHIEVEMENT_NUMBER_FORMATS.get(header)
-        if number_format is None:
-            continue
-        for row in range(3, sheet.max_row + 1):
-            body = sheet.cell(row, cell.column)
-            if body.number_format != number_format:
+        for row in range(data_start, sheet.max_row + 1):
+            body = sheet.cell(row, column)
+            if number_format is not None and body.number_format != number_format:
                 body.number_format = number_format
+                changed = True
+            if body.value in (None, "") and body.fill != EMPTY_DATA_FILL:
+                body.fill = EMPTY_DATA_FILL
                 changed = True
     return _apply_summary_color_scales(sheet) or changed
 
@@ -2039,35 +2140,44 @@ def _replace_sheet(
     columns = len(headers)
     sheet.append([title, *([None] * (columns - 1))])
     sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=columns)
-    sheet.append(list(headers))
+    header_rows = _leaderboard_header_rows(headers) if leaderboard else [list(headers)]
+    header_end = 1 + len(header_rows)
+    data_start = header_end + 1
+    for header_row in header_rows:
+        sheet.append(header_row)
     for row in rows:
         sheet.append(list(row))
+    if len(header_rows) == 2:
+        for column in range(1, columns - 2):
+            sheet.merge_cells(start_row=2, start_column=column, end_row=3, end_column=column)
+        sheet.merge_cells(start_row=2, start_column=columns - 2, end_row=2, end_column=columns)
 
     title_cell = sheet.cell(1, 1)
     title_cell.fill = PatternFill("solid", fgColor=TITLE_FILL)
     title_cell.font = Font(name="微软雅黑", size=18, bold=True, color=TITLE_FONT)
     title_cell.alignment = Alignment(horizontal="center", vertical="center")
-    for cell in sheet[2]:
-        cell.font = Font(name="微软雅黑", size=11, bold=True)
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    for row in range(3, sheet.max_row + 1):
+    for header_row in range(2, header_end + 1):
+        for cell in sheet[header_row]:
+            cell.font = Font(name="微软雅黑", size=11, bold=True)
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    for row in range(data_start, sheet.max_row + 1):
         sheet.cell(row, 2 if leaderboard else 1).font = Font(name="微软雅黑", size=10, bold=True)
 
-    _apply_common_style(sheet, columns, max(2, sheet.max_row))
+    _apply_common_style(sheet, columns, max(header_end, sheet.max_row))
     if leaderboard:
         fills = [TITLE_FILL, USER_FILL, TOTAL_FILL, RANK_FILL, GAMES_FILL, GAMES_FILL, AVERAGE_FILL]
         widths = [8, 20, 12, 12, 12, 12, 18]
         for header in headers[7:]:
             fills.append(
-                GAMES_FILL if header in {"夺冠", "夺冠率", "成就-连冠"}
-                else "FCE4D6" if header == "成就-连八" else "E2EFDA"
+                GAMES_FILL if header in {"夺冠", "夺冠率", "连冠"}
+                else "FCE4D6" if header == "连八" else "E2EFDA"
             )
-            widths.append(14 if header.startswith("成就-") else 12)
+            widths.append(8 if header in ACHIEVEMENT_NUMBER_FORMATS else 12)
         for column, (fill, width) in enumerate(zip(fills, widths, strict=True), start=1):
             sheet.column_dimensions[get_column_letter(column)].width = width
             for row in range(2, sheet.max_row + 1):
                 sheet.cell(row, column).fill = PatternFill("solid", fgColor=fill)
-        for row in range(3, sheet.max_row + 1):
+        for row in range(data_start, sheet.max_row + 1):
             sheet.cell(row, 7).number_format = "0.00"
             for column in range(8, columns + 1):
                 if headers[column - 1] in {"胜率", "夺冠率"}:
@@ -2088,7 +2198,7 @@ def _replace_sheet(
                 sheet.cell(row, column).fill = PatternFill("solid", fgColor=fill)
         for row in range(3, sheet.max_row + 1):
             sheet.cell(row, columns).number_format = "0.00"
-    sheet.auto_filter.ref = f"A2:{get_column_letter(columns)}{sheet.max_row}"
+    sheet.auto_filter.ref = f"A{header_end}:{get_column_letter(columns)}{sheet.max_row}"
     if leaderboard:
         _refresh_leaderboard_summary_style(sheet)
         _hide_leaderboard_total_column(sheet)
@@ -2972,7 +3082,7 @@ def run(
             status = "最终" if season.final else "正在进行"
             title = f"【炉石萌友小酒馆】积分榜{season.name}（{status}）"
             headers = LEADERBOARD_HEADERS
-            desired = _desired_matrix(title, headers, rows)
+            desired = _desired_matrix(title, headers, rows, leaderboard=True)
             existing = workbook[name] if name in workbook.sheetnames else None
             if not _matrix_equal(existing, desired):
                 _replace_sheet(workbook, name, title, headers, rows, leaderboard=True)
@@ -3018,38 +3128,41 @@ def run(
         workbook.close()
         _verify_workbook(output_path, expected_sheets)
 
+    # Local schema metadata describes the verified file, even if the separate
+    # cloud upload times out. Retrying must not re-import the entire source.
+    _write_legacy_state(
+        persistent_state_path, legacy_sha1,
+        legacy_signature=_legacy_source_signature(args.legacy_workbook),
+        legacy_groups=legacy_groups, seasons=seasons,
+    )
+    cloud_path = _cloud_publication_path(
+        output_path, seasons, publication_day=max(today, target_day),
+        legacy_groups=legacy_groups,
+    )
     uploaded = False
-    local_digest = hashlib.sha1(output_path.read_bytes()).hexdigest()
+    local_digest = hashlib.sha1(cloud_path.read_bytes()).hexdigest()
     remote_digest = str(((online_info or {}).get("hash") or {}).get("sum") or "")
     if args.local_only:
         print("[5/5] 已跳过上传。", flush=True)
     elif args.force or not remote_digest or remote_digest.casefold() != local_digest.casefold():
         print("[5/5] 覆盖上传并创建云端新版本...", flush=True)
         assert online_info is not None and client is not None
-        client.replace(online_info, output_path)
+        client.replace(online_info, cloud_path)
         uploaded = True
     else:
         print("[5/5] 内容没有变化，无需上传。", flush=True)
     print(f"完成：{output_path}", flush=True)
-    # We captured the tabs before closing the verified workbook above; avoid
-    # reopening a large xlsx only to return this informational list.
-    _write_legacy_state(
-        persistent_state_path,
-        legacy_sha1,
-        legacy_signature=_legacy_source_signature(args.legacy_workbook),
-        legacy_groups=legacy_groups,
-        seasons=seasons,
-    )
     if not args.local_only:
         # ``replace`` verifies the returned Kdocs hash before this point; when
         # the remote file was already identical, the comparison above proves
         # the same fact.  Persisting this pair lets the next publish avoid
         # downloading every historical daily sheet merely to rediscover it.
-        _record_cloud_baseline(output_path, url, local_digest)
+        _record_cloud_baseline(output_path, url, local_digest, published_path=cloud_path)
     return {
         "date": target_day.isoformat(),
         "season": active_season.name,
         "output": str(output_path),
+        "cloud_output": str(cloud_path),
         "url": url,
         "uploaded": uploaded,
         "changed": changed,

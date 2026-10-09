@@ -238,6 +238,21 @@ class KdocsUploadRetryTest(unittest.TestCase):
             output.write_bytes(b"manual-local-change")
             self.assertFalse(_cloud_baseline_is_current(output, url, digest))
 
+    def test_cloud_baseline_tracks_complete_local_and_separate_verified_projection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "complete.xlsx"
+            projection = Path(directory) / "cloud.xlsx"
+            output.write_bytes(b"full-local-history")
+            projection.write_bytes(b"current-details-and-historical-rankings")
+            url = "https://www.kdocs.cn/l/test"
+            digest = hashlib.sha1(projection.read_bytes()).hexdigest()
+            _record_cloud_baseline(output, url, digest, published_path=projection)
+            self.assertTrue(_cloud_baseline_is_current(output, url, digest))
+            with self.assertRaises(RuntimeError):
+                _record_cloud_baseline(output, url, "0" * 40, published_path=projection)
+            output.write_bytes(b"updated-complete-history")
+            self.assertFalse(_cloud_baseline_is_current(output, url, digest))
+
     def test_cloud_points_day_is_imported_without_dropping_later_sheet(self) -> None:
         seasons = (
             Season("S3", date(2026, 8, 3), date(2026, 9, 15), date(2026, 8, 31), ()),
@@ -987,10 +1002,10 @@ class GameAdjustmentsConfigTest(unittest.TestCase):
             checked = load_workbook(root / "output.xlsx")
             try:
                 ranking = checked["S3排行榜"]
-                self.assertEqual(ranking["B3"].value, "A#1")
-                self.assertEqual(ranking["E3"].value, 20)
-                self.assertEqual(ranking["G3"].value, 8)
-                self.assertEqual(ranking["E4"].value, 2)
+                self.assertEqual(ranking["B4"].value, "A#1")
+                self.assertEqual(ranking["E4"].value, 20)
+                self.assertEqual(ranking["G4"].value, 8)
+                self.assertEqual(ranking["E5"].value, 2)
                 self.assertTrue(ranking.column_dimensions["C"].hidden)
                 self.assertIn("S3(8.31)", checked.sheetnames)
                 self.assertEqual(checked["S3(9.1)"].max_row, 2)
@@ -1018,9 +1033,9 @@ class GameAdjustmentsConfigTest(unittest.TestCase):
             self.assertTrue(third["changed"])
             checked = load_workbook(root / "output.xlsx")
             try:
-                self.assertEqual(checked["S3排行榜"]["B3"].value, "B#2")
-                self.assertEqual(checked["S3排行榜"]["E3"].value, 12)
-                self.assertEqual(checked["S3排行榜"]["G3"].value, 6)
+                self.assertEqual(checked["S3排行榜"]["B4"].value, "B#2")
+                self.assertEqual(checked["S3排行榜"]["E4"].value, 12)
+                self.assertEqual(checked["S3排行榜"]["G4"].value, 6)
             finally:
                 checked.close()
 

@@ -568,7 +568,7 @@ def run(
             title = f"【炉石萌友小酒馆】双打积分榜{season.name}（{status}）"
             headers = online_points.LEADERBOARD_HEADERS
             rows = online_points.leaderboard_rows(totals, performance)
-            desired = online_points._desired_matrix(title, headers, rows)
+            desired = online_points._desired_matrix(title, headers, rows, leaderboard=True)
             existing = workbook[name] if name in workbook.sheetnames else None
             if not online_points._matrix_equal(existing, desired):
                 online_points._replace_sheet(
@@ -615,6 +615,9 @@ def run(
         workbook.close()
         online_points._verify_workbook(output, expected_sheets)
     _write_analysis_cache(cache_path, next_cache)
+    cloud_path = online_points._cloud_publication_path(
+        output, seasons, publication_day=max(today, target_day),
+    )
 
     uploaded = False
     client: online_points.KdocsClient | None = None
@@ -622,9 +625,9 @@ def run(
         print("  已跳过上传。", flush=True)
     else:
         client = online_points.KdocsClient()
-        local_digest = hashlib.sha1(output.read_bytes()).hexdigest()
+        local_digest = hashlib.sha1(cloud_path.read_bytes()).hexdigest()
         if not url:
-            created = client.upload_new(output, name=cloud_name)
+            created = client.upload_new(cloud_path, name=cloud_name)
             url = str(created["link_url"])
             _save_url(args.online_config, url)
             uploaded = True
@@ -632,14 +635,15 @@ def run(
             info = client.file_info(url)
             remote_digest = str((info.get("hash") or {}).get("sum") or "")
             if args.force or not remote_digest or remote_digest.casefold() != local_digest.casefold():
-                client.replace(info, output)
+                client.replace(info, cloud_path)
                 uploaded = True
-        online_points._record_cloud_baseline(output, url, local_digest)
+        online_points._record_cloud_baseline(output, url, local_digest, published_path=cloud_path)
     print(f"完成：{output}", flush=True)
     return {
         "date": target_day.isoformat(),
         "season": active_season.name,
         "output": str(output),
+        "cloud_output": str(cloud_path),
         "url": url,
         "uploaded": uploaded,
         "changed": changed,

@@ -736,7 +736,8 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
                 report["stage"] = "积分文档上传" if name == "points" else "车夫文档上传"
                 if name == "doubles":
                     report["stage"] = "双打积分文档上传"
-                digest = hashlib.sha1(path.read_bytes()).hexdigest()
+                cloud_path = Path(report[name]["cloud_output"])
+                digest = hashlib.sha1(cloud_path.read_bytes()).hexdigest()
                 target_url = (
                     points_url if name == "points"
                     else captain_url if name == "captains"
@@ -744,7 +745,7 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
                 )
                 if info is None:
                     created = client.upload_new(
-                        path,
+                        cloud_path,
                         name=(
                             doubles_name
                             if name == "doubles"
@@ -766,13 +767,13 @@ def publish(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any
                         report["uploads"][name] = "unchanged"
                     else:
                         report["uploads"][name] = "attempting"
-                        client.replace(info, path)
+                        client.replace(info, cloud_path)
                         report["uploads"][name] = "uploaded"
                 # The local-only generators intentionally do not declare a
                 # cloud baseline.  Only after this final replacement/hash
                 # comparison can a later cross-machine run skip downloading
                 # each historical daily sheet.
-                online_points._record_cloud_baseline(path, target_url, digest)
+                online_points._record_cloud_baseline(path, target_url, digest, published_path=cloud_path)
             print(f"{len(targets)} 份在线文档已校验完成。", flush=True)
         report["stage"] = "完成"
     except Exception as error:
