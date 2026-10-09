@@ -818,6 +818,161 @@ class RealtimeEventTests(unittest.TestCase):
         self.assertEqual(batch["events"][0]["kind"], "config")
         self.assertEqual(batch["events"][0]["message_key"], "kdocs-upload:2026-09-21")
 
+    def test_due_cloud_upload_merges_with_doubles_and_publishes_all_profiles(self) -> None:
+        created_at = int(datetime(
+            2026, 9, 21, 12, tzinfo=ZoneInfo("Asia/Shanghai"),
+        ).timestamp())
+        retry_at = created_at + 86400
+        score = RealtimeEvent("message", "doubles@chatroom", "score", created_at)
+        state = _new_state()
+        state["kdocs_retry_at"] = retry_at
+        state["kdocs_pending_days"] = {score.day: retry_at}
+        enqueue_events(state, [score], now=retry_at - 10, settle_seconds=60)
+        batch = next(iter(state["pending"].values()))
+        due_at = batch["due_at"]
+
+        queued = realtime._queue_due_cloud_uploads(
+            state, now=retry_at, settle_seconds=60,
+        )
+        request = realtime._new_publish_request(state, score.day, now=due_at)
+
+        self.assertEqual(queued, (score.day,))
+        self.assertEqual(len(state["pending"]), 1)
+        self.assertEqual(batch["due_at"], due_at)
+        self.assertEqual(
+            {(event.kind, event.room_username, event.message_key) for event in request.events},
+            {("message", "doubles@chatroom", "score"),
+             ("config", "", f"kdocs-upload:{score.day}")},
+        )
+        publication = (
+            {"season": "S4"}, {"ok": True}, [], {"S4": {}, "doubles:S4": {}},
+            Path("snapshot.json"), {"input_digest": "digest"},
+        )
+        with mock.patch.object(
+            realtime, "realtime_target",
+            return_value=("https://example.invalid/points", Path("points.xlsx")),
+        ), mock.patch.object(
+            realtime, "publishing_lock", return_value=nullcontext(),
+        ), mock.patch.object(
+            realtime, "load_room_table",
+            return_value=(
+                RoomRow("单打群", "2", ROOM, "single"),
+                RoomRow("双打群", "3", "doubles@chatroom", "doubles"),
+            ),
+        ), mock.patch.object(
+            realtime, "require_live_collector", new=mock.AsyncMock(return_value="epoch"),
+        ), mock.patch.object(
+            realtime, "_needs_deep_mirror_check", return_value=False,
+        ), mock.patch.object(
+            realtime, "publish_day", return_value=publication,
+        ) as publish:
+            realtime._publish_phase(
+                request.day, request.events, trust=True,
+                online_config=Path("online.json"), database=Path("messages.db"),
+            )
+
+        publish.assert_called_once()
+        self.assertEqual(publish.call_args.kwargs["profiles"], ("single", "doubles"))
+        self.assertFalse(publish.call_args.kwargs["local_only"])
+
+    def test_due_cloud_upload_repeated_polls_preserve_due_at_and_cooldown(self) -> None:
+        created_at = int(datetime(
+            2026, 9, 21, 12, tzinfo=ZoneInfo("Asia/Shanghai"),
+        ).timestamp())
+        retry_at = created_at + 86400
+        score = RealtimeEvent("message", ROOM, "score", created_at)
+        for with_score in (False, True):
+            with self.subTest(with_score=with_score):
+                state = _new_state()
+                state["kdocs_retry_at"] = retry_at
+                state["kdocs_pending_days"] = {score.day: retry_at}
+                if with_score:
+                    enqueue_events(state, [score], now=retry_at - 20, settle_seconds=60)
+                self.assertEqual(
+                    realtime._queue_due_cloud_uploads(
+                        state, now=retry_at, settle_seconds=60,
+                    ),
+                    (score.day,),
+                )
+                queued_state = json.dumps(state, sort_keys=True)
+
+                for now in (retry_at + 1, retry_at + 30, retry_at + 60):
+                    self.assertEqual(
+                        realtime._queue_due_cloud_uploads(
+                            state, now=now, settle_seconds=60,
+                        ),
+                        (),
+                    )
+                    self.assertEqual(json.dumps(state, sort_keys=True), queued_state)
+
+    def test_due_cloud_upload_does_not_requeue_an_inflight_upload(self) -> None:
+        created_at = int(datetime(
+            2026, 9, 21, 12, tzinfo=ZoneInfo("Asia/Shanghai"),
+        ).timestamp())
+        retry_at = created_at + 86400
+        day = "2026-09-21"
+        for keep_pending in (False, True):
+            with self.subTest(keep_pending=keep_pending):
+                state = _new_state()
+                state["kdocs_retry_at"] = retry_at
+                state["kdocs_pending_days"] = {day: retry_at}
+                realtime._queue_due_cloud_uploads(
+                    state, now=retry_at, settle_seconds=60,
+                )
+                request = realtime._new_publish_request(state, day, now=retry_at + 60)
+                realtime._mark_inflight(state, request)
+                if not keep_pending:
+                    # The durable snapshot must independently prevent a
+                    # duplicate when its event is absent from pending.
+                    state["pending"].clear()
+                inflight_state = json.dumps(state, sort_keys=True)
+
+                self.assertEqual(
+                    realtime._queue_due_cloud_uploads(
+                        state, now=retry_at + 61, settle_seconds=60,
+                    ),
+                    (),
+                )
+                self.assertEqual(json.dumps(state, sort_keys=True), inflight_state)
+
+    def test_due_cloud_upload_queues_next_request_while_only_scores_are_inflight(self) -> None:
+        created_at = int(datetime(
+            2026, 9, 21, 12, tzinfo=ZoneInfo("Asia/Shanghai"),
+        ).timestamp())
+        retry_at = created_at + 86400
+        score = RealtimeEvent("message", ROOM, "score", created_at)
+        state = _new_state()
+        state["kdocs_retry_at"] = retry_at
+        state["kdocs_pending_days"] = {score.day: retry_at}
+        enqueue_events(state, [score], now=retry_at - 60, settle_seconds=60)
+        request = realtime._new_publish_request(state, score.day, now=retry_at)
+        realtime._mark_inflight(state, request)
+        batch = next(iter(state["pending"].values()))
+
+        self.assertEqual(
+            realtime._queue_due_cloud_uploads(
+                state, now=retry_at + 1, settle_seconds=60,
+            ),
+            (score.day,),
+        )
+        self.assertEqual(batch["due_at"], retry_at)
+        self.assertEqual(request.events, (score,))
+        self.assertNotIn(
+            ["config", "", f"kdocs-upload:{score.day}"],
+            state["inflight"]["event_ids"],
+        )
+
+        realtime._finish_request_events(
+            state, request, now=retry_at + 10, settle_seconds=60,
+        )
+        next_request = realtime._new_publish_request(state, score.day, now=retry_at + 70)
+
+        self.assertIsNone(state["inflight"])
+        self.assertEqual(
+            [(event.kind, event.room_username, event.message_key) for event in next_request.events],
+            [("config", "", f"kdocs-upload:{score.day}")],
+        )
+
     def test_pinned_update_is_only_an_event_in_the_notice_room(self) -> None:
         command = "@萌友小鹿机器人 更新公告\n新内容\nhttps://example.test"
         self.connection.executemany(

@@ -1671,25 +1671,42 @@ def _kdocs_auth_retry_at(error: BaseException, *, now: int | None = None) -> int
 def _queue_due_cloud_uploads(
     state: dict[str, Any], *, now: int, settle_seconds: int
 ) -> tuple[str, ...]:
-    """Turn deferred cloud days into ordinary config-only publish batches."""
+    """Merge deferred uploads into the next batch without losing a profile."""
     queued: list[str] = []
     pending_days = state["kdocs_pending_days"]
     pending = state["pending"]
     for day, retry_at in sorted(pending_days.items()):
-        if int(retry_at) > now or any(
-            str(batch.get("day") or "") == day for batch in pending.values()
-        ):
+        if int(retry_at) > now:
             continue
         midday = datetime.strptime(day, "%Y-%m-%d").replace(
             hour=12,
             tzinfo=online_points.TIMEZONE,
         )
-        enqueue_events(
-            state,
-            [RealtimeEvent("config", "", f"kdocs-upload:{day}", int(midday.timestamp()))],
-            now=now,
-            settle_seconds=settle_seconds,
-        )
+        event = RealtimeEvent("config", "", f"kdocs-upload:{day}", int(midday.timestamp()))
+        identity = _event_identity(event)
+        day_batches = [
+            batch for batch in pending.values()
+            if str(batch.get("day") or "") == day
+        ]
+        inflight = state.get("inflight") or {}
+        if any(
+            _event_identity(row) == identity
+            for batch in day_batches for row in batch.get("events", [])
+        ) or (
+            inflight.get("day") == day
+            and list(identity) in inflight.get("event_ids", [])
+        ):
+            continue
+        if day_batches:
+            # A room-specific score can otherwise publish only single or
+            # doubles and clear the whole day's deferred-upload marker.
+            # The config event makes the shared request include both; adding
+            # it must not reset the existing message-settle deadline.
+            _merge_batch_events(day_batches[0], [asdict(event)])
+        else:
+            enqueue_events(
+                state, [event], now=now, settle_seconds=settle_seconds,
+            )
         queued.append(day)
     return tuple(queued)
 
