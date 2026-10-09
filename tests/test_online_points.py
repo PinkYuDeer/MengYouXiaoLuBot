@@ -992,9 +992,15 @@ class GameAdjustmentsConfigTest(unittest.TestCase):
                 "--legacy-workbook", str(root / "legacy.xlsx"),
                 "--online-config", str(root / "online.json"),
             ])
+            captured_performance = {}
             with contextlib.redirect_stdout(io.StringIO()):
-                first = run(args)
+                first = run(args, performance_result_callback=lambda season, values: (
+                    captured_performance.update({season.name: values})
+                ))
                 second = run(args)
+            self.assertEqual(captured_performance["S3"]["A#1"].games, 10)
+            self.assertEqual(captured_performance["S3"]["B#2"].games, 12)
+            self.assertFalse(captured_performance["S3"]["A#1"].complete)
             self.assertTrue(first["changed"])
             self.assertFalse(second["changed"])
             self.assertNotIn("历史ID待确认", first["sheets"])

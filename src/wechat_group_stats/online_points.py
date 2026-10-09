@@ -2775,6 +2775,7 @@ def run(
     *,
     day_result_callback: Callable[[date, Sequence[Mapping[str, Any]]], None] | None = None,
     leaderboard_result_callback: Callable[[Season, Mapping[str, PointTotals]], None] | None = None,
+    performance_result_callback: Callable[[Season, Mapping[str, SeasonPerformance]], None] | None = None,
 ) -> dict[str, Any]:
     today = datetime.now(TIMEZONE).date()
     target_day = _parse_date(args.date, "--date") if args.date else today - timedelta(days=1)
@@ -3075,6 +3076,8 @@ def run(
             totals = _merge_totals(legacy_totals.get(season.name, {}), automatic)
             performance = _season_daily_performance(workbook, season, seasons, totals)
             _log_incomplete_performance(season, performance)
+            if performance_result_callback is not None:
+                performance_result_callback(season, performance)
             totals = apply_game_adjustments(totals, game_adjustments.get(season.name, {}))
             if leaderboard_result_callback is not None:
                 leaderboard_result_callback(season, totals)
