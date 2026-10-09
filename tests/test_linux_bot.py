@@ -715,7 +715,7 @@ class NativeRoomSearchTests(unittest.TestCase):
                 self.switch_contact_delay = 0
                 self.SIDE_BAR_WIDTH = 60
                 self.SESSION_LIST_WIDTH = 210
-                self.TITLE_BAR_HEIGHT = 75
+                self.TITLE_BAR_HEIGHT = 52
                 self.MSG_TOP_X = 270
                 self.MSG_WIDTH = 730
                 self.size_config = SimpleNamespace(height=900)
@@ -799,6 +799,10 @@ class NativeRoomSearchTests(unittest.TestCase):
     def test_exact_recent_row_retries_once_after_transient_cleanup(self):
         calls = []
         title_labels = iter((["萌友4群"], ["萌友2群（493）"]))
+        detections = iter((
+            [{"label": "萌友2群（493）", "pixel_bbox": [20, 45, 150, 65]}],
+            [{"label": "萌友2群（493）", "pixel_bbox": [20, 110, 150, 130]}],
+        ))
 
         class Upstream:
             logger = SimpleNamespace(
@@ -815,10 +819,7 @@ class NativeRoomSearchTests(unittest.TestCase):
                     take_screenshot=lambda **_kwargs: object(),
                 )
                 self.ocr_processor = SimpleNamespace(
-                    process_image=lambda **_kwargs: [{
-                        "label": "萌友2群（493）",
-                        "pixel_bbox": [20, 10, 150, 40],
-                    }],
+                    process_image=lambda **_kwargs: next(detections),
                 )
 
         manager = native_window_manager_class(Upstream)()
@@ -845,6 +846,32 @@ class NativeRoomSearchTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual(calls.count(("click", "1")), 2)
         self.assertIn(("cleanup",), calls)
+        # The room moved while a transient was dismissed. Click the fresh OCR
+        # bbox (not a fixed-row estimate and not the old point).
+        self.assertIn(("mousemove", "--sync", "145", "130"), calls)
+        self.assertIn(("mousemove", "--sync", "145", "195"), calls)
+
+    def test_recent_ocr_stops_after_one_failed_recovery(self):
+        calls = []
+        manager = native_window_manager_class(type("Upstream", (), {}))()
+        manager.logger = SimpleNamespace(info=lambda *a: None, warning=lambda *a: None)
+        manager.image_processor = SimpleNamespace(take_screenshot=lambda **k: object())
+        manager.ocr_processor = SimpleNamespace(process_image=lambda **k: [{
+            "label": "萌友0群", "pixel_bbox": [20, 240, 100, 260],
+        }])
+        manager._current_session_title_labels = lambda: ["萌友3群"]
+        manager._dismiss_in_window_transient = lambda: calls.append(("cleanup",)) or True
+        with patch("wechat_group_stats.linux_bot._native_xfce_module",
+                   return_value=SimpleNamespace(_xdotool=lambda *a: calls.append(a))), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            result = manager._switch_visible_session_by_ocr(
+                "萌友0群", sidebar=61, sessions=240, title_height=52,
+                height=1820, row_height=72, first_y=77, visible_rows=10, delay=0.6,
+            )
+        self.assertFalse(result)
+        self.assertEqual(calls.count(("cleanup",)), 1)
+        self.assertEqual(calls.count(("click", "1")), 2)
+        self.assertIn(("mousemove", "--sync", "121", "302"), calls)
 
     def test_original_tavern_scans_recent_sessions_before_unreliable_search(self):
         clicks = []
@@ -1044,7 +1071,7 @@ class NativeRoomSearchTests(unittest.TestCase):
 
         self.assertEqual(len(clicks), 2)
         self.assertEqual(screenshots[0], [270, 0, 730, 96])
-        self.assertEqual(screenshots[1], [60, 75, 210, 745])
+        self.assertEqual(screenshots[1], [60, 75, 210, 704])
         self.assertEqual(manager.current_session_name, "萌友小酒馆0群-内幕群丨关注值班表")
 
     def test_title_match_is_exact_enough_to_reject_a_similar_managed_group(self):

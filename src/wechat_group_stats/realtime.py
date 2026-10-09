@@ -4001,27 +4001,33 @@ def verify_feedback_deliveries(
     # older mirror, fail safe as unverified instead of crashing the realtime
     # loop or treating arbitrary matching text as an outgoing bot message.
     self_column = "is_self_sent" if "is_self_sent" in columns else "0"
+    time_column = "created_at" if "created_at" in columns else "null"
     rows = connection.execute(
         f"""
-        select rowid, room_username, content, raw_content, {self_column} as is_self_sent
+        select rowid, room_username, content, raw_content,
+               {self_column} as is_self_sent, {time_column} as created_at
         from messages
         where rowid > ? and local_type in (1, 2)
         order by rowid
         """,
         (minimum_rowid,),
     ).fetchall()
-    by_digest: dict[str, set[str]] = defaultdict(set)
+    by_digest: dict[str, set[tuple[int, str, int | None]]] = defaultdict(set)
     for row in rows:
         if not bool(row["is_self_sent"]):
             continue
         for content in (str(row["content"] or ""), str(row["raw_content"] or "")):
             if content:
-                by_digest[_feedback_text_digest(content)].add(str(row["room_username"]))
+                by_digest[_feedback_text_digest(content)].add((
+                    int(row["rowid"]), str(row["room_username"]), row["created_at"],
+                ))
 
     anomalies: list[dict[str, Any]] = []
     changed = False
     for key, value in pending:
         attempted_at = int(value.get("completed_at") or value["attempted_at"])
+        sent_after = int(value.get("attempted_at") or attempted_at)
+        watermark = int(value.get("message_rowid") or 0)
         expected = str(value.get("recipient") or "")
         expected_display = str(value.get("recipient_display") or expected)
         expected_label = (
@@ -4042,7 +4048,8 @@ def verify_feedback_deliveries(
         observed = sorted({
             room
             for digest in accepted_digests
-            for room in by_digest.get(digest, set())
+            for rowid, room, created_at in by_digest.get(digest, set())
+            if rowid > watermark and (created_at is None or int(created_at) >= sent_after)
         })
         if expected in observed:
             deliveries[key] = {**value, "status": "confirmed", "verified_at": now, "observed_rooms": observed}
@@ -4099,7 +4106,8 @@ def verify_feedback_deliveries(
                 "detail": (
                     f"目标群：{expected_label}\n"
                     f"消息内容：{message_summary}\n"
-                    f"发送完成后 {FEEDBACK_DELIVERY_VERIFY_TIMEOUT_SECONDS} 秒内未采集到。{outcome}"
+                    f"{'发送完成' if value.get('completed_at') else '发送请求提交'}后 "
+                    f"{FEEDBACK_DELIVERY_VERIFY_TIMEOUT_SECONDS} 秒内未采集到。{outcome}"
                 ),
                 "_delivery_key": key,
                 "_retry": "1" if retry_ready else "0",
