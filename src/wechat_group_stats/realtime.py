@@ -2634,17 +2634,16 @@ def _query_performance_lines(totals: Mapping[str, Any]) -> list[str]:
         "games", "ranked_games", "wins", "championships", "longest_win_streak",
         "longest_championship_streak", "longest_eighth_streak",
     )
-    unavailable = ["胜率：暂无数据", "夺冠率：暂无数据"]
     if not isinstance(raw, Mapping) or type(raw.get("complete")) is not bool:
-        return unavailable
+        return []
     if any(type(raw.get(key)) is not int or raw[key] < 0 for key in counts):
-        return unavailable
+        return []
     if (not raw["championships"] <= raw["wins"] <= raw["ranked_games"] <= raw["games"]
             or any(raw[key] > raw["ranked_games"] for key in counts[4:])
             or (raw["complete"] and raw["ranked_games"] != raw["games"])
             or raw["games"] < totals["average_games"]
             or (raw["complete"] and raw["games"] != totals["average_games"])):
-        return unavailable
+        return []
     performance = online_points.SeasonPerformance(
         **{key: raw[key] for key in (*counts, "complete")},
     )
@@ -2652,8 +2651,9 @@ def _query_performance_lines(totals: Mapping[str, Any]) -> list[str]:
         performance.leaderboard_values()
     )
     rows = [
-        f"胜率：{win_rate:.1%}" if win_rate is not None else unavailable[0],
-        f"夺冠率：{crown_rate:.1%}" if crown_rate is not None else unavailable[1],
+        f"{label}：{rate:.1%}"
+        for label, rate in (("胜率", win_rate), ("夺冠率", crown_rate))
+        if rate is not None
     ]
     achievements = [
         f"{count}{label}"
