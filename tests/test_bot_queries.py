@@ -747,7 +747,7 @@ class BotResponseTests(unittest.TestCase):
         self.assertNotIn("暂无数据", response)
         self.assertNotIn("成就：", response)
 
-    def test_summary_empty_and_incomplete_placements_show_unknown_rates(self) -> None:
+    def test_summary_empty_and_incomplete_placements_omit_rate_lines(self) -> None:
         for performance in (
             online_points.SeasonPerformance(),
             online_points.SeasonPerformance(
@@ -759,7 +759,9 @@ class BotResponseTests(unittest.TestCase):
                 player["performance"] = asdict(performance)
                 response = self.build(self.event("bot_summary"), self.state(player))
                 self.assertIn("积分：60 分", response)
-                self.assertIn("胜率：暂无数据\n夺冠率：暂无数据", response)
+                self.assertNotIn("胜率：", response)
+                self.assertNotIn("夺冠率：", response)
+                self.assertNotIn("暂无数据", response)
                 self.assertNotIn("成就：", response)
 
     def test_summary_incomplete_rates_keep_verified_achievements(self) -> None:
@@ -773,10 +775,10 @@ class BotResponseTests(unittest.TestCase):
 
         response = self.build(self.event("bot_summary"), self.state(player))
 
-        self.assertIn(
-            "胜率：暂无数据\n夺冠率：暂无数据\n成就：7连胜 · 3连冠",
-            response,
-        )
+        self.assertIn("成就：7连胜 · 3连冠", response)
+        self.assertNotIn("胜率：", response)
+        self.assertNotIn("夺冠率：", response)
+        self.assertNotIn("暂无数据", response)
 
     def test_summary_legacy_snapshot_does_not_guess_placement_rates(self) -> None:
         response = self.build(
@@ -784,7 +786,9 @@ class BotResponseTests(unittest.TestCase):
         )
 
         self.assertIn("积分：80 分", response)
-        self.assertIn("胜率：暂无数据\n夺冠率：暂无数据", response)
+        self.assertNotIn("胜率：", response)
+        self.assertNotIn("夺冠率：", response)
+        self.assertNotIn("暂无数据", response)
         self.assertNotIn("成就：", response)
 
     def test_summary_malformed_performance_keeps_existing_score_query(self) -> None:
@@ -816,7 +820,9 @@ class BotResponseTests(unittest.TestCase):
                 response = self.build(self.event("bot_summary"), state)
                 self.assertIn("积分：60 分", response)
                 self.assertIn("场次：12 场", response)
-                self.assertIn("胜率：暂无数据\n夺冠率：暂无数据", response)
+                self.assertNotIn("胜率：", response)
+                self.assertNotIn("夺冠率：", response)
+                self.assertNotIn("暂无数据", response)
                 self.assertNotIn("成就：", response)
                 points_response = self.build(self.event("bot_points"), state)
                 self.assertIn("已有积分：60 分", points_response)
@@ -843,6 +849,43 @@ class BotResponseTests(unittest.TestCase):
         self.assertIn("胜率：50.0%\n夺冠率：25.0%", response)
         self.assertNotIn("胜率：75.0%", response)
         self.assertNotIn("成就：", response)
+
+    def test_doubles_legacy_snapshot_does_not_borrow_single_rates(self) -> None:
+        single = leaderboard_row(120, 12)
+        single["performance"] = asdict(online_points.SeasonPerformance(
+            games=12, ranked_games=12, wins=9, championships=3,
+            longest_win_streak=7,
+        ))
+        state = self.state(single)
+        state["leaderboard_snapshots"]["doubles:S3"] = {
+            "玩家#1234": leaderboard_row(42, 7),
+        }
+
+        with mock.patch.object(realtime, "_room_mode", return_value="doubles"):
+            response = self.build(self.event("bot_summary"), state)
+
+        self.assertIn("积分：42 分", response)
+        self.assertNotIn("胜率：", response)
+        self.assertNotIn("夺冠率：", response)
+        self.assertNotIn("成就：", response)
+        self.assertNotIn("暂无数据", response)
+
+    def test_explicit_summary_uses_target_performance(self) -> None:
+        target = leaderboard_row(120, 12)
+        target["performance"] = asdict(online_points.SeasonPerformance(
+            games=12, ranked_games=12, wins=9, championships=3,
+            longest_win_streak=7,
+        ))
+        state = self.state(leaderboard_row(5, 5))
+        state["leaderboard_snapshots"]["S3"]["PinkYuDeer#5929"] = target
+        event = self.event("bot_summary")
+        event = RealtimeEvent(**{**event.__dict__, "content": "PinkYuDeer#5929"})
+
+        response = self.build(event, state)
+
+        self.assertIn("S3｜PinkYuDeer#5929", response)
+        self.assertIn("积分：120 分", response)
+        self.assertIn("胜率：75.0%\n夺冠率：25.0%\n成就：7连胜", response)
 
     def test_simple_queries_and_praise_omit_performance_lines(self) -> None:
         player = leaderboard_row(120, 12)
