@@ -609,7 +609,7 @@ class CollectorStore:
             select room_username, room_display_name, local_id, server_id,
                    local_type, sort_seq, sender_username, sender_room_nickname,
                    sender_global_nickname, sender_room_nickname_is_explicit,
-                   content, raw_content, created_at
+                   is_self_sent, content, raw_content, created_at
             from messages
             where local_type != 10000
               and (sender_username = '' or sender_room_nickname = '')
@@ -632,6 +632,7 @@ class CollectorStore:
                 sender_room_nickname_is_explicit=bool(
                     row["sender_room_nickname_is_explicit"]
                 ),
+                is_self_sent=bool(row["is_self_sent"]),
                 content=str(row["content"] or ""),
                 raw_content=str(row["raw_content"] or ""),
                 created_at=int(row["created_at"] or 0),

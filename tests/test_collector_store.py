@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from wechat_group_stats_plugin.revoke import parse_recall
@@ -298,6 +299,34 @@ class CollectorStoreTest(unittest.TestCase):
             self.store.member_sender_details(ROOM, "wxid_alice"),
             ("群昵称Alice", "Alice"),
         )
+
+    def test_sender_reconciliation_preserves_self_sent_marker(self):
+        self.store.upsert_message(
+            MessageSnapshot(
+                ROOM, "测试群", 21, "self-sent-incomplete", 1, 1021,
+                "wxid_robot", "", "", "发送测试", "发送测试", 1021,
+                is_self_sent=True,
+            )
+        )
+
+        snapshots = self.store.incomplete_sender_snapshots()
+        self.assertEqual(len(snapshots), 1)
+        repaired = replace(
+            snapshots[0],
+            sender_room_nickname="小鹿",
+            sender_global_nickname="小鹿",
+        )
+        self.store.upsert_message(repaired)
+
+        row = self.store.connection.execute(
+            """
+            select sender_room_nickname, is_self_sent from messages
+            where message_key = 'self-sent-incomplete'
+            """
+        ).fetchone()
+        self.assertEqual(row["sender_room_nickname"], "小鹿")
+        self.assertEqual(row["is_self_sent"], 1)
+        self.assertEqual(self.store.incomplete_sender_snapshots(), [])
 
     def test_member_sync_upgrades_a_fallback_name_to_explicit_room_nickname(self):
         self.store.upsert_message(

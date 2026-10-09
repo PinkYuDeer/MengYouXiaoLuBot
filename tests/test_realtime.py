@@ -1418,6 +1418,37 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(anomalies, [])
         self.assertEqual(state["feedback_delivery"]["mentioned"]["status"], "confirmed")
 
+    def test_delivery_verifier_does_not_reuse_older_identical_reply(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        connection.execute("""create table messages (
+            room_username text, local_type integer, content text, raw_content text,
+            is_self_sent integer, created_at integer
+        )""")
+        text = "找到了！你想知道的应该就是这个喵。"
+        connection.execute("insert into messages values (?, 1, ?, '', 1, 110)", (ROOM, text))
+        # A backfilled old message has a new rowid, but predates this send.
+        connection.execute("insert into messages values (?, 1, ?, '', 1, 90)", (ROOM, text))
+        state = _new_state()
+        state["feedback_delivery"] = {
+            "older": {"status": "pending", "recipient": ROOM, "attempted_at": 100,
+                      "message_rowid": 0, "text_digest": _feedback_text_digest(text)},
+            "newer": {"status": "pending", "recipient": ROOM, "attempted_at": 120,
+                      "message_rowid": 1, "text_digest": _feedback_text_digest(text)},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            anomalies = verify_feedback_deliveries(
+                connection, state, Path(directory) / "state.json", now=150,
+            )
+        self.assertEqual(anomalies, [])
+        self.assertEqual(state["feedback_delivery"]["older"]["status"], "confirmed")
+        self.assertEqual(state["feedback_delivery"]["newer"]["status"], "pending")
+        connection.execute("insert into messages values (?, 1, ?, '', 1, 152)", (ROOM, text))
+        with tempfile.TemporaryDirectory() as directory:
+            verify_feedback_deliveries(connection, state, Path(directory) / "state.json", now=155)
+        self.assertEqual(state["feedback_delivery"]["newer"]["status"], "confirmed")
+        connection.close()
+
     def test_random_pool_never_repeats_the_previous_choice(self) -> None:
         state = _new_state()
         pool = ["第一句", "第二句", "第三句"]

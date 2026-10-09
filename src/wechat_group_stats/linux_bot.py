@@ -1380,9 +1380,11 @@ def native_window_manager_class(base: type) -> type:
             # be over-detected. The visible search box is anchored about 75px
             # from the list's left edge, independent of that right boundary.
             search_x = sidebar + min(75, max(40, sessions - 40))
-            # WeChat 4.1.13 places the field below the draggable title strip;
-            # title_height / 2 lands on the strip at the production DPI.
-            search_y = max(40, min(55, title_height - 8))
+            # Calibrated for the same fixed desktop as the route pixel regions.
+            # TITLE_BAR_HEIGHT describes the conversation pane, not the search
+            # field: its current value (52) previously made us click y=44,
+            # above the field, leaving the query in the wrong widget.
+            search_y = 55
             xfce_window_manager._xdotool(
                 "mousemove", "--sync", str(search_x), str(search_y),
                 "click", "1", "key", "ctrl+a", "key", "BackSpace",
@@ -1439,7 +1441,7 @@ def native_window_manager_class(base: type) -> type:
             result_image = None
             result_difference = -1.0
             search_x = sidebar + min(75, max(40, sessions - 40))
-            search_y = max(40, min(55, title_height - 8))
+            search_y = 55
             # The inner reference wait already samples four frames. Re-pasting
             # the same query three times only adds about two seconds and cannot
             # repair a stale calibration.
@@ -1589,6 +1591,7 @@ def native_window_manager_class(base: type) -> type:
             first_y: int,
             visible_rows: int,
             delay: float,
+            _retry_after_cleanup: bool = True,
         ) -> bool | None:
             """Select one exact visible room from a single sidebar OCR pass.
 
@@ -1624,7 +1627,7 @@ def native_window_manager_class(base: type) -> type:
                 self.logger.warning("Failed to OCR visible WeChat sessions: %s", exc)
                 return None
 
-            matched_rows: set[int] = set()
+            matched_points: set[tuple[int, int]] = set()
             for item in results or []:
                 if not isinstance(item, dict) or not native_session_title_matches(
                     target, [item.get("label")]
@@ -1633,47 +1636,46 @@ def native_window_manager_class(base: type) -> type:
                 bbox = item.get("pixel_bbox") or []
                 if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
                     continue
+                center_x = (float(bbox[0]) + float(bbox[2])) / 2
                 center_y = (float(bbox[1]) + float(bbox[3])) / 2
-                row_index = int(max(0.0, center_y) // row_height)
-                if 0 <= row_index < visible_rows:
-                    matched_rows.add(row_index)
-            if len(matched_rows) != 1:
+                if 0 <= center_x < scan_width and 0 <= center_y < capture_height:
+                    matched_points.add((sidebar + int(center_x), title_height + int(center_y)))
+            if len(matched_points) != 1:
                 return None
 
-            row_index = matched_rows.pop()
+            # Click the detected name itself. Quantizing to fixed 72px rows
+            # drifts on the current 65px list and can select a different room.
+            x, y = matched_points.pop()
             xfce_window_manager = _native_xfce_module()
-            x = sidebar + min(90, max(50, sessions - 40))
-            y = first_y + row_index * row_height
             xfce_window_manager._xdotool("mousemove", "--sync", str(x), str(y))
             xfce_window_manager._xdotool("click", "1")
             time.sleep(delay)
             labels = self._current_session_title_labels()
             if not native_session_title_matches(target, labels):
                 self.logger.warning(
-                    "Sidebar OCR target click was blocked; cleaning one transient: "
-                    "target=%s row=%s labels=%s",
+                    "Sidebar OCR click did not select target: "
+                    "target=%s point=(%s,%s) labels=%s retry=%s",
                     target,
-                    row_index + 1,
+                    x,
+                    y,
                     labels,
+                    _retry_after_cleanup,
                 )
-                if not self._dismiss_in_window_transient():
+                if not _retry_after_cleanup or not self._dismiss_in_window_transient():
                     return False
-                xfce_window_manager._xdotool("mousemove", "--sync", str(x), str(y))
-                xfce_window_manager._xdotool("click", "1")
-                time.sleep(delay)
-                labels = self._current_session_title_labels()
-                if not native_session_title_matches(target, labels):
-                    self.logger.warning(
-                        "Sidebar OCR target still did not switch after cleanup: "
-                        "target=%s row=%s labels=%s",
-                        target,
-                        row_index + 1,
-                        labels,
-                    )
-                    return False
+                # New messages can reorder sessions during OCR or cleanup.
+                # Reacquire the name; never repeat a stale coordinate.
+                return self._switch_visible_session_by_ocr(
+                    target, sidebar=sidebar, sessions=sessions,
+                    title_height=title_height, height=height,
+                    row_height=row_height, first_y=first_y,
+                    visible_rows=visible_rows, delay=delay,
+                    _retry_after_cleanup=False,
+                ) is True
             self.logger.info(
-                "Selected managed room from one sidebar OCR: row=%s title_labels=%s",
-                row_index + 1,
+                "Selected managed room from sidebar OCR: point=(%s,%s) title_labels=%s",
+                x,
+                y,
                 labels,
             )
             self.last_switch_session = target
@@ -1699,8 +1701,8 @@ def native_window_manager_class(base: type) -> type:
                 return False
             if self._switch_sidebar_search(target):
                 return True
-            row_height = 72
-            first_y = title_height + 25
+            row_height = 65
+            first_y = title_height + 54
             visible_rows = max(0, min(10, (height - first_y - 40) // row_height + 1))
             delay = max(0.6, min(float(getattr(self, "switch_contact_delay", 0.8)), 1.0))
             # A command has just made its source room the first recent session.
