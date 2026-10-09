@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import unittest
+import copy
+from io import BytesIO
 from datetime import date
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
 
 from wechat_group_stats.doubles_points import _game_column_datetime
@@ -16,6 +18,7 @@ from wechat_group_stats.online_points import (
     SeasonPerformance,
     _detail_sheets_performance,
     _replace_sheet,
+    _refresh_leaderboard_summary_style,
     _season_daily_performance,
     apply_game_adjustments,
     leaderboard_rows,
@@ -83,7 +86,7 @@ class SeasonPerformanceTest(unittest.TestCase):
         self.assertEqual(result.ranked_games, 7)
         self.assertEqual(result.longest_win_streak, 4)
         self.assertEqual(result.longest_championship_streak, 4)
-        self.assertEqual(result.leaderboard_values(), [None, None, None, None, "4连冠", None])
+        self.assertEqual(result.leaderboard_values(), [None, None, None, None, 4, None])
 
     def test_streaks_merge_across_days_in_chronological_not_tab_order(self):
         detail(self.workbook, "S4(9.22)", [8] * 4, headers=[f"2群-车{i}_09-22_20-0{i}" for i in range(4)])
@@ -92,7 +95,7 @@ class SeasonPerformanceTest(unittest.TestCase):
         result = _season_daily_performance(
             self.workbook, season, [season], {PLAYER: PointTotals(games=8)},
         )[PLAYER]
-        self.assertEqual(result.leaderboard_values(), [1, 8, 1, "8连胜", "8连冠", None])
+        self.assertEqual(result.leaderboard_values(), [1, 8, 1, 8, 8, None])
 
     def test_car_times_interleave_rooms_and_chunk_boundaries(self):
         first = [f"2群-车{i:02}_09-21_20-0{i}" for i in range(4)] + ["2群-车05_09-21_20-10"]
@@ -103,7 +106,7 @@ class SeasonPerformanceTest(unittest.TestCase):
             self.workbook, [("first", DAY), ("second", DAY)], {PLAYER: PointTotals(games=8)},
         )[PLAYER]
         self.assertEqual(result.longest_win_streak, 7)
-        self.assertEqual(result.leaderboard_values(), [7 / 8, 0, 0, "7连胜", None, None])
+        self.assertEqual(result.leaderboard_values(), [7 / 8, 0, 0, 7, None, None])
 
     def test_non_participation_does_not_interrupt_personal_streak(self):
         values = [8] * 4 + [None] + [8] * 3
@@ -112,7 +115,7 @@ class SeasonPerformanceTest(unittest.TestCase):
             self.workbook, [("daily", DAY)], {PLAYER: PointTotals(games=7)},
         )[PLAYER]
         self.assertTrue(result.complete)
-        self.assertEqual(result.leaderboard_values()[-3:], ["7连胜", "7连冠", None])
+        self.assertEqual(result.leaderboard_values()[-3:], [7, 7, None])
 
     def test_doubles_streak_crosses_the_fiftieth_game_sheet_boundary(self):
         detail(self.workbook, "first50", [2] * 44 + [8] * 6)
@@ -121,7 +124,7 @@ class SeasonPerformanceTest(unittest.TestCase):
             self.workbook, [("first50", DAY), ("next50", DAY)],
             {PLAYER: PointTotals(games=51)}, doubles=True,
         )[PLAYER]
-        self.assertEqual(result.leaderboard_values()[-3:], ["7连胜", "7连冠", "44连八"])
+        self.assertEqual(result.leaderboard_values()[-3:], [7, 7, 44])
 
     def test_doubles_uses_season_year_when_a_season_crosses_new_year(self):
         season = Season("S5", date(2026, 12, 1), date(2027, 1, 31), date(2026, 12, 1), ())
@@ -132,21 +135,21 @@ class SeasonPerformanceTest(unittest.TestCase):
             {PLAYER: PointTotals(games=8)}, doubles=True,
             game_time=lambda header: _game_column_datetime(header, season),
         )[PLAYER]
-        self.assertEqual(result.leaderboard_values()[-3:], ["7连胜", "7连冠", None])
+        self.assertEqual(result.leaderboard_values()[-3:], [7, 7, None])
 
     def test_achievement_thresholds_are_strict_and_have_separate_columns(self):
         self.assertEqual(SeasonPerformance(longest_win_streak=6, longest_championship_streak=2, longest_eighth_streak=2).leaderboard_values()[-3:], [None, None, None])
-        self.assertEqual(SeasonPerformance(longest_win_streak=7, longest_championship_streak=3, longest_eighth_streak=3).leaderboard_values()[-3:], ["7连胜", "3连冠", "3连八"])
+        self.assertEqual(SeasonPerformance(longest_win_streak=7, longest_championship_streak=3, longest_eighth_streak=3).leaderboard_values()[-3:], [7, 3, 3])
 
     def test_eighth_streak_counts_only_consecutive_last_places(self):
         result = self.analyze([1, 1, 1, 2, 1, 1, 1, 1, 8])
         self.assertEqual(result.longest_eighth_streak, 4)
-        self.assertEqual(result.leaderboard_values()[-3:], [None, None, "4连八"])
+        self.assertEqual(result.leaderboard_values()[-3:], [None, None, 4])
 
     def test_doubles_fourth_group_is_last_place_for_both_players(self):
         result = self.analyze([2, 2, 2, 4, 2, 2], doubles=True)
         self.assertEqual(result.longest_eighth_streak, 3)
-        self.assertEqual(result.leaderboard_values()[-1], "3连八")
+        self.assertEqual(result.leaderboard_values()[-1], 3)
 
     def test_unknown_overlay_personal_result_breaks_eighth_streak(self):
         sheet = detail(self.workbook, "daily", [1, 1, 1, 3, 1, 1])
@@ -162,7 +165,7 @@ class SeasonPerformanceTest(unittest.TestCase):
         result = _detail_sheets_performance(
             self.workbook, [("daily", DAY)], {PLAYER: PointTotals(games=100)},
         )[PLAYER]
-        self.assertEqual(result.leaderboard_values(), [None, None, None, None, "3连冠", None])
+        self.assertEqual(result.leaderboard_values(), [None, None, None, None, 3, None])
 
     def test_game_adjustments_do_not_change_rates_or_streaks(self):
         performance = self.analyze([8])
@@ -179,7 +182,7 @@ class SeasonPerformanceTest(unittest.TestCase):
     def test_new_columns_have_numeric_rates_borders_and_same_total_hiding(self):
         sheet = _replace_sheet(
             self.workbook, "S4排行榜", "测试", LEADERBOARD_HEADERS,
-            [[1, PLAYER, 100, 1, 20, 1, 5, 0.5, 3, 0.15, "7连胜", "3连冠", "3连八"]],
+            [[1, PLAYER, 100, 1, 20, 1, 5, 0.5, 3, 0.15, 7, 3, 3]],
             leaderboard=True,
         )
         self.assertEqual(sheet.max_column, 13)
@@ -194,6 +197,63 @@ class SeasonPerformanceTest(unittest.TestCase):
         self.assertEqual(sheet.cell(3, 13).border.bottom.style, "thin")
         self.assertIsNone(getattr(sheet.cell(1, 13).border.bottom, "style", None))
         self.assertEqual(sheet.auto_filter.ref, "A2:M3")
+
+    def test_achievement_counts_and_three_stop_scales_survive_round_trip(self):
+        sheet = _replace_sheet(
+            self.workbook, "S4排行榜", "测试", LEADERBOARD_HEADERS,
+            [[1, PLAYER, 100, 1, 20, 1, 5, 0.5, 3, 0.15, 7, 3, 3],
+             [2, "另一位#5678", 90, 2, 19, 2, 4, 0.4, 2, 0.1, 12, 5, 6],
+             [3, "未达门槛#9012", 8, 3, 1, 3, 8, 1, 1, 1, None, None, None]],
+            leaderboard=True,
+        )
+        output = BytesIO()
+        self.workbook.save(output)
+        output.seek(0)
+        saved = load_workbook(output)
+        self.addCleanup(saved.close)
+        sheet = saved[sheet.title]
+        for column, count in ((11, 7), (12, 3), (13, 3)):
+            cell = sheet.cell(3, column)
+            self.assertEqual(cell.value, count)
+            self.assertEqual(cell.data_type, "n")
+            self.assertEqual(cell.number_format, "0")
+            self.assertIsNone(sheet.cell(5, column).value)
+        rules = {str(item.sqref): item.rules[0].colorScale for item in sheet.conditional_formatting}
+        for column in ("K", "L", "M"):
+            self.assertEqual(
+                [(stop.type, stop.val) for stop in rules[f"{column}1:{column}1048576"].cfvo],
+                [("min", None), ("percentile", 50.0), ("max", None)],
+            )
+        self.assertEqual(rules["M1:M1048576"].color[-1].rgb, "FFC0504D")
+        self.assertEqual(rules["I1:I1048576"], rules["J1:J1048576"])
+        self.assertEqual(copy.copy(sheet["I2"].fill), copy.copy(sheet["J2"].fill))
+        for column in range(4, 14):
+            letter = sheet.cell(2, column).column_letter
+            palette = rules[f"{letter}1:{letter}1048576"].color
+            endpoint = palette[0] if column in (4, 6) else palette[-1]
+            self.assertEqual(sheet.cell(2, column).fill.fgColor, endpoint)
+
+    def test_style_refresh_upgrades_all_blank_achievements_without_rebuild(self):
+        sheet = _replace_sheet(
+            self.workbook, "S4排行榜", "测试", LEADERBOARD_HEADERS,
+            [[1, PLAYER, 8, 1, 1, 1, 8, 1, 1, 1, None, None, None]],
+            leaderboard=True,
+        )
+        # Simulate an existing workbook with unchanged data and older styling.
+        from openpyxl.styles import PatternFill
+        sheet["G2"].fill = PatternFill("solid", fgColor="FFFCFCFF")
+        sheet["J2"].fill = copy.copy(sheet["G2"].fill)
+        for column in ("K", "L", "M"):
+            del sheet.conditional_formatting[f"{column}1:{column}1048576"]
+            sheet[f"{column}3"].number_format = "General"
+        before = list(sheet.values)
+        self.assertTrue(_refresh_leaderboard_summary_style(sheet))
+        self.assertEqual(list(sheet.values), before)
+        self.assertEqual(sheet["G2"].fill.fgColor.rgb, "FF63BE7B")
+        self.assertEqual(copy.copy(sheet["I2"].fill), copy.copy(sheet["J2"].fill))
+        self.assertEqual(len(sheet.conditional_formatting), 11)
+        self.assertFalse(_refresh_leaderboard_summary_style(sheet))
+        self.assertEqual(len(sheet.conditional_formatting), 11)
 
 
 if __name__ == "__main__":

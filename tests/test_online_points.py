@@ -886,7 +886,7 @@ class LeaderboardTest(unittest.TestCase):
         self.assertEqual(sheet["D2"].fill.fgColor.theme, 5)
         self.assertEqual(sheet["E2"].fill.fgColor.theme, 8)
         self.assertEqual(sheet["F2"].fill.fgColor.theme, 8)
-        self.assertEqual(sheet["G2"].fill.fgColor.rgb, "FFFCFCFF")
+        self.assertEqual(sheet["G2"].fill.fgColor.rgb, "FF63BE7B")
 
 
 class GameAdjustmentsConfigTest(unittest.TestCase):
