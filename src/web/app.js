@@ -403,12 +403,6 @@
     finally { submit.disabled = false; }
   });
   document.getElementById("identity-button").addEventListener("click", () => identity());
-  document.getElementById("theme-toggle").addEventListener("click", () => {
-    const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; setTheme(theme);
-    try { localStorage.setItem("mengyou-theme", theme); } catch { /* Appearance preference is optional. */ }
-  });
-  function setTheme(theme) { document.documentElement.dataset.theme = theme; const el = document.getElementById("theme-toggle"); el.textContent = theme === "dark" ? "☼" : "☾"; el.setAttribute("aria-label", theme === "dark" ? "切换浅色模式" : "切换深色模式"); }
-  try { setTheme(localStorage.getItem("mengyou-theme") === "light" ? "light" : "dark"); } catch { setTheme("dark"); }
   addEventListener("hashchange", async () => { state.epoch++; state.signature = ""; if (route().page === "car") state.room = null; render(); scrollTo(0, 0); await refresh(true, true); });
   modal.addEventListener("click", event => { if (event.target === modal) { const rect = modal.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) modal.close(); } });
   modal.addEventListener("close", () => { if (!modal.open) identityCallback = null; });
