@@ -555,16 +555,19 @@ def run(
                 online_points._daily_sheet_totals(workbook[name])
                 for name in detail_names
             ))
+            performance = online_points._detail_sheets_performance(
+                workbook, [(name, season.start) for name in detail_names], totals,
+                doubles=True,
+                game_time=lambda header: _game_column_datetime(header, season),
+            )
+            online_points._log_incomplete_performance(season, performance)
             if leaderboard_result_callback is not None:
                 leaderboard_result_callback(season, totals)
             name = f"{season.name}排行榜"
             status = "最终" if season.final else "正在进行"
             title = f"【炉石萌友小酒馆】双打积分榜{season.name}（{status}）"
-            headers = [
-                "排名", "战网ID", "总分", "分数排名", "参与局数", "局数排名",
-                "场均分(10场以上）",
-            ]
-            rows = online_points.leaderboard_rows(totals)
+            headers = online_points.LEADERBOARD_HEADERS
+            rows = online_points.leaderboard_rows(totals, performance)
             desired = online_points._desired_matrix(title, headers, rows)
             existing = workbook[name] if name in workbook.sheetnames else None
             if not online_points._matrix_equal(existing, desired):

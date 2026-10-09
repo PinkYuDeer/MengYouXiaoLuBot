@@ -60,6 +60,10 @@ DEFAULT_LEGACY_WORKBOOK = ROOT / "data" / "炉石萌友小酒馆【内战积分�
 DEFAULT_ONLINE_CONFIG = ROOT / "config" / "在线积分表.json"
 TIMEZONE = ZoneInfo("Asia/Shanghai")
 ONLINE_WORKBOOK_SCHEMA_VERSION = 15
+LEADERBOARD_HEADERS = [
+    "排名", "战网ID", "总分", "分数排名", "参与局数", "局数排名",
+    "场均分(10场以上）", "胜率", "夺冠", "夺冠率", "成就",
+]
 OVERLAY_COMMENT_MARKER = "weekend_overlay"
 OVERLAY_COMMENT_TEXT = "weekend_overlay: 个人积分（叠加后积分），场均分按个人积分计算"
 OVERLAY_SCORE_RE = re.compile(r"^\s*(\d+)\s*[（(]\s*(\d+)\s*[）)]\s*$")
@@ -161,6 +165,32 @@ class PointTotals:
     games: int = 0
     average_points: int = 0
     average_games: int = 0
+
+
+@dataclass(frozen=True)
+class SeasonPerformance:
+    """Actual placements, independent of awarded overlay points or penalties."""
+
+    games: int = 0
+    ranked_games: int = 0
+    wins: int = 0
+    championships: int = 0
+    longest_win_streak: int = 0
+    longest_championship_streak: int = 0
+    complete: bool = True
+
+    def leaderboard_values(self) -> list[Any]:
+        achievements = []
+        if self.longest_win_streak > 6:
+            achievements.append(f"{self.longest_win_streak}连胜")
+        if self.longest_championship_streak > 2:
+            achievements.append(f"{self.longest_championship_streak}连冠")
+        return [
+            self.wins / self.games if self.complete and self.games else None,
+            self.championships if self.complete else None,
+            self.championships / self.games if self.complete and self.games else None,
+            "、".join(achievements) or None,
+        ]
 
 
 @dataclass(frozen=True)
@@ -840,7 +870,10 @@ def _overlay_records(
     return records
 
 
-def leaderboard_rows(totals: Mapping[str, PointTotals]) -> list[list[Any]]:
+def leaderboard_rows(
+    totals: Mapping[str, PointTotals],
+    performance: Mapping[str, SeasonPerformance] | None = None,
+) -> list[list[Any]]:
     ordered = sorted(totals.items(), key=lambda item: (-item[1].games, -item[1].points, item[0]))
     points = [value.points for _, value in ordered]
     games = [value.games for _, value in ordered]
@@ -865,6 +898,10 @@ def leaderboard_rows(totals: Mapping[str, PointTotals]) -> list[list[Any]]:
                 ),
             ]
         )
+        if performance is not None:
+            # Missing history is unavailable, not a fabricated zero-win season.
+            item = performance.get(battle_id, SeasonPerformance(complete=False))
+            rows[-1].extend(item.leaderboard_values())
     return rows
 
 
@@ -1678,6 +1715,139 @@ def _season_daily_totals(
     return _merge_totals(*sources)
 
 
+def _game_order_key(header: Any, day: date, sheet_name: str, column: int) -> tuple:
+    match = re.search(
+        r"车\d+[_-](\d{2})[-/](\d{2})[_-](\d{2})[-:](\d{2})", str(header)
+    )
+    if match:
+        month, day_number, hour, minute = map(int, match.groups())
+        try:
+            instant = datetime(day.year, month, day_number, hour, minute)
+        except ValueError:
+            instant = datetime.combine(day, time.min)
+    else:
+        instant = datetime.combine(day, time.min)
+    return instant, sheet_name, column
+
+
+def _detail_sheets_performance(
+    workbook: Workbook,
+    sheet_days: Sequence[tuple[str, date]],
+    totals: Mapping[str, PointTotals],
+    *,
+    doubles: bool = False,
+    game_time: Callable[[Any], datetime] | None = None,
+) -> dict[str, SeasonPerformance]:
+    """Read existing game cells once; do not rescan the message database.
+
+    Unknown personal results interrupt streaks. Missing fixed historical games
+    suppress full-season ratios/counts, but a verified automatic-period streak
+    is still a genuine achievement. Non-participation never interrupts a streak.
+    """
+    identities = {normalize_identifier(key): key for key in totals}
+    events: dict[str, list[tuple[tuple, int | None]]] = defaultdict(list)
+    for name, day in sheet_days:
+        sheet = workbook[name]
+        header_row = next(
+            (
+                row for row in range(1, min(4, sheet.max_row) + 1)
+                if "战网id" in normalize_identifier(str(sheet.cell(row, 1).value or ""))
+                or "群昵称" in normalize_identifier(str(sheet.cell(row, 1).value or ""))
+            ),
+            1,
+        )
+        game_end = next(
+            (
+                column - 1 for column in range(2, sheet.max_column + 1)
+                if normalize_identifier(str(sheet.cell(header_row, column).value or ""))
+                in {"积分", "总分", "合计", "局数", "参与局数", "分数排名", "局数排名"}
+            ),
+            sheet.max_column,
+        )
+        rows = [
+            [cell.value for cell in row]
+            for row in sheet.iter_rows(
+                min_row=header_row + 1, max_row=sheet.max_row,
+                min_col=1, max_col=game_end,
+            )
+        ]
+        overlay_indexes = (
+            set() if doubles
+            else _infer_overlay_game_indexes([row[1:] for row in rows], max(0, game_end - 1))
+        )
+        overlay_indexes.update(
+            column - 2 for column in range(2, game_end + 1)
+            if sheet.cell(header_row, column).comment
+            and OVERLAY_COMMENT_MARKER in str(sheet.cell(header_row, column).comment.text or "")
+        )
+        keys = [
+            (game_time(sheet.cell(header_row, column).value), name, column)
+            if game_time is not None
+            else _game_order_key(sheet.cell(header_row, column).value, day, name, column)
+            for column in range(2, game_end + 1)
+        ]
+        for row in rows:
+            battle_id = extract_battle_id(str(row[0] or "")) if row else ""
+            canonical = identities.get(normalize_identifier(battle_id)) if battle_id else None
+            if canonical is None:
+                continue
+            for index, value in enumerate(row[1:]):
+                if _as_number(value) is None:
+                    continue
+                personal = _personal_score(value, overlay=index in overlay_indexes)
+                valid = personal in ({2, 4, 6, 8} if doubles else range(1, 9))
+                events[canonical].append((keys[index], int(personal) if valid else None))
+
+    result = {}
+    for battle_id, expected in totals.items():
+        ordered = sorted(events.get(battle_id, ()), key=lambda item: item[0])
+        ranked = wins = championships = streak = crown_streak = best = best_crown = 0
+        for _, personal in ordered:
+            if personal is None:
+                streak = crown_streak = 0
+                continue
+            ranked += 1
+            won = personal >= (6 if doubles else 5)
+            crowned = personal == 8
+            wins += int(won)
+            championships += int(crowned)
+            streak = streak + 1 if won else 0
+            crown_streak = crown_streak + 1 if crowned else 0
+            best, best_crown = max(best, streak), max(best_crown, crown_streak)
+        result[battle_id] = SeasonPerformance(
+            games=expected.games,
+            ranked_games=ranked,
+            wins=wins,
+            championships=championships,
+            longest_win_streak=best,
+            longest_championship_streak=best_crown,
+            complete=ranked == len(ordered) == expected.games,
+        )
+    return result
+
+
+def _season_daily_performance(
+    workbook: Workbook, season: Season, seasons: Sequence[Season],
+    totals: Mapping[str, PointTotals],
+) -> dict[str, SeasonPerformance]:
+    sheet_days = [
+        (name, day) for name in workbook.sheetnames
+        if (day := _sheet_day(name, seasons)) is not None
+        and season.automatic_start <= day <= season.end
+        and day >= season.start
+    ]
+    return _detail_sheets_performance(workbook, sheet_days, totals)
+
+
+def _log_incomplete_performance(season: Season, performance: Mapping[str, SeasonPerformance]) -> None:
+    missing = sum(not item.complete for item in performance.values())
+    if missing:
+        print(
+            f"  {season.name}：{missing} 人的历史个人名次不完整；胜率、夺冠、夺冠率留空，"
+            "成就仅展示已核实的连续对局。", flush=True,
+        )
+
+
 def _cell_matrix(sheet: Worksheet) -> list[list[Any]]:
     return [
         [sheet.cell(row, column).value for column in range(1, sheet.max_column + 1)]
@@ -1742,11 +1912,11 @@ def _summary_scale_kind(value: Any) -> str | None:
         return "total"
     if header in {"积分排名", "分数排名"}:
         return "rank"
-    if header in {"参与局数", "局数"}:
+    if header in {"参与局数", "局数", "夺冠"}:
         return "games"
     if header == "局数排名":
         return "games_rank"
-    if header.startswith("场均分"):
+    if header.startswith("场均分") or header in {"胜率", "夺冠率"}:
         return "average"
     return None
 
@@ -1834,16 +2004,24 @@ def _replace_sheet(
     if leaderboard:
         fills = [TITLE_FILL, USER_FILL, TOTAL_FILL, RANK_FILL, GAMES_FILL, GAMES_FILL, AVERAGE_FILL]
         widths = [8, 20, 12, 12, 12, 12, 18]
+        for header in headers[7:]:
+            fills.append(GAMES_FILL if header == "夺冠" else "E2EFDA")
+            widths.append(26 if header == "成就" else 12)
         for column, (fill, width) in enumerate(zip(fills, widths, strict=True), start=1):
             sheet.column_dimensions[get_column_letter(column)].width = width
             for row in range(2, sheet.max_row + 1):
                 sheet.cell(row, column).fill = PatternFill("solid", fgColor=fill)
-        for column in range(3, 8):
+        for column in range(3, columns + 1):
             kind = _summary_scale_kind(sheet.cell(2, column).value)
             if kind is not None:
                 sheet.cell(2, column).fill = _summary_header_fill(kind)
         for row in range(3, sheet.max_row + 1):
             sheet.cell(row, 7).number_format = "0.00"
+            for column in range(8, columns + 1):
+                if headers[column - 1] in {"胜率", "夺冠率"}:
+                    sheet.cell(row, column).number_format = "0.0%"
+                elif headers[column - 1] == "夺冠":
+                    sheet.cell(row, column).number_format = "0"
     else:
         sheet.column_dimensions["A"].width = 20
         summary_start = max(2, columns - 2)
@@ -2731,13 +2909,15 @@ def run(
                 continue
             automatic = _season_daily_totals(workbook, season, seasons)
             totals = _merge_totals(legacy_totals.get(season.name, {}), automatic)
+            performance = _season_daily_performance(workbook, season, seasons, totals)
+            _log_incomplete_performance(season, performance)
             totals = apply_game_adjustments(totals, game_adjustments.get(season.name, {}))
             if leaderboard_result_callback is not None:
                 leaderboard_result_callback(season, totals)
-            rows = leaderboard_rows(totals)
+            rows = leaderboard_rows(totals, performance)
             status = "最终" if season.final else "正在进行"
             title = f"【炉石萌友小酒馆】积分榜{season.name}（{status}）"
-            headers = ["排名", "战网ID", "总分", "分数排名", "参与局数", "局数排名", "场均分(10场以上）"]
+            headers = LEADERBOARD_HEADERS
             desired = _desired_matrix(title, headers, rows)
             existing = workbook[name] if name in workbook.sheetnames else None
             if not _matrix_equal(existing, desired):
