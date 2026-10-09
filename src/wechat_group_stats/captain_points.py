@@ -32,6 +32,7 @@ from .online_points import (
     _analyze_rooms,
     _cloud_baseline_is_current,
     _cloud_digest,
+    _cloud_publication_path,
     _cloud_daily_matrices,
     _day_bounds,
     _matrix_equal,
@@ -572,13 +573,14 @@ def run(
         workbook.close()
         _verify(output, expected)
 
-    local_digest = hashlib.sha1(output.read_bytes()).hexdigest()
+    cloud_path = _cloud_publication_path(output, seasons, publication_day=publication_day)
+    local_digest = hashlib.sha1(cloud_path.read_bytes()).hexdigest()
     uploaded = False
     if args.local_only:
         print("  已跳过上传。", flush=True)
     elif not url:
         client = client or KdocsClient()
-        info = client.upload_new(output, name="炉石萌友小酒馆【开车统计】.xlsx")
+        info = client.upload_new(cloud_path, name="炉石萌友小酒馆【开车统计】.xlsx")
         url = str(info.get("link_url") or "").strip()
         _save_config_url(args.online_config, url)
         uploaded = True
@@ -590,7 +592,7 @@ def run(
         info = client.file_info(url)
         remote_digest = str((info.get("hash") or {}).get("sum") or "")
         if args.force or not remote_digest or remote_digest.casefold() != local_digest.casefold():
-            client.replace(info, output)
+            client.replace(info, cloud_path)
             uploaded = True
             print("  已覆盖上传。", flush=True)
         else:
@@ -600,12 +602,13 @@ def run(
         # document path is verified by ``upload_new`` before this state is
         # recorded, so a later run may safely skip historical sheet reads only
         # when Kdocs still reports this exact digest.
-        _record_cloud_baseline(output, url, local_digest)
+        _record_cloud_baseline(output, url, local_digest, published_path=cloud_path)
     print(f"车夫表完成：{output}", flush=True)
     return {
         "date": target_day.isoformat(),
         "season": active.name,
         "output": str(output),
+        "cloud_output": str(cloud_path),
         "url": url,
         "uploaded": uploaded,
         "changed": changed,

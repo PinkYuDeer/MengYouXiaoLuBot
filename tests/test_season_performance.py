@@ -17,6 +17,8 @@ from wechat_group_stats.online_points import (
     Season,
     SeasonPerformance,
     _detail_sheets_performance,
+    _desired_matrix,
+    _matrix_equal,
     _replace_sheet,
     _refresh_leaderboard_summary_style,
     _season_daily_performance,
@@ -186,17 +188,28 @@ class SeasonPerformanceTest(unittest.TestCase):
             leaderboard=True,
         )
         self.assertEqual(sheet.max_column, 13)
-        self.assertEqual(sheet.cell(3, 8).value, 0.5)
-        self.assertEqual(sheet.cell(3, 8).number_format, "0.0%")
-        self.assertEqual(sheet.cell(3, 10).number_format, "0.0%")
-        self.assertEqual(sheet.cell(3, 9).number_format, "0")
+        self.assertEqual(sheet.cell(4, 8).value, 0.5)
+        self.assertEqual(sheet.cell(4, 8).number_format, "0.0%")
+        self.assertEqual(sheet.cell(4, 10).number_format, "0.0%")
+        self.assertEqual(sheet.cell(4, 9).number_format, "0")
         self.assertTrue(sheet.column_dimensions["C"].hidden)
         self.assertEqual(sheet.column_dimensions["B"].width, 20)
         for column in ("K", "L", "M"):
-            self.assertEqual(sheet.column_dimensions[column].width, 14)
-        self.assertEqual(sheet.cell(3, 13).border.bottom.style, "thin")
+            self.assertEqual(sheet.column_dimensions[column].width, 8)
+        self.assertEqual(sheet.cell(4, 13).border.bottom.style, "thin")
         self.assertIsNone(getattr(sheet.cell(1, 13).border.bottom, "style", None))
-        self.assertEqual(sheet.auto_filter.ref, "A2:M3")
+        self.assertEqual(sheet.auto_filter.ref, "A3:M4")
+        self.assertEqual(sheet.freeze_panes, "A4")
+        self.assertEqual(sheet["E2"].value, "局数")
+        self.assertEqual(sheet["G2"].value, "场均分\n(10场以上）")
+        self.assertEqual(sheet["K2"].value, "成就")
+        self.assertEqual([sheet.cell(3, c).value for c in (11, 12, 13)], ["连胜", "连冠", "连八"])
+        self.assertIsNone(sheet["B3"].value)
+        self.assertEqual(sheet.row_dimensions[2].height + sheet.row_dimensions[3].height, 33)
+        self.assertEqual(
+            {str(item) for item in sheet.merged_cells.ranges},
+            {"A1:M1", "K2:M2", *(f"{letter}2:{letter}3" for letter in "ABCDEFGHIJ")},
+        )
 
     def test_achievement_counts_and_three_stop_scales_survive_round_trip(self):
         sheet = _replace_sheet(
@@ -213,11 +226,15 @@ class SeasonPerformanceTest(unittest.TestCase):
         self.addCleanup(saved.close)
         sheet = saved[sheet.title]
         for column, count in ((11, 7), (12, 3), (13, 3)):
-            cell = sheet.cell(3, column)
+            cell = sheet.cell(4, column)
             self.assertEqual(cell.value, count)
             self.assertEqual(cell.data_type, "n")
             self.assertEqual(cell.number_format, "0")
-            self.assertIsNone(sheet.cell(5, column).value)
+            self.assertIsNone(sheet.cell(6, column).value)
+            self.assertEqual(sheet.cell(6, column).fill.fgColor.rgb, "00E7E6E6")
+        self.assertEqual(sheet.column_dimensions["G"].width, 13)
+        self.assertEqual(sheet.column_dimensions["H"].width, 9)
+        self.assertEqual(sheet.column_dimensions["E"].width, 8)
         rules = {str(item.sqref): item.rules[0].colorScale for item in sheet.conditional_formatting}
         for column in ("K", "L", "M"):
             self.assertEqual(
@@ -228,10 +245,20 @@ class SeasonPerformanceTest(unittest.TestCase):
         self.assertEqual(rules["I1:I1048576"], rules["J1:J1048576"])
         self.assertEqual(copy.copy(sheet["I2"].fill), copy.copy(sheet["J2"].fill))
         for column in range(4, 14):
-            letter = sheet.cell(2, column).column_letter
+            header = sheet.cell(3 if column >= 11 else 2, column)
+            letter = header.column_letter
             palette = rules[f"{letter}1:{letter}1048576"].color
             endpoint = palette[0] if column in (4, 6) else palette[-1]
-            self.assertEqual(sheet.cell(2, column).fill.fgColor, endpoint)
+            self.assertEqual(header.fill.fgColor, endpoint)
+        self.assertEqual(sheet["K2"].fill.fgColor.rgb, "FF63BE7B")
+        self.assertFalse(_refresh_leaderboard_summary_style(sheet))
+        self.assertTrue(_matrix_equal(sheet, _desired_matrix(
+            "测试", LEADERBOARD_HEADERS,
+            [[1, PLAYER, 100, 1, 20, 1, 5, 0.5, 3, 0.15, 7, 3, 3],
+             [2, "另一位#5678", 90, 2, 19, 2, 4, 0.4, 2, 0.1, 12, 5, 6],
+             [3, "未达门槛#9012", 8, 3, 1, 3, 8, 1, 1, 1, None, None, None]],
+            leaderboard=True,
+        )))
 
     def test_style_refresh_upgrades_all_blank_achievements_without_rebuild(self):
         sheet = _replace_sheet(
@@ -245,7 +272,7 @@ class SeasonPerformanceTest(unittest.TestCase):
         sheet["J2"].fill = copy.copy(sheet["G2"].fill)
         for column in ("K", "L", "M"):
             del sheet.conditional_formatting[f"{column}1:{column}1048576"]
-            sheet[f"{column}3"].number_format = "General"
+            sheet[f"{column}4"].number_format = "General"
         before = list(sheet.values)
         self.assertTrue(_refresh_leaderboard_summary_style(sheet))
         self.assertEqual(list(sheet.values), before)
@@ -254,6 +281,23 @@ class SeasonPerformanceTest(unittest.TestCase):
         self.assertEqual(len(sheet.conditional_formatting), 11)
         self.assertFalse(_refresh_leaderboard_summary_style(sheet))
         self.assertEqual(len(sheet.conditional_formatting), 11)
+
+    def test_empty_grouped_leaderboard_preserves_headers_and_stable_comparison(self):
+        sheet = _replace_sheet(
+            self.workbook, "S4排行榜", "测试", LEADERBOARD_HEADERS, [],
+            leaderboard=True,
+        )
+        self.assertEqual(sheet.max_row, 3)
+        self.assertEqual(sheet["K2"].value, "成就")
+        self.assertEqual(sheet["K3"].value, "连胜")
+        self.assertEqual(sheet["L3"].value, "连冠")
+        self.assertEqual(sheet["M3"].value, "连八")
+        self.assertNotEqual(sheet["K3"].fill.fgColor.rgb, "00E7E6E6")
+        self.assertEqual(sheet.auto_filter.ref, "A3:M3")
+        self.assertTrue(_matrix_equal(sheet, _desired_matrix(
+            "测试", LEADERBOARD_HEADERS, [], leaderboard=True,
+        )))
+        self.assertFalse(_refresh_leaderboard_summary_style(sheet))
 
 
 if __name__ == "__main__":

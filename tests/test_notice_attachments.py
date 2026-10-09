@@ -153,8 +153,10 @@ class PublishAttachmentsTests(unittest.TestCase):
         anomalies = [{'type': '待确认车', 'location': '2群 / 车01', 'detail': '甲'}] if pending else []
         def main_run(args, **_kwargs):
             points.write_bytes(b'current points')
+            cloud = points.with_name('积分-云端精简版.xlsx')
+            cloud.write_bytes(b'compact points')
             points.with_suffix('.state.json').write_text('{}', encoding='utf-8')
-            return {'output': str(points)}
+            return {'output': str(points), 'cloud_output': str(cloud)}
         def details(**kwargs):
             report = kwargs['audit']
             detail = output / 'points-2-2026-09-01.xlsx'
@@ -169,7 +171,9 @@ class PublishAttachmentsTests(unittest.TestCase):
             return [detail]
         def captain_run(args, **_kwargs):
             captains.write_bytes(b'current captains')
-            return {'output': str(captains), 'anomalies': anomalies}
+            cloud = captains.with_name('队长-云端精简版.xlsx')
+            cloud.write_bytes(b'compact captains')
+            return {'output': str(captains), 'cloud_output': str(cloud), 'anomalies': anomalies}
         def member_run(*, rooms, output):
             output.write_bytes(b'current members')
             return output
@@ -183,10 +187,14 @@ class PublishAttachmentsTests(unittest.TestCase):
             if not local_only:
                 stack.enter_context(patch('wechat_group_stats.linux_service.session_environment', return_value={}))
                 stack.enter_context(patch('wechat_group_stats.linux_service.keyring_unlocked', return_value=True))
-                stack.enter_context(patch.object(online_points, 'KdocsClient'))
+                cloud_client = stack.enter_context(patch.object(online_points, 'KdocsClient'))
                 stack.enter_context(patch('wechat_group_stats.notifications.notify_anomalies', side_effect=fake_notice))
-            return self.execute_fake(stack, base, output, points, captains, main_run, details,
-                                     member_run, captain_run, local_only, fail_details)
+            result = self.execute_fake(stack, base, output, points, captains, main_run, details,
+                                       member_run, captain_run, local_only, fail_details)
+            if not local_only and not fail_details:
+                sent = [call.args[1] for call in cloud_client.return_value.replace.call_args_list]
+                self.assertEqual(sent, [output / '积分-云端精简版.xlsx', output / '队长-云端精简版.xlsx'])
+            return result
 
     def execute_fake(self, stack, base, output, points, captains, main_run, details,
                      member_run, captain_run, local_only, fail_details):
