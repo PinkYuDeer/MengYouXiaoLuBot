@@ -106,6 +106,9 @@ def build_units(
             extra += f"ExecStartPre=/usr/bin/test -f {quote(runtime / 'vnc.pass')}\n"
         if component == "keyring":
             extra += "AmbientCapabilities=CAP_IPC_LOCK\nCapabilityBoundingSet=CAP_IPC_LOCK\nLimitMEMLOCK=16M\n"
+            extra += (
+                f"ExecStartPost={quote(python)} -m wechat_group_stats.linux_keyring --auto-unlock\n"
+            )
         units[f"{PREFIX}-{component}.service"] = (
             f"[Unit]\nDescription=WeChat points native {component}\n"
             f"After=network.target user@{uid}.service {requires}\n"

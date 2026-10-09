@@ -7,6 +7,7 @@ import socket
 import stat
 import struct
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -112,3 +113,80 @@ def unlock_login_keyring(env: dict[str, str], password: str) -> None:
             _unlock_request(connection, password)
     except OSError:
         raise RuntimeError("Cannot reach keyring control service; check wechat-points-keyring.service") from None
+
+
+def load_managed_unlock_secret(path: Path) -> str | None:
+    """Read the optional service unlock key without following a symbolic link."""
+    if os.name != "posix":
+        raise RuntimeError("Managed keyring unlock requires native Linux")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise RuntimeError("Cannot safely open the managed keyring unlock file") from None
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 256):
+            raise RuntimeError("Managed keyring unlock file must belong to the service user and have mode 600")
+        value = os.read(descriptor, 257)
+        if not re.fullmatch(rb"[A-Za-z0-9_-]{48,128}\n?", value):
+            raise RuntimeError("Invalid managed keyring unlock file")
+        return value.decode("ascii").rstrip("\n")
+    finally:
+        os.close(descriptor)
+
+
+def auto_unlock_login_keyring(env: dict[str, str], secret_path: Path) -> bool:
+    """Unlock the existing daemon with the optional service-managed key."""
+    password = load_managed_unlock_secret(secret_path)
+    if password is None:
+        return False
+    try:
+        deadline = time.monotonic() + 10
+        # ExecStartPost can run before the daemon owns its D-Bus name/socket.
+        # Wait for readiness without activating another Secret Service daemon.
+        while True:
+            try:
+                _dbus(env, "/org/freedesktop/DBus", "org.freedesktop.DBus.GetNameOwner",
+                      "org.freedesktop.secrets", destination="org.freedesktop.DBus")
+                ready = (Path(env["GNOME_KEYRING_CONTROL"]) / "control").exists()
+            except RuntimeError:
+                ready = False
+            if ready:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Keyring daemon was not ready for managed unlock")
+            time.sleep(0.1)
+        unlock_login_keyring(env, password)
+    finally:
+        del password
+    if not keyring_unlocked(env):
+        raise RuntimeError("Managed keyring unlock did not expose the login collection")
+    return True
+
+
+def main() -> None:
+    import argparse
+    import sys
+    from .linux_config import ROOT, load_runtime_environment
+    from .linux_service import session_environment
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--auto-unlock", action="store_true", required=True)
+    parser.parse_args()
+    load_runtime_environment()
+    try:
+        unlocked = auto_unlock_login_keyring(
+            session_environment(), ROOT / ".runtime/linux/keyring-unlock.secret",
+        )
+        print("Managed keyring unlock:", "unlocked" if unlocked else "not configured")
+    except Exception as error:
+        # Neither passwords nor raw Secret Service responses may enter logs.
+        print(f"Managed keyring unlock failed ({type(error).__name__}); check private unlock file and keyring service", file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main()
