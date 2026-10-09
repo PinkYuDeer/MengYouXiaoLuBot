@@ -54,7 +54,7 @@ class SeasonPerformanceTest(unittest.TestCase):
     def test_single_win_rate_and_championships(self):
         result = self.analyze([8, 7, 6, 5, 4, 3, 2, 1])
         self.assertTrue(result.complete)
-        self.assertEqual(result.leaderboard_values(), [0.5, 1, 0.125, None])
+        self.assertEqual(result.leaderboard_values(), [0.5, 1, 0.125, None, None, None])
         self.assertEqual(result.longest_win_streak, 4)
 
     def test_doubles_top_two_groups_count_as_wins_for_both_players(self):
@@ -65,11 +65,11 @@ class SeasonPerformanceTest(unittest.TestCase):
             {PLAYER: PointTotals(games=4), other: PointTotals(games=4)}, doubles=True,
         )
         self.assertEqual(results[PLAYER], results[other])
-        self.assertEqual(results[PLAYER].leaderboard_values(), [0.5, 1, 0.25, None])
+        self.assertEqual(results[PLAYER].leaderboard_values(), [0.5, 1, 0.25, None, None, None])
 
     def test_overlay_uses_personal_points_not_pair_total(self):
         result = self.analyze(["8(15)", "4(15)"])
-        self.assertEqual(result.leaderboard_values(), [0.5, 1, 0.5, None])
+        self.assertEqual(result.leaderboard_values(), [0.5, 1, 0.5, None, None, None])
 
     def test_unknown_personal_overlay_result_breaks_streak(self):
         values = [8, 8, 8, 7, 8, 8, 8, 8]
@@ -83,7 +83,7 @@ class SeasonPerformanceTest(unittest.TestCase):
         self.assertEqual(result.ranked_games, 7)
         self.assertEqual(result.longest_win_streak, 4)
         self.assertEqual(result.longest_championship_streak, 4)
-        self.assertEqual(result.leaderboard_values(), [None, None, None, "4连冠"])
+        self.assertEqual(result.leaderboard_values(), [None, None, None, None, "4连冠", None])
 
     def test_streaks_merge_across_days_in_chronological_not_tab_order(self):
         detail(self.workbook, "S4(9.22)", [8] * 4, headers=[f"2群-车{i}_09-22_20-0{i}" for i in range(4)])
@@ -92,7 +92,7 @@ class SeasonPerformanceTest(unittest.TestCase):
         result = _season_daily_performance(
             self.workbook, season, [season], {PLAYER: PointTotals(games=8)},
         )[PLAYER]
-        self.assertEqual(result.leaderboard_values(), [1, 8, 1, "8连胜、8连冠"])
+        self.assertEqual(result.leaderboard_values(), [1, 8, 1, "8连胜", "8连冠", None])
 
     def test_car_times_interleave_rooms_and_chunk_boundaries(self):
         first = [f"2群-车{i:02}_09-21_20-0{i}" for i in range(4)] + ["2群-车05_09-21_20-10"]
@@ -103,7 +103,7 @@ class SeasonPerformanceTest(unittest.TestCase):
             self.workbook, [("first", DAY), ("second", DAY)], {PLAYER: PointTotals(games=8)},
         )[PLAYER]
         self.assertEqual(result.longest_win_streak, 7)
-        self.assertEqual(result.leaderboard_values(), [7 / 8, 0, 0, "7连胜"])
+        self.assertEqual(result.leaderboard_values(), [7 / 8, 0, 0, "7连胜", None, None])
 
     def test_non_participation_does_not_interrupt_personal_streak(self):
         values = [8] * 4 + [None] + [8] * 3
@@ -112,7 +112,7 @@ class SeasonPerformanceTest(unittest.TestCase):
             self.workbook, [("daily", DAY)], {PLAYER: PointTotals(games=7)},
         )[PLAYER]
         self.assertTrue(result.complete)
-        self.assertEqual(result.leaderboard_values()[-1], "7连胜、7连冠")
+        self.assertEqual(result.leaderboard_values()[-3:], ["7连胜", "7连冠", None])
 
     def test_doubles_streak_crosses_the_fiftieth_game_sheet_boundary(self):
         detail(self.workbook, "first50", [2] * 44 + [8] * 6)
@@ -121,7 +121,7 @@ class SeasonPerformanceTest(unittest.TestCase):
             self.workbook, [("first50", DAY), ("next50", DAY)],
             {PLAYER: PointTotals(games=51)}, doubles=True,
         )[PLAYER]
-        self.assertEqual(result.leaderboard_values()[-1], "7连胜、7连冠")
+        self.assertEqual(result.leaderboard_values()[-3:], ["7连胜", "7连冠", "44连八"])
 
     def test_doubles_uses_season_year_when_a_season_crosses_new_year(self):
         season = Season("S5", date(2026, 12, 1), date(2027, 1, 31), date(2026, 12, 1), ())
@@ -132,25 +132,44 @@ class SeasonPerformanceTest(unittest.TestCase):
             {PLAYER: PointTotals(games=8)}, doubles=True,
             game_time=lambda header: _game_column_datetime(header, season),
         )[PLAYER]
-        self.assertEqual(result.leaderboard_values()[-1], "7连胜、7连冠")
+        self.assertEqual(result.leaderboard_values()[-3:], ["7连胜", "7连冠", None])
 
-    def test_achievement_thresholds_are_strict_and_share_one_column(self):
-        self.assertEqual(SeasonPerformance(longest_win_streak=6, longest_championship_streak=2).leaderboard_values()[-1], None)
-        self.assertEqual(SeasonPerformance(longest_win_streak=7, longest_championship_streak=3).leaderboard_values()[-1], "7连胜、3连冠")
+    def test_achievement_thresholds_are_strict_and_have_separate_columns(self):
+        self.assertEqual(SeasonPerformance(longest_win_streak=6, longest_championship_streak=2, longest_eighth_streak=2).leaderboard_values()[-3:], [None, None, None])
+        self.assertEqual(SeasonPerformance(longest_win_streak=7, longest_championship_streak=3, longest_eighth_streak=3).leaderboard_values()[-3:], ["7连胜", "3连冠", "3连八"])
+
+    def test_eighth_streak_counts_only_consecutive_last_places(self):
+        result = self.analyze([1, 1, 1, 2, 1, 1, 1, 1, 8])
+        self.assertEqual(result.longest_eighth_streak, 4)
+        self.assertEqual(result.leaderboard_values()[-3:], [None, None, "4连八"])
+
+    def test_doubles_fourth_group_is_last_place_for_both_players(self):
+        result = self.analyze([2, 2, 2, 4, 2, 2], doubles=True)
+        self.assertEqual(result.longest_eighth_streak, 3)
+        self.assertEqual(result.leaderboard_values()[-1], "3连八")
+
+    def test_unknown_overlay_personal_result_breaks_eighth_streak(self):
+        sheet = detail(self.workbook, "daily", [1, 1, 1, 3, 1, 1])
+        sheet.cell(2, 5).comment = Comment(OVERLAY_COMMENT_MARKER, "test")
+        result = _detail_sheets_performance(
+            self.workbook, [("daily", DAY)], {PLAYER: PointTotals(games=6)},
+        )[PLAYER]
+        self.assertEqual(result.longest_eighth_streak, 3)
+        self.assertFalse(result.complete)
 
     def test_missing_legacy_placements_do_not_fabricate_season_rates(self):
         detail(self.workbook, "daily", [8, 8, 8])
         result = _detail_sheets_performance(
             self.workbook, [("daily", DAY)], {PLAYER: PointTotals(games=100)},
         )[PLAYER]
-        self.assertEqual(result.leaderboard_values(), [None, None, None, "3连冠"])
+        self.assertEqual(result.leaderboard_values(), [None, None, None, None, "3连冠", None])
 
     def test_game_adjustments_do_not_change_rates_or_streaks(self):
         performance = self.analyze([8])
         totals = apply_game_adjustments({PLAYER: PointTotals(8, 1, 8, 1)}, {PLAYER: 10})
         row = leaderboard_rows(totals, {PLAYER: performance})[0]
         self.assertEqual(row[4], 11)
-        self.assertEqual(row[7:], [1, 1, 1, None])
+        self.assertEqual(row[7:], [1, 1, 1, None, None, None])
 
     def test_invalid_scores_do_not_count_as_wins_or_championships(self):
         result = self.analyze([9, 0])
@@ -160,20 +179,21 @@ class SeasonPerformanceTest(unittest.TestCase):
     def test_new_columns_have_numeric_rates_borders_and_same_total_hiding(self):
         sheet = _replace_sheet(
             self.workbook, "S4排行榜", "测试", LEADERBOARD_HEADERS,
-            [[1, PLAYER, 100, 1, 20, 1, 5, 0.5, 3, 0.15, "7连胜、3连冠"]],
+            [[1, PLAYER, 100, 1, 20, 1, 5, 0.5, 3, 0.15, "7连胜", "3连冠", "3连八"]],
             leaderboard=True,
         )
-        self.assertEqual(sheet.max_column, 11)
+        self.assertEqual(sheet.max_column, 13)
         self.assertEqual(sheet.cell(3, 8).value, 0.5)
         self.assertEqual(sheet.cell(3, 8).number_format, "0.0%")
         self.assertEqual(sheet.cell(3, 10).number_format, "0.0%")
         self.assertEqual(sheet.cell(3, 9).number_format, "0")
         self.assertTrue(sheet.column_dimensions["C"].hidden)
         self.assertEqual(sheet.column_dimensions["B"].width, 20)
-        self.assertEqual(sheet.column_dimensions["K"].width, 26)
-        self.assertEqual(sheet.cell(3, 11).border.bottom.style, "thin")
-        self.assertIsNone(getattr(sheet.cell(1, 11).border.bottom, "style", None))
-        self.assertEqual(sheet.auto_filter.ref, "A2:K3")
+        for column in ("K", "L", "M"):
+            self.assertEqual(sheet.column_dimensions[column].width, 14)
+        self.assertEqual(sheet.cell(3, 13).border.bottom.style, "thin")
+        self.assertIsNone(getattr(sheet.cell(1, 13).border.bottom, "style", None))
+        self.assertEqual(sheet.auto_filter.ref, "A2:M3")
 
 
 if __name__ == "__main__":

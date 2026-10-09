@@ -91,6 +91,8 @@ FEEDBACK_DELIVERY_VERIFY_TIMEOUT_SECONDS = 40
 FEEDBACK_QUEUE_RECHECK_SECONDS = 5
 FEEDBACK_HISTORY_LIMIT = 5000
 DEFAULT_PUBLISH_INTERVAL_SECONDS = 6 * 60
+PUBLISH_FAILURE_MAX_ATTEMPTS = 3
+PUBLISH_FAILURE_RECOVERY_SECONDS = 15 * 60
 # A full MCP mirror comparison queries recent source messages for every managed
 # group. It is valuable after startup/recovery, but repeating it before every
 # coalesced realtime upload makes a no-op update wait on five independent UI
@@ -551,6 +553,7 @@ def _new_state(message_rowid: int = 0, recall_rowid: int = 0) -> dict[str, Any]:
         "message_rowid": message_rowid,
         "recall_rowid": recall_rowid,
         "pending": {},
+        "publish_failures": {},
         "last_published_at": 0,
         "ack_attempts": {},
         "feedback_attempts": {},
@@ -791,7 +794,7 @@ def load_state(path: Path) -> dict[str, Any]:
     for key in (
         "ack_attempts", "feedback_attempts", "feedback_delivery", "feedback_classifications",
         "feedback_pool_choices", "processed_messages", "leaderboard_snapshots", "reported_anomalies",
-        "day_snapshots", "scheduled_announcements", "season_cutovers",
+        "day_snapshots", "scheduled_announcements", "season_cutovers", "publish_failures",
     ):
         state.setdefault(key, {})
         if not isinstance(state[key], dict):
@@ -827,6 +830,7 @@ def load_state(path: Path) -> dict[str, Any]:
         state["inflight"] = None
         changed = True
     _validate_pending_v2(state["pending"])
+    _validate_publish_failures(state["publish_failures"])
     _validate_scheduled_announcements(state["scheduled_announcements"])
     _validate_inflight(state["inflight"])
     if _recover_inflight(state, now=int(time.time())):
@@ -1818,14 +1822,20 @@ def _enqueue_due_season_cutover(
 
 
 def _due_batches(state: Mapping[str, Any], now: int) -> list[tuple[str, Mapping[str, Any]]]:
+    failures = state.get("publish_failures", {})
+
+    def due_at(batch: Mapping[str, Any]) -> int:
+        failure = failures.get(str(batch.get("day") or ""), {})
+        return int(failure.get("retry_at") or batch.get("due_at") or 0)
+
     return sorted(
         (
             (key, batch)
             for key, batch in state["pending"].items()
-            if int(batch.get("due_at") or 0) <= now
+            if due_at(batch) <= now
         ),
         key=lambda item: (
-            int(item[1].get("due_at") or 0),
+            due_at(item[1]),
             str(item[1].get("day") or ""),
             str(item[1].get("room_username") or ""),
         ),
@@ -1917,6 +1927,76 @@ def _retry_request_events(
             batch["attempts"] = int(batch.get("attempts") or 0) + 1
             batch["due_at"] = now + retry_seconds
     state["inflight"] = None
+
+
+def _validate_publish_failures(failures: Mapping[str, Any]) -> None:
+    for day, row in failures.items():
+        if (
+            not isinstance(day, str)
+            or re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) is None
+            or not isinstance(row, dict)
+            or any(type(row.get(key)) is not int or row[key] < 0
+                   for key in ("attempts", "first_failed_at", "retry_at"))
+            or type(row.get("exhausted")) is not bool
+            or type(row.get("notified")) is not bool
+            or (row.get("anomaly") is not None and not isinstance(row["anomaly"], dict))
+            or (isinstance(row.get("anomaly"), dict) and any(
+                not isinstance(row["anomaly"].get(key), str)
+                for key in ("type", "location", "detail")
+            ))
+            or type(row.get("notice_retry_at", 0)) is not int
+        ):
+            raise RuntimeError("实时状态字段损坏：publish_failures")
+
+
+def _record_publish_failure(
+    state: dict[str, Any], request: PublishRequest, error: Exception,
+    *, now: int, retry_seconds: int,
+) -> dict[str, Any]:
+    """One failure count per day; new messages cannot reset the retry budget."""
+    failures = state.setdefault("publish_failures", {})
+    row = failures.setdefault(request.day, {
+        "attempts": 0, "first_failed_at": now, "retry_at": now,
+        "exhausted": False, "notified": False, "anomaly": None,
+    })
+    row["attempts"] += 1
+    row["exhausted"] = row["attempts"] >= PUBLISH_FAILURE_MAX_ATTEMPTS
+    row["retry_at"] = now + (
+        max(retry_seconds, PUBLISH_FAILURE_RECOVERY_SECONDS)
+        if row["exhausted"] else retry_seconds
+    )
+    if row["exhausted"] and row["anomaly"] is None:
+        anomaly = _error_anomaly(request.day, request.events, "实时发布", error)
+        anomaly["location"] += " / 故障始于 " + datetime.fromtimestamp(
+            row["first_failed_at"], online_points.TIMEZONE,
+        ).strftime("%H:%M:%S")
+        anomaly["detail"] += (
+            f"；连续 {PUBLISH_FAILURE_MAX_ATTEMPTS} 轮自动尝试已耗尽。"
+            "本地文件与待处理任务已保留，转为每 15 分钟检查恢复。"
+        )
+        row["anomaly"] = anomaly
+    return row
+
+
+async def _send_exhausted_publish_notices(
+    state: dict[str, Any], state_path: Path, settings: Mapping[str, Any], *, now: int,
+) -> bool:
+    changed = False
+    for day, failure in state.get("publish_failures", {}).items():
+        if (not failure["exhausted"] or failure["notified"]
+                or not failure.get("anomaly") or int(failure.get("notice_retry_at") or 0) > now):
+            continue
+        try:
+            status = await _send_anomalies(day, [failure["anomaly"]], settings, state, state_path)
+        except Exception as error:
+            failure["notice_retry_at"] = now + 60
+            print(f"发布最终失败通知暂未完成：{type(error).__name__}；通知将在稍后重试。", flush=True)
+        else:
+            failure["notified"] = status == "sent" or status == "none" or status.startswith("already-attempted:")
+        changed = True
+    if changed:
+        write_json(state_path, state)
+    return changed
 
 
 def _online_payload(path: Path) -> dict[str, Any]:
@@ -2375,7 +2455,11 @@ def _realtime_anomaly_text(
     if types & {"待确认车", "报分对象异常", "报分未形成车次", "队长为空", "队长待确认", "重复列"}:
         lines.extend(["", "处理：请按消息 ID 或原文在对应群核对。"])
     if "实时分析失败" in types:
-        lines.extend(["", "处理：发布任务会自动重试；请检查服务日志及在线文档更新时间。"])
+        exhausted = any("自动尝试已耗尽" in str(row["detail"]) for row in anomalies)
+        lines.extend(["", (
+            "处理：快速自动重试已耗尽；任务已保留并延长间隔检查恢复。请检查服务日志及在线文档更新时间。"
+            if exhausted else "处理：发布任务会自动重试；请检查服务日志及在线文档更新时间。"
+        )])
     return "\n".join(lines)[:1800]
 
 
@@ -5600,11 +5684,17 @@ def _finalize_phase(
                 "location": f"{day} / 计算完成反馈",
                 "detail": f"微信回执失败（{type(error).__name__}），积分文档已完成更新",
             })
-    notification = asyncio.run(
-        _send_anomalies(
-            day, anomalies, settings["notifications"], state, state_path,
+    try:
+        notification = asyncio.run(
+            _send_anomalies(
+                day, anomalies, settings["notifications"], state, state_path,
+            )
         )
-    )
+    except Exception as error:
+        # The documents and local snapshots are already committed. A failed
+        # WeChat notice must never turn that success into another publication.
+        notification = "failed"
+        print(f"积分已完成登记，核查通知未发送：{type(error).__name__}；不重复计算或上传。", flush=True)
     return {
         "published": published,
         "captains": captain_published,
@@ -5648,14 +5738,29 @@ def process_day(
 
 
 def _error_anomaly(day: str, events: Sequence[RealtimeEvent], stage: str, error: Exception) -> dict[str, str]:
-    references = "、".join(
-        f"{event.room_username}/msg-{event.message_key.removeprefix('msg-')}"
-        for event in events[:6]
-    ) or "启动/当前快照"
+    try:
+        labels = {row.room_username: row.label for row in load_room_table(online_points.DEFAULT_ROOMS)}
+    except (OSError, ValueError):
+        labels = {}
+    references = "、".join(dict.fromkeys(
+        (
+            f"{labels.get(event.room_username, event.room_username)}/msg-{event.message_key.removeprefix('msg-')}"
+            if event.kind in {"message", "recall", "manual_void"}
+            else "云端补传" if event.message_key.startswith("kdocs-upload:")
+            else "积分配置刷新" if event.kind == "config"
+            else "定时重算"
+        ) for event in events[:6]
+    )) or "启动/当前快照"
+    if online_points._is_transient_kdocs_error(error):
+        detail = "金山云端接口超时或暂时不可用；云端结果尚待核验，积分消息仍保留"
+    elif isinstance(error, online_points.KdocsError):
+        detail = "金山云端发布失败；请检查授权、配额和在线文档权限"
+    else:
+        detail = f"{stage}失败（{type(error).__name__}）；请检查实时服务日志"
     return {
         "type": "实时分析失败",
         "location": f"{day} / {references}",
-        "detail": f"{stage}失败（{type(error).__name__}）；请检查实时服务日志和正式文档",
+        "detail": detail,
     }
 
 
@@ -6113,6 +6218,11 @@ def serve(
                     retry_seconds=int(realtime["retry_seconds"]),
                     settle_seconds=int(realtime["settle_seconds"]),
                 )
+                failure = state.setdefault("publish_failures", {}).get(request.day)
+                if failure is not None:
+                    failure["retry_at"] = max(
+                        int(failure["retry_at"]), now + int(realtime["retry_seconds"]),
+                    )
                 print("正式发布正在运行，实时重算已顺延。", flush=True)
             except Exception as error:
                 _retry_request_events(
@@ -6122,23 +6232,15 @@ def serve(
                     retry_seconds=int(realtime["retry_seconds"]),
                     settle_seconds=int(realtime["settle_seconds"]),
                 )
-                anomaly = _error_anomaly(
-                    request.day, request.events, "实时重算", error,
+                failure = _record_publish_failure(
+                    state, request, error, now=int(time.time()),
+                    retry_seconds=int(realtime["retry_seconds"]),
                 )
-                try:
-                    asyncio.run(_send_anomalies(
-                        request.day,
-                        [anomaly],
-                        settings["notifications"],
-                        state,
-                        state_path,
-                    ))
-                except Exception as notice_error:
-                    print(f"实时异常通知失败：{type(notice_error).__name__}", flush=True)
                 detail = " ".join(str(error).split())[:300] or "未提供错误详情"
                 print(
                     f"实时重算失败：{type(error).__name__}：{detail}；"
-                    "已保留任务等待重试。",
+                    f"连续失败 {failure['attempts']} 轮；已保留任务，"
+                    + ("快速重试已耗尽，转为间隔恢复。" if failure["exhausted"] else "排队重试，暂不通知群。"),
                     flush=True,
                 )
             else:
@@ -6148,6 +6250,13 @@ def serve(
                     now=now,
                     settle_seconds=int(realtime["settle_seconds"]),
                 )
+                if artifacts.cloud_deferred_until <= 0:
+                    state.setdefault("publish_failures", {}).pop(request.day, None)
+                else:
+                    failure = state.setdefault("publish_failures", {}).get(request.day)
+                    if failure is not None:
+                        # Quota/auth deferral has its own persisted wakeup time.
+                        failure["retry_at"] = artifacts.cloud_deferred_until
                 state["last_published_at"] = int(time.time())
                 observed_input_digest = str(
                     state.get("input_digest") or observed_input_digest
@@ -6169,6 +6278,10 @@ def serve(
                 publish_request = None
                 write_json(state_path, state)
 
+        if state.get("publish_failures"):
+            asyncio.run(_send_exhausted_publish_notices(
+                state, state_path, settings["notifications"], now=now,
+            ))
         due_batches = _due_batches(state, now)
         minimum = int(realtime["minimum_publish_interval_seconds"])
         if (
