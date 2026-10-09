@@ -158,6 +158,21 @@ class NativeConfigurationTests(unittest.TestCase):
                 settings,
             )
 
+    def test_managed_keyring_unlock_runs_only_after_keyring_start(self):
+        units = build_units(PurePosixPath('/opt/wechat-points'), 'wechatpoints', 1001, load_settings())
+        command = ('ExecStartPost="/opt/wechat-points/.venv/bin/python" '
+                   '-m wechat_group_stats.linux_keyring --auto-unlock\n')
+        keyring = units['wechat-points-keyring.service']
+        self.assertIn(command, keyring)
+        self.assertEqual(keyring.count('ExecStartPost='), 1)
+        self.assertIn('UMask=0077', keyring)
+        for name, unit in units.items():
+            if name != 'wechat-points-keyring.service':
+                with self.subTest(unit=name):
+                    self.assertNotIn('--auto-unlock', unit)
+        # The secret stays in its private runtime file, not a service argument.
+        self.assertNotIn('keyring-unlock.secret', keyring)
+
     def test_login_only_passes_known_one_time_link(self):
         url = 'https://mcp-center.wps.cn/kdocs-auth/auth-guide?auth_code=abc-123'
         output = f'login {url}\naccess_token=secret\nhttps://evil.example/?token=secret'
