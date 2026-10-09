@@ -1999,6 +1999,18 @@ async def _send_exhausted_publish_notices(
     return changed
 
 
+def _complete_publish_failure_cycle(
+    state: dict[str, Any], day: str, *, cloud_deferred_until: int,
+) -> None:
+    failures = state.setdefault("publish_failures", {})
+    if cloud_deferred_until <= 0:
+        failures.pop(day, None)
+    elif (failure := failures.get(day)) is not None:
+        # Quota/auth recovery is scheduled by kdocs_pending_days. New scores
+        # must still be calculated locally after the normal quiet window.
+        failure["retry_at"] = 0
+
+
 def _online_payload(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise ValueError(f"在线积分表配置不存在：{path}")
@@ -6250,13 +6262,10 @@ def serve(
                     now=now,
                     settle_seconds=int(realtime["settle_seconds"]),
                 )
-                if artifacts.cloud_deferred_until <= 0:
-                    state.setdefault("publish_failures", {}).pop(request.day, None)
-                else:
-                    failure = state.setdefault("publish_failures", {}).get(request.day)
-                    if failure is not None:
-                        # Quota/auth deferral has its own persisted wakeup time.
-                        failure["retry_at"] = artifacts.cloud_deferred_until
+                _complete_publish_failure_cycle(
+                    state, request.day,
+                    cloud_deferred_until=artifacts.cloud_deferred_until,
+                )
                 state["last_published_at"] = int(time.time())
                 observed_input_digest = str(
                     state.get("input_digest") or observed_input_digest

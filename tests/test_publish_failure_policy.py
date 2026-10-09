@@ -99,6 +99,24 @@ class PublishFailurePolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored['message_rowid'], 123)
         self.assertEqual(restored['pending'], self.state['pending'])
 
+    async def test_quota_local_fallback_does_not_delay_new_scores_until_cloud_recovers(self):
+        failure = self.record(STAMP + 100)
+        realtime._finish_request_events(self.state, self.request, now=STAMP + 110, settle_seconds=60)
+        realtime._complete_publish_failure_cycle(self.state, self.event.day, cloud_deferred_until=STAMP + 86400)
+        realtime.enqueue_events(
+            self.state, [realtime.RealtimeEvent('message', ROOM, 'new', STAMP + 120)],
+            now=STAMP + 120, settle_seconds=60,
+        )
+        self.assertEqual(failure['retry_at'], 0)
+        self.assertEqual(failure['attempts'], 1)
+        self.assertFalse(realtime._due_batches(self.state, STAMP + 179))
+        self.assertEqual(len(realtime._due_batches(self.state, STAMP + 180)), 1)
+
+    async def test_complete_cloud_success_clears_failure_cycle(self):
+        self.record(STAMP + 100)
+        realtime._complete_publish_failure_cycle(self.state, self.event.day, cloud_deferred_until=0)
+        self.assertEqual(self.state['publish_failures'], {})
+
     async def test_invalid_failure_state_is_rejected(self):
         failure = self.record(STAMP + 100)
         failure['attempts'] = '3'
