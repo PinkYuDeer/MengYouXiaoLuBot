@@ -56,6 +56,7 @@ from .points import (
     SCORE_INVALIDATIONS,
     SCORE_MENTION_PROMPT,
     WEEKEND_SCORE_INSTRUCTION,
+    WEEKEND_SPACING_INSTRUCTION,
     AliasRow,
     AliasTable,
     MemberIndex,
@@ -3107,7 +3108,8 @@ def _build_car_command_messages(
             board_header = _scoreboard_header(event, state, note)
             template = (
                 f"{board_header}\n积分叠加日模板{weekend_note} 队长 {captain}\n"
-                f"{WEEKEND_SCORE_INSTRUCTION}\n{pairs}\n{SCORE_MENTION_PROMPT}"
+                f"{WEEKEND_SCORE_INSTRUCTION}\n{WEEKEND_SPACING_INSTRUCTION}\n"
+                f"{pairs}\n{SCORE_MENTION_PROMPT}"
             )
             return intro, template
         ranks = "\n".join(f"第{rank}名:" for rank in "一二三四五六七八")

@@ -52,7 +52,16 @@ SELF_DECLARED_BATTLE_ID_RE = re.compile(
     r"^\s*(?P<name>[^#＃\r\n]{1,64}?)\s*[#＃]\s*(?P<digits>\d{3,12})\s*$"
 )
 WEEKEND_HEADER = "积分叠加日模板"
-WEEKEND_SCORE_INSTRUCTION = "在ID后冒号后填写积分而不是名次！"
+WEEKEND_SCORE_INSTRUCTION = "在ID冒号后填写积分，不是平日名次；"
+WEEKEND_SPACING_INSTRUCTION = "与另一个人名字中间要空一格，感谢配合。"
+WEEKEND_TEMPLATE_HINTS = frozenset(
+    unicodedata.normalize("NFKC", text)
+    for text in (
+        WEEKEND_SCORE_INSTRUCTION,
+        WEEKEND_SPACING_INSTRUCTION,
+        "在ID后冒号后填写积分而不是名次！",
+    )
+)
 SCORE_MENTION_PROMPT = "填好后在此处@我→"
 WEEKEND_HEADER_PREFIX = "积分叠加日"
 WEEKEND_HEADER_RE = re.compile(r"(?:积|计|记)分叠加日(?:模板)?|周末积分车")
@@ -1279,7 +1288,7 @@ def _parse_weekend(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
             BATTLETAG_PAIR_RE.fullmatch(line) is None
             and (
                 _has_weekend_header(line) or line.startswith("队长")
-                or line == WEEKEND_SCORE_INSTRUCTION
+                or line in WEEKEND_TEMPLATE_HINTS
                 or re.fullmatch(r"八排内战 \d{2}-\d{2}_\d{2}:\d{2}_车\d+", line)
             )
         ):

@@ -1178,15 +1178,18 @@ class BotResponseTests(unittest.TestCase):
         self.assertEqual(template.splitlines()[:2], [
             "八排内战 09-13_20:00_车01", "积分叠加日模板 队长 玩家#1234",
         ])
-        self.assertEqual(template.splitlines()[2], "在ID后冒号后填写积分而不是名次！")
+        self.assertEqual(template.splitlines()[2:4], [
+            "在ID冒号后填写积分，不是平日名次；",
+            "与另一个人名字中间要空一格，感谢配合。",
+        ])
         self.assertEqual(template.splitlines()[-1], "填好后在此处@我→")
-        self.assertEqual(template.splitlines()[3:-1], [
+        self.assertEqual(template.splitlines()[4:-1], [
             f"{roster[index]}:  {roster[index + 1]}:" for index in range(0, 8, 2)
         ])
 
         scores = (4, 1, 3, 6, 7, 8, 5, 2)
         filled = "\n".join([
-            *template.splitlines()[:3],
+            *template.splitlines()[:4],
             *(
                 f"{roster[index]}:{scores[index]}  {roster[index + 1]}: {scores[index + 1]}"
                 for index in range(0, 8, 2)
@@ -1239,7 +1242,7 @@ class BotResponseTests(unittest.TestCase):
             "积分叠加日模板 周日欢乐局 队长 玩家#1234",
         )
         filled = "\n".join([
-            *template.splitlines()[:3],
+            *template.splitlines()[:4],
             *(
                 f"{roster[index]}:{index + 1}  {roster[index + 1]}:{index + 2}"
                 for index in range(0, 8, 2)
@@ -1314,9 +1317,12 @@ class BotResponseTests(unittest.TestCase):
         self.assertEqual(template.splitlines()[:2], [
             "八排内战 09-13_20:00_车01", "积分叠加日模板 队长 玩家#1234",
         ])
-        self.assertEqual(template.splitlines()[2], "在ID后冒号后填写积分而不是名次！")
+        self.assertEqual(template.splitlines()[2:4], [
+            "在ID冒号后填写积分，不是平日名次；",
+            "与另一个人名字中间要空一格，感谢配合。",
+        ])
         self.assertEqual(template.splitlines()[-1], "填好后在此处@我→")
-        self.assertEqual(template.splitlines()[3:-1], [
+        self.assertEqual(template.splitlines()[4:-1], [
             f"{roster[index]}:  {roster[index + 1]}:" for index in range(0, 8, 2)
         ])
 
