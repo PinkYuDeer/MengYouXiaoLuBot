@@ -54,6 +54,11 @@ SELF_DECLARED_BATTLE_ID_RE = re.compile(
 WEEKEND_HEADER = "积分叠加日模板"
 WEEKEND_SCORE_INSTRUCTION = "在ID冒号后填写积分，不是平日名次；"
 WEEKEND_SPACING_INSTRUCTION = "与另一个人名字中间要空一格，感谢配合。"
+WEEKEND_RANK_INSTRUCTION = "在冒号后填写*名次*！随机分组结果："
+WEEKEND_RANK_INSTRUCTION_RE = re.compile(
+    r"在冒号后填写\s*\*?名次\*?\s*[!！]\s*随机分组结果\s*[:：]"
+)
+WEEKEND_RANK_ROW_RE = re.compile(r"(?P<id>.+?)\s*[:：]\s*(?P<rank>[1-8]?)\s*")
 WEEKEND_TEMPLATE_HINTS = frozenset(
     unicodedata.normalize("NFKC", text)
     for text in (
@@ -1083,8 +1088,9 @@ def parse_score_message(
     # model from the eight result rows instead of requiring a fixed title:
     # ranked 第一名..第八名 rows are direct points; otherwise try the four
     # two-player score rows used by overlay days.
-    doubles_entries = _parse_doubles(clean_source, member_index)
-    ranked_entries = _parse_weekday(clean_source, member_index)
+    rank_overlay = _weekend_rank_body(clean_source) is not None
+    doubles_entries = [] if rank_overlay else _parse_doubles(clean_source, member_index)
+    ranked_entries = [] if rank_overlay else _parse_weekday(clean_source, member_index)
     if doubles_entries:
         entries = doubles_entries
         template_type = "doubles_ranking"
@@ -1199,6 +1205,13 @@ def recognized_score_participant_count(raw_content: str, content: str) -> int:
     ):
         return 0
     clean_source = MENTION_RE.sub("", normalized)
+    rank_body = _weekend_rank_body(clean_source)
+    if rank_body is not None:
+        return sum(
+            bool(match and match.group("rank"))
+            for line in rank_body.splitlines()
+            for match in (WEEKEND_RANK_ROW_RE.fullmatch(line.strip()),)
+        )
     rank_re = re.compile(
         r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]*\s*(.*?)\s*$"
     )
@@ -1261,6 +1274,12 @@ def is_scoring_candidate_text(
     if not MENTION_RE.search(source) or BOT_MENU_COMMAND_RE.match(source):
         return False
     clean_source = MENTION_RE.sub("", source)
+    rank_body = _weekend_rank_body(clean_source)
+    if rank_body is not None:
+        return sum(
+            WEEKEND_RANK_ROW_RE.fullmatch(line.strip()) is not None
+            for line in rank_body.splitlines()
+        ) == 8
     rank_re = re.compile(
         r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]*\s*.*$"
     )
@@ -1274,7 +1293,33 @@ def is_scoring_candidate_text(
     return ranks == set(range(1, 9))
 
 
+def _weekend_rank_body(source: str) -> str | None:
+    """Only the explicit new instruction changes overlay numbers to ranks."""
+    lines = unicodedata.normalize("NFKC", source).splitlines()
+    for index, line in enumerate(lines):
+        if WEEKEND_RANK_INSTRUCTION_RE.fullmatch(line.strip()):
+            return "\n".join(lines[index + 1:])
+    return None
+
+
 def _parse_weekend(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
+    rank_body = _weekend_rank_body(source)
+    if rank_body is not None:
+        # Keep printed order: consecutive players share one random team.
+        # Require all eight ranks before computing sums so a blank row can
+        # never shift the remaining players into different pairs.
+        rank_lines = [line.strip() for line in rank_body.splitlines() if line.strip()]
+        matches = [WEEKEND_RANK_ROW_RE.fullmatch(line) for line in rank_lines]
+        if len(matches) != 8 or any(not match or not match.group("rank") for match in matches):
+            raise ParseError("invalid_pair_lines", [{"lines": rank_lines}])
+        ranks = [int(match.group("rank")) for match in matches]
+        if set(ranks) != set(range(1, 9)):
+            raise ParseError("ranks_not_1_to_8")
+        source = "\n".join(
+            f"{matches[index].group('id')}:{9 - ranks[index]}  "
+            f"{matches[index + 1].group('id')}:{9 - ranks[index + 1]}"
+            for index in range(0, 8, 2)
+        )
     lines = []
     for raw_line in source.splitlines():
         line = raw_line.strip()

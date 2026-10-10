@@ -12,6 +12,7 @@ from wechat_group_stats.points import (
     AliasTable,
     Member,
     MemberIndex,
+    ParseError,
     ScoreEntry,
     ScoreRecord,
     _build_matrix,
@@ -19,9 +20,11 @@ from wechat_group_stats.points import (
     _template_header,
     analyze_points,
     deduplicate_records,
+    is_scoring_candidate_text,
     load_captain_confirmations,
     load_aliases,
     parse_score_message,
+    recognized_score_participant_count,
     resolve_period,
     save_alias,
     write_aliases,
@@ -131,7 +134,76 @@ class PointTemplateTest(unittest.TestCase):
                         [item.username for item in MEMBERS],
                     )
                     self.assertEqual([entry.rank for entry in record.entries], [9 - score for score in scores])
+                    self.assertEqual([entry.pair_index for entry in record.entries], [1, 1, 2, 2, 3, 3, 4, 4])
                     self.assertEqual([entry.points for entry in record.entries], [5, 5, 9, 9, 15, 15, 7, 7])
+
+    def test_vertical_weekend_ranks_preserve_pairs_and_convert_to_individual_points(self):
+        ranks = [5, 8, 6, 3, 2, 1, 4, 7]
+        for separator in (":", ": ", "："):
+            with self.subTest(separator=separator):
+                groups = [
+                    "\n".join(
+                        f"{MEMBERS[position].room_nickname}{separator}{ranks[position]}"
+                        for position in (index, index + 1)
+                    )
+                    for index in range(0, 8, 2)
+                ]
+                text = (
+                    "八排内战 10-11_00:57_车03\n"
+                    "积分叠加日模板 队长 新无印#5001\n"
+                    "在冒号后填写*名次*！随机分组结果：\n\n"
+                    + "\n\n".join(groups)
+                    + "\n\n填好后在此处@我→@萌友小鹿机器人 "
+                )
+                self.assertEqual(recognized_score_participant_count(text, text), 8)
+                self.assertTrue(is_scoring_candidate_text(text, text))
+                record = parse_score_message(row("rank-weekend", text), self.index)
+                self.assertEqual(record.template_type, "weekend_overlay")
+                self.assertEqual([entry.input_id for entry in record.entries], [
+                    item.room_nickname for item in MEMBERS
+                ])
+                self.assertEqual([entry.rank for entry in record.entries], ranks)
+                self.assertEqual([entry.pair_index for entry in record.entries], [1, 1, 2, 2, 3, 3, 4, 4])
+                self.assertEqual([entry.points for entry in record.entries], [5, 5, 9, 9, 15, 15, 7, 7])
+                hint_only = text.replace("@萌友小鹿机器人 ", "")
+                self.assertFalse(is_scoring_candidate_text(hint_only, hint_only))
+                with self.assertRaises(ParseError):
+                    parse_score_message(row("rank-weekend-without-mention", hint_only), self.index)
+
+    def test_vertical_weekend_invalid_or_duplicate_ranks_never_silently_score(self):
+        for bad_value in ("0", "9", "10", "一", "", "1"):
+            with self.subTest(bad_value=bad_value):
+                values = ["1", bad_value, "3", "4", "5", "6", "7", "8"]
+                text = (
+                    "八排内战 10-11_00:57_车03\n"
+                    "积分叠加日模板 队长 新无印#5001\n"
+                    "在冒号后填写*名次*！随机分组结果：\n\n"
+                    + "\n\n".join(
+                        "\n".join(
+                            f"{MEMBERS[position].room_nickname}:{values[position]}"
+                            for position in (index, index + 1)
+                        )
+                        for index in range(0, 8, 2)
+                    )
+                    + "\n\n填好后在此处@我→@萌友小鹿机器人"
+                )
+                self.assertTrue(is_scoring_candidate_text(text, text))
+                with self.assertRaises(ParseError):
+                    parse_score_message(row("bad-rank-weekend", text), self.index)
+
+    def test_empty_vertical_weekend_board_is_not_a_score_candidate(self):
+        text = (
+            "八排内战 10-11_00:57_车03\n"
+            "积分叠加日模板 队长 新无印#5001\n"
+            "在冒号后填写*名次*！随机分组结果：\n\n"
+            + "\n\n".join(
+                f"{MEMBERS[index].room_nickname}:\n{MEMBERS[index + 1].room_nickname}:"
+                for index in range(0, 8, 2)
+            )
+            + "\n\n填好后在此处@我→@萌友小鹿机器人"
+        )
+        self.assertEqual(recognized_score_participant_count(text, text), 0)
+        self.assertFalse(is_scoring_candidate_text(text, text))
 
     def test_doubles_ranking_gives_teammates_shared_points(self):
         names = [item.room_nickname for item in MEMBERS]

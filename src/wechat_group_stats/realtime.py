@@ -55,8 +55,7 @@ from .points import (
     SCORE_CONFIRMATIONS,
     SCORE_INVALIDATIONS,
     SCORE_MENTION_PROMPT,
-    WEEKEND_SCORE_INSTRUCTION,
-    WEEKEND_SPACING_INSTRUCTION,
+    WEEKEND_RANK_INSTRUCTION,
     AliasRow,
     AliasTable,
     MemberIndex,
@@ -3100,16 +3099,17 @@ def _build_car_command_messages(
             )
             if roster is None:
                 return _weekend_departure_error(), ""
-            pairs = "\n".join(
-                f"{roster[index]}:  {roster[index + 1]}:"
+            shuffled = list(roster)
+            random.Random(seed).shuffle(shuffled)
+            pairs = "\n\n".join(
+                f"{shuffled[index]}:\n{shuffled[index + 1]}:"
                 for index in range(0, 8, 2)
             )
             weekend_note = f" {note}" if note else ""
             board_header = _scoreboard_header(event, state, note)
             template = (
                 f"{board_header}\n积分叠加日模板{weekend_note} 队长 {captain}\n"
-                f"{WEEKEND_SCORE_INSTRUCTION}\n{WEEKEND_SPACING_INSTRUCTION}\n"
-                f"{pairs}\n{SCORE_MENTION_PROMPT}"
+                f"{WEEKEND_RANK_INSTRUCTION}\n\n{pairs}\n\n{SCORE_MENTION_PROMPT}"
             )
             return intro, template
         ranks = "\n".join(f"第{rank}名:" for rank in "一二三四五六七八")

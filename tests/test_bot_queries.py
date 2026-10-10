@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 import sqlite3
 import tempfile
 import unittest
@@ -1171,29 +1172,36 @@ class BotResponseTests(unittest.TestCase):
             sender_room_nickname="玩家#1234",
         )
 
-        response = self.build(event, self.state(leaderboard_row(10, 2)))
+        state = self.state(leaderboard_row(10, 2))
+        response = self.build(event, state)
 
         self.assertTrue(any(response.startswith(text) for text in CAR_DEPART_POOL))
         template = response.split("\n\n", 1)[1]
         self.assertEqual(template.splitlines()[:2], [
             "八排内战 09-13_20:00_车01", "积分叠加日模板 队长 玩家#1234",
         ])
-        self.assertEqual(template.splitlines()[2:4], [
-            "在ID冒号后填写积分，不是平日名次；",
-            "与另一个人名字中间要空一格，感谢配合。",
-        ])
+        self.assertEqual(template.splitlines()[2], "在冒号后填写*名次*！随机分组结果：")
         self.assertEqual(template.splitlines()[-1], "填好后在此处@我→")
-        self.assertEqual(template.splitlines()[4:-1], [
-            f"{roster[index]}:  {roster[index + 1]}:" for index in range(0, 8, 2)
-        ])
+        shuffled = list(roster)
+        random.Random(f"{event.room_username}\0{event.message_key}\0{event.kind}").shuffle(shuffled)
+        expected_groups = "\n\n".join(
+            f"{shuffled[index]}:\n{shuffled[index + 1]}:" for index in range(0, 8, 2)
+        )
+        self.assertEqual(template, "\n".join([
+            *template.splitlines()[:3], "", expected_groups, "", "填好后在此处@我→",
+        ]))
+        self.assertNotEqual(shuffled, roster)
+        repeated_template = self.build(event, state).split("\n\n", 1)[1]
+        self.assertEqual(repeated_template, template)
 
-        scores = (4, 1, 3, 6, 7, 8, 5, 2)
+        ranks = (5, 8, 6, 3, 2, 1, 4, 7)
         filled = "\n".join([
-            *template.splitlines()[:4],
-            *(
-                f"{roster[index]}:{scores[index]}  {roster[index + 1]}: {scores[index + 1]}"
+            *template.splitlines()[:3], "",
+            "\n\n".join(
+                f"{shuffled[index]}:{ranks[index]}\n{shuffled[index + 1]}: {ranks[index + 1]}"
                 for index in range(0, 8, 2)
             ),
+            "",
             template.splitlines()[-1] + "@萌友小鹿机器人 ",
         ])
         parsed = parse_score_message(
@@ -1206,7 +1214,9 @@ class BotResponseTests(unittest.TestCase):
         )
         self.assertEqual(parsed.template_type, "weekend_overlay")
         self.assertEqual(len(parsed.entries), 8)
-        self.assertEqual([entry.rank for entry in parsed.entries], [9 - score for score in scores])
+        self.assertEqual([entry.input_id for entry in parsed.entries], shuffled)
+        self.assertEqual([entry.rank for entry in parsed.entries], list(ranks))
+        self.assertEqual([entry.pair_index for entry in parsed.entries], [1, 1, 2, 2, 3, 3, 4, 4])
         self.assertEqual([entry.points for entry in parsed.entries], [5, 5, 9, 9, 15, 15, 7, 7])
 
     def test_sunday_depart_direct_note_is_kept_and_remains_parseable(self) -> None:
@@ -1242,12 +1252,12 @@ class BotResponseTests(unittest.TestCase):
             "积分叠加日模板 周日欢乐局 队长 玩家#1234",
         )
         filled = "\n".join([
-            *template.splitlines()[:4],
-            *(
-                f"{roster[index]}:{index + 1}  {roster[index + 1]}:{index + 2}"
+            *template.splitlines()[:3], "",
+            "\n\n".join(
+                f"{roster[index]}:{index + 1}\n{roster[index + 1]}:{index + 2}"
                 for index in range(0, 8, 2)
             ),
-            "@萌友小鹿机器人",
+            "", "填好后在此处@我→@萌友小鹿机器人",
         ])
         parsed = parse_score_message(
             {
@@ -1258,6 +1268,8 @@ class BotResponseTests(unittest.TestCase):
             MemberIndex.from_database(self.connection, ROOM),
         )
         self.assertEqual(parsed.template_type, "weekend_overlay")
+        self.assertEqual([entry.rank for entry in parsed.entries], list(range(1, 9)))
+        self.assertEqual([entry.points for entry in parsed.entries], [15, 15, 11, 11, 7, 7, 3, 3])
 
     def test_sunday_depart_refuses_incomplete_relay(self) -> None:
         sunday = int(datetime(2026, 9, 13, 20, 0, tzinfo=TZ).timestamp())
@@ -1317,13 +1329,12 @@ class BotResponseTests(unittest.TestCase):
         self.assertEqual(template.splitlines()[:2], [
             "八排内战 09-13_20:00_车01", "积分叠加日模板 队长 玩家#1234",
         ])
-        self.assertEqual(template.splitlines()[2:4], [
-            "在ID冒号后填写积分，不是平日名次；",
-            "与另一个人名字中间要空一格，感谢配合。",
-        ])
+        self.assertEqual(template.splitlines()[2], "在冒号后填写*名次*！随机分组结果：")
         self.assertEqual(template.splitlines()[-1], "填好后在此处@我→")
-        self.assertEqual(template.splitlines()[4:-1], [
-            f"{roster[index]}:  {roster[index + 1]}:" for index in range(0, 8, 2)
+        shuffled = list(roster)
+        random.Random(f"{event.room_username}\0{event.message_key}\0{event.kind}").shuffle(shuffled)
+        self.assertEqual(template.split("\n\n")[1:-1], [
+            f"{shuffled[index]}:\n{shuffled[index + 1]}:" for index in range(0, 8, 2)
         ])
 
     def test_sunday_relay_preserves_distinct_battletags_with_the_same_name(self) -> None:
