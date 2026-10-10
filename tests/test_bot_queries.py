@@ -1176,15 +1176,16 @@ class BotResponseTests(unittest.TestCase):
         self.assertEqual(template.splitlines()[:2], [
             "八排内战 09-13_20:00_车01", "积分叠加日模板 队长 玩家#1234",
         ])
-        self.assertEqual(template.splitlines()[2:], [
-            f"{roster[index]}  {roster[index + 1]}" for index in range(0, 8, 2)
+        self.assertEqual(template.splitlines()[2], "在ID后冒号后填写积分而不是名次！")
+        self.assertEqual(template.splitlines()[3:], [
+            f"{roster[index]}:  {roster[index + 1]}:" for index in range(0, 8, 2)
         ])
 
         scores = (4, 1, 3, 6, 7, 8, 5, 2)
         filled = "\n".join([
-            *template.splitlines()[:2],
+            *template.splitlines()[:3],
             *(
-                f"{roster[index]} {scores[index]}  {roster[index + 1]} {scores[index + 1]}"
+                f"{roster[index]}:{scores[index]}  {roster[index + 1]}: {scores[index + 1]}"
                 for index in range(0, 8, 2)
             ),
             "@萌友小鹿机器人",
@@ -1199,6 +1200,8 @@ class BotResponseTests(unittest.TestCase):
         )
         self.assertEqual(parsed.template_type, "weekend_overlay")
         self.assertEqual(len(parsed.entries), 8)
+        self.assertEqual([entry.rank for entry in parsed.entries], [9 - score for score in scores])
+        self.assertEqual([entry.points for entry in parsed.entries], [5, 5, 9, 9, 15, 15, 7, 7])
 
     def test_sunday_depart_direct_note_is_kept_and_remains_parseable(self) -> None:
         sunday = int(datetime(2026, 9, 13, 20, 0, tzinfo=TZ).timestamp())
@@ -1233,9 +1236,9 @@ class BotResponseTests(unittest.TestCase):
             "积分叠加日模板 周日欢乐局 队长 玩家#1234",
         )
         filled = "\n".join([
-            *template.splitlines()[:2],
+            *template.splitlines()[:3],
             *(
-                f"{roster[index]} {index + 1}  {roster[index + 1]} {index + 2}"
+                f"{roster[index]}:{index + 1}  {roster[index + 1]}:{index + 2}"
                 for index in range(0, 8, 2)
             ),
             "@萌友小鹿机器人",
@@ -1308,8 +1311,9 @@ class BotResponseTests(unittest.TestCase):
         self.assertEqual(template.splitlines()[:2], [
             "八排内战 09-13_20:00_车01", "积分叠加日模板 队长 玩家#1234",
         ])
-        self.assertEqual(template.splitlines()[2:], [
-            f"{roster[index]}  {roster[index + 1]}" for index in range(0, 8, 2)
+        self.assertEqual(template.splitlines()[2], "在ID后冒号后填写积分而不是名次！")
+        self.assertEqual(template.splitlines()[3:], [
+            f"{roster[index]}:  {roster[index + 1]}:" for index in range(0, 8, 2)
         ])
 
     def test_sunday_relay_preserves_distinct_battletags_with_the_same_name(self) -> None:

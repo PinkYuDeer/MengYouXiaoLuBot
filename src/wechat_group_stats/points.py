@@ -52,8 +52,15 @@ SELF_DECLARED_BATTLE_ID_RE = re.compile(
     r"^\s*(?P<name>[^#＃\r\n]{1,64}?)\s*[#＃]\s*(?P<digits>\d{3,12})\s*$"
 )
 WEEKEND_HEADER = "积分叠加日模板"
+WEEKEND_SCORE_INSTRUCTION = "在ID后冒号后填写积分而不是名次！"
 WEEKEND_HEADER_PREFIX = "积分叠加日"
 WEEKEND_HEADER_RE = re.compile(r"(?:积|计|记)分叠加日(?:模板)?|周末积分车")
+# Full BattleTags and separated personal points make these rows unambiguous,
+# even when a player's name resembles a template header or starts with digits.
+BATTLETAG_PAIR_RE = re.compile(
+    r"(?P<first_id>[^#@\s]+#[0-9]+)(?:[^\S\r\n]*[:：][^\S\r\n]*|[^\S\r\n]+)(?P<first_points>[1-8])"
+    r"[^\S\r\n]+(?P<second_id>[^#@\s]+#[0-9]+)(?:[^\S\r\n]*[:：][^\S\r\n]*|[^\S\r\n]+)(?P<second_points>[1-8])"
+)
 WEEKDAY_HEADER = "八排内战车队"
 # Some rooms identify the ordinary ranking template by group and car number,
 # for example "四群第一车！ 队长 小小彬". It has the same scoring rules as
@@ -1258,8 +1265,12 @@ def _parse_weekend(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
     for raw_line in source.splitlines():
         line = raw_line.strip()
         if not line or (
-            _has_weekend_header(line) or line.startswith("队长")
-            or re.fullmatch(r"八排内战 \d{2}-\d{2}_\d{2}:\d{2}_车\d+", line)
+            BATTLETAG_PAIR_RE.fullmatch(line) is None
+            and (
+                _has_weekend_header(line) or line.startswith("队长")
+                or line == WEEKEND_SCORE_INSTRUCTION
+                or re.fullmatch(r"八排内战 \d{2}-\d{2}_\d{2}:\d{2}_车\d+", line)
+            )
         ):
             continue
         lines.append(line)
@@ -1308,6 +1319,14 @@ def _parse_pair_line(
     line: str,
     member_index: MemberIndex,
 ) -> tuple[tuple[str, int, MatchResult], tuple[str, int, MatchResult]]:
+    explicit_pair = BATTLETAG_PAIR_RE.fullmatch(line.strip())
+    if explicit_pair:
+        first_id, first_points, second_id, second_points = explicit_pair.groups()
+        return (
+            (first_id, int(first_points), member_index.resolve(first_id)),
+            (second_id, int(second_points), member_index.resolve(second_id)),
+        )
+
     digit_positions = [index for index, character in enumerate(line) if character in "12345678"]
     candidates: list[
         tuple[float, tuple[str, int, MatchResult], tuple[str, int, MatchResult]]
