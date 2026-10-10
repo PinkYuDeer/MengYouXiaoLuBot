@@ -996,6 +996,28 @@ class BotResponseTests(unittest.TestCase):
             "#接龙\n八排内战  今晚欢乐局\n队长 玩家#1234\n\n1.玩家#1234",
         )
 
+    def test_default_scoreboard_headers_are_daily_room_scoped_and_retry_stable(self) -> None:
+        state = self.state(leaderboard_row(10, 2))
+        first = self.event("bot_car_depart", key="board-1")
+        second = self.event("bot_car_depart", key="board-2")
+        def title(event, saved=state):
+            return realtime._build_car_command_messages(
+                event, saved, self.connection, aliases_path=self.aliases,
+            )[1].splitlines()[0]
+        self.assertEqual(title(first), "八排内战 09-10_12:00_车01")
+        self.assertEqual(title(second), "八排内战 09-10_12:00_车02")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"state.json"
+            realtime.write_json(path, state)
+            self.assertEqual(title(first, realtime.load_state(path)), "八排内战 09-10_12:00_车01")
+        other = RealtimeEvent(**{**first.__dict__, "room_username": NOTICE_ROOM})
+        self.assertEqual(realtime._scoreboard_header(other, state, ""), "八排内战 09-10_12:00_车01")
+        tomorrow = RealtimeEvent(**{**first.__dict__, "created_at": EVENT_TIME+86400})
+        self.assertEqual(title(tomorrow), "八排内战 09-11_12:00_车01")
+        with mock.patch.object(realtime, "_room_mode", return_value="doubles"):
+            self.assertEqual(title(self.event("bot_car_depart", key="double-board")),
+                             "八排内战 09-10_12:00_车03")
+
     def test_doubles_random_car_uses_complete_relay_and_builds_paired_template(self) -> None:
         roster = ["玩家#1234", *(f"玩家{index}#20{index:02d}" for index in range(2, 9))]
         self.connection.executemany(
@@ -1023,6 +1045,7 @@ class BotResponseTests(unittest.TestCase):
         self.assertEqual(pairing.splitlines()[0], "双打随机分组：")
         self.assertEqual(len(pairing.splitlines()), 5)
         self.assertEqual(template.splitlines(), [
+            "八排内战 09-10_12:00_车01",
             "队长：玩家#1234",
             "第一名:", "第一名:", "第二名:", "第二名:",
             "第三名:", "第三名:", "第四名:", "第四名:",
@@ -1043,7 +1066,7 @@ class BotResponseTests(unittest.TestCase):
         self.assertTrue(any(response.startswith(text) for text in CAR_DEPART_POOL))
         template = response.split("\n\n", 1)[1]
         self.assertEqual(template.splitlines(), [
-            "八排双打  周日双打",
+            "八排内战  周日双打",
             "队长：玩家#1234",
             "第一名:", "第一名:", "第二名:", "第二名:",
             "第三名:", "第三名:", "第四名:", "第四名:",
@@ -1150,14 +1173,16 @@ class BotResponseTests(unittest.TestCase):
 
         self.assertTrue(any(response.startswith(text) for text in CAR_DEPART_POOL))
         template = response.split("\n\n", 1)[1]
-        self.assertEqual(template.splitlines()[0], "积分叠加日模板 队长 玩家#1234")
-        self.assertEqual(template.splitlines()[1:], [
+        self.assertEqual(template.splitlines()[:2], [
+            "八排内战 09-13_20:00_车01", "积分叠加日模板 队长 玩家#1234",
+        ])
+        self.assertEqual(template.splitlines()[2:], [
             f"{roster[index]}  {roster[index + 1]}" for index in range(0, 8, 2)
         ])
 
         scores = (4, 1, 3, 6, 7, 8, 5, 2)
         filled = "\n".join([
-            template.splitlines()[0],
+            *template.splitlines()[:2],
             *(
                 f"{roster[index]} {scores[index]}  {roster[index + 1]} {scores[index + 1]}"
                 for index in range(0, 8, 2)
@@ -1204,11 +1229,11 @@ class BotResponseTests(unittest.TestCase):
 
         template = response.split("\n\n", 1)[1]
         self.assertEqual(
-            template.splitlines()[0],
+            template.splitlines()[1],
             "积分叠加日模板 周日欢乐局 队长 玩家#1234",
         )
         filled = "\n".join([
-            template.splitlines()[0],
+            *template.splitlines()[:2],
             *(
                 f"{roster[index]} {index + 1}  {roster[index + 1]} {index + 2}"
                 for index in range(0, 8, 2)
@@ -1280,8 +1305,10 @@ class BotResponseTests(unittest.TestCase):
         response = self.build(event, self.state(leaderboard_row(10, 2)))
 
         template = response.split("\n\n", 1)[1]
-        self.assertEqual(template.splitlines()[0], "积分叠加日模板 队长 玩家#1234")
-        self.assertEqual(template.splitlines()[1:], [
+        self.assertEqual(template.splitlines()[:2], [
+            "八排内战 09-13_20:00_车01", "积分叠加日模板 队长 玩家#1234",
+        ])
+        self.assertEqual(template.splitlines()[2:], [
             f"{roster[index]}  {roster[index + 1]}" for index in range(0, 8, 2)
         ])
 
