@@ -53,6 +53,7 @@ SELF_DECLARED_BATTLE_ID_RE = re.compile(
 )
 WEEKEND_HEADER = "积分叠加日模板"
 WEEKEND_SCORE_INSTRUCTION = "在ID后冒号后填写积分而不是名次！"
+SCORE_MENTION_PROMPT = "填好后在此处@我→"
 WEEKEND_HEADER_PREFIX = "积分叠加日"
 WEEKEND_HEADER_RE = re.compile(r"(?:积|计|记)分叠加日(?:模板)?|周末积分车")
 # Full BattleTags and separated personal points make these rows unambiguous,
@@ -1055,6 +1056,10 @@ def parse_score_message(
     normalized_source = unicodedata.normalize("NFKC", source)
     if not MENTION_RE.search(normalized_source):
         raise ParseError("missing_required_mention")
+    # Remove only the printed hint, preserving an actual mention (or score
+    # data) appended after its arrow. The original source above still decides
+    # whether the required bot mention exists.
+    score_source = normalized_source.replace(SCORE_MENTION_PROMPT, "")
     # The required mention terminates the score data on its line. Players
     # often append a note after it ("@萌友小鹿机器人 xxx"); retaining that
     # suffix would incorrectly turn the preceding player into "玩家xxx".
@@ -1062,7 +1067,7 @@ def parse_score_message(
         MENTION_RE.split(line, maxsplit=1)[0]
         if MENTION_RE.search(line)
         else line
-        for line in normalized_source.splitlines()
+        for line in score_source.splitlines()
     )
 
     # The required mention selects scoring candidates. Determine the scoring
