@@ -52,13 +52,14 @@ SELF_DECLARED_BATTLE_ID_RE = re.compile(
     r"^\s*(?P<name>[^#＃\r\n]{1,64}?)\s*[#＃]\s*(?P<digits>\d{3,12})\s*$"
 )
 WEEKEND_HEADER = "积分叠加日模板"
+WEEKEND_SCORE_INSTRUCTION = "在ID后冒号后填写积分而不是名次！"
 WEEKEND_HEADER_PREFIX = "积分叠加日"
 WEEKEND_HEADER_RE = re.compile(r"(?:积|计|记)分叠加日(?:模板)?|周末积分车")
 # Full BattleTags and separated personal points make these rows unambiguous,
 # even when a player's name resembles a template header or starts with digits.
 BATTLETAG_PAIR_RE = re.compile(
-    r"(?P<first_id>[^#@\s]+#[0-9]+)[^\S\r\n]+(?P<first_points>[1-8])"
-    r"[^\S\r\n]+(?P<second_id>[^#@\s]+#[0-9]+)[^\S\r\n]+(?P<second_points>[1-8])"
+    r"(?P<first_id>[^#@\s]+#[0-9]+)(?:[^\S\r\n]*[:：][^\S\r\n]*|[^\S\r\n]+)(?P<first_points>[1-8])"
+    r"[^\S\r\n]+(?P<second_id>[^#@\s]+#[0-9]+)(?:[^\S\r\n]*[:：][^\S\r\n]*|[^\S\r\n]+)(?P<second_points>[1-8])"
 )
 RANKED_ENTRY_RE = re.compile(
     r"^第\s*([一二三四五六七八1-8])\s*名\s*[:：]*\s*(.*?)\s*$"
@@ -1273,6 +1274,7 @@ def _parse_weekend(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
             BATTLETAG_PAIR_RE.fullmatch(line) is None
             and (
                 _has_weekend_header(line) or line.startswith("队长")
+                or line == WEEKEND_SCORE_INSTRUCTION
                 or re.fullmatch(r"八排内战 \d{2}-\d{2}_\d{2}:\d{2}_车\d+", line)
             )
         ):

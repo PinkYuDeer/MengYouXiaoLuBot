@@ -106,6 +106,33 @@ class PointTemplateTest(unittest.TestCase):
         self.assertEqual((first.points, second.points), (5, 5))
         self.assertEqual(record.entries[2].member.room_nickname, "wpx52#5003")
 
+    def test_weekend_colon_and_legacy_space_scores_preserve_ids_ranks_and_pair_sums(self):
+        scores = [4, 1, 3, 6, 7, 8, 5, 2]
+        for separator in (":", ": ", "：", " "):
+            for full_ids in (True, False):
+                with self.subTest(separator=separator, full_ids=full_ids):
+                    names = [
+                        item.room_nickname if full_ids else item.room_nickname.split("#", 1)[0]
+                        for item in MEMBERS
+                    ]
+                    pairs = "\n".join(
+                        f"{names[index]}{separator}{scores[index]}  "
+                        f"{names[index + 1]}{separator}{scores[index + 1]}"
+                        for index in range(0, 8, 2)
+                    )
+                    content = (
+                        "八排内战 10-11_20:30_车01\n积分叠加日模板 队长 新无印#5001\n"
+                        f"在ID后冒号后填写积分而不是名次！\n{pairs}\n@萌友小鹿机器人"
+                    )
+                    record = parse_score_message(row("colon-weekend", content), self.index)
+                    self.assertEqual(record.template_type, "weekend_overlay")
+                    self.assertEqual(
+                        [entry.member.username for entry in record.entries],
+                        [item.username for item in MEMBERS],
+                    )
+                    self.assertEqual([entry.rank for entry in record.entries], [9 - score for score in scores])
+                    self.assertEqual([entry.points for entry in record.entries], [5, 5, 9, 9, 15, 15, 7, 7])
+
     def test_doubles_ranking_gives_teammates_shared_points(self):
         names = [item.room_nickname for item in MEMBERS]
         content = "\n".join((
