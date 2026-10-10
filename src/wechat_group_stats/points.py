@@ -1271,7 +1271,10 @@ def _parse_weekend(source: str, member_index: MemberIndex) -> list[ScoreEntry]:
         line = raw_line.strip()
         if not line or (
             BATTLETAG_PAIR_RE.fullmatch(line) is None
-            and (_has_weekend_header(line) or line.startswith("队长"))
+            and (
+                _has_weekend_header(line) or line.startswith("队长")
+                or re.fullmatch(r"八排内战 \d{2}-\d{2}_\d{2}:\d{2}_车\d+", line)
+            )
         ):
             continue
         lines.append(line)

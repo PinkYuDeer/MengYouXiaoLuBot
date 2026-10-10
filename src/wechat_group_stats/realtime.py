@@ -566,6 +566,7 @@ def _new_state(message_rowid: int = 0, recall_rowid: int = 0) -> dict[str, Any]:
         # Last selected wording per random pool.  It is durable so a service
         # restart cannot immediately repeat the last visible reply.
         "feedback_pool_choices": {},
+        "scoreboard_sequences": {},
         "processed_messages": {},
         "leaderboard_snapshots": {},
         "reported_anomalies": {},
@@ -795,6 +796,7 @@ def load_state(path: Path) -> dict[str, Any]:
         "ack_attempts", "feedback_attempts", "feedback_delivery", "feedback_classifications",
         "feedback_pool_choices", "processed_messages", "leaderboard_snapshots", "reported_anomalies",
         "day_snapshots", "scheduled_announcements", "season_cutovers", "publish_failures",
+        "scoreboard_sequences",
     ):
         state.setdefault(key, {})
         if not isinstance(state[key], dict):
@@ -3002,6 +3004,27 @@ def _weekend_departure_error() -> str:
     )
 
 
+def _scoreboard_header(event: RealtimeEvent, state: dict[str, Any], note: str) -> str:
+    """Allocate a durable per-room/day board number, idempotent on retries."""
+    local_time = datetime.fromtimestamp(event.created_at, online_points.TIMEZONE)
+    day = local_time.date().isoformat()
+    sequences = state.setdefault("scoreboard_sequences", {})
+    scope = f"{day}/{event.room_username}"
+    issued = sequences.setdefault(scope, {})
+    if event.message_key not in issued:
+        issued[event.message_key] = max(issued.values(), default=0) + 1
+    number = issued[event.message_key]
+    # Expired interactive commands are never replayed. Retain a week of IDs
+    # to keep retries stable without accumulating the full message history.
+    cutoff = (local_time.date() - timedelta(days=7)).isoformat()
+    for key in list(sequences):
+        if key.split("/", 1)[0] < cutoff:
+            del sequences[key]
+    if note:
+        return f"八排内战  {note}"
+    return f"八排内战 {local_time:%m-%d_%H:%M}_车{number:02d}"
+
+
 def _build_car_command_messages(
     event: RealtimeEvent,
     state: dict[str, Any],
@@ -3047,7 +3070,8 @@ def _build_car_command_messages(
         ranks = "\n".join(
             f"第{rank}名:\n第{rank}名:" for rank in "一二三四"
         )
-        return pairing, f"队长：{captain}\n{ranks}"
+        board_header = _scoreboard_header(event, state, note)
+        return pairing, f"{board_header}\n队长：{captain}\n{ranks}"
     if event.kind == "bot_car_invite":
         intro = _nonrepeating_pool_choice(
             _random_pool("01", CAR_INVITE_POOL), seed, state, "bot-car-invite-intro",
@@ -3062,11 +3086,11 @@ def _build_car_command_messages(
         # not let a Sunday route fall through to the single-mode overlay
         # template: it would award pair sums instead of 8/6/4/2 per player.
         if is_doubles:
-            doubles_header = f"八排双打  {note}" if note else "八排双打"
+            board_header = _scoreboard_header(event, state, note)
             ranks = "\n".join(
                 f"第{rank}名:\n第{rank}名:" for rank in "一二三四"
             )
-            return intro, f"{doubles_header}\n队长：{captain}\n{ranks}"
+            return intro, f"{board_header}\n队长：{captain}\n{ranks}"
         if _is_sunday(event):
             roster = _latest_complete_relay_roster(
                 connection, event, captain, aliases_path=aliases_path,
@@ -3078,10 +3102,12 @@ def _build_car_command_messages(
                 for index in range(0, 8, 2)
             )
             weekend_note = f" {note}" if note else ""
-            template = f"积分叠加日模板{weekend_note} 队长 {captain}\n{pairs}"
+            board_header = _scoreboard_header(event, state, note)
+            template = f"{board_header}\n积分叠加日模板{weekend_note} 队长 {captain}\n{pairs}"
             return intro, template
         ranks = "\n".join(f"第{rank}名:" for rank in "一二三四五六七八")
-        template = f"{header}\n队长 {captain}\n{ranks}"
+        board_header = _scoreboard_header(event, state, note)
+        template = f"{board_header}\n队长 {captain}\n{ranks}"
         return intro, template
     raise ValueError(f"不支持的开车命令事件：{event.kind}")
 
