@@ -54,6 +54,7 @@ from .points import (
     MENTION_RE,
     SCORE_CONFIRMATIONS,
     SCORE_INVALIDATIONS,
+    SCORE_MENTION_PROMPT,
     WEEKEND_SCORE_INSTRUCTION,
     AliasRow,
     AliasTable,
@@ -3072,7 +3073,7 @@ def _build_car_command_messages(
             f"第{rank}名:\n第{rank}名:" for rank in "一二三四"
         )
         board_header = _scoreboard_header(event, state, note)
-        return pairing, f"{board_header}\n队长：{captain}\n{ranks}"
+        return pairing, f"{board_header}\n队长：{captain}\n{ranks}\n{SCORE_MENTION_PROMPT}"
     if event.kind == "bot_car_invite":
         intro = _nonrepeating_pool_choice(
             _random_pool("01", CAR_INVITE_POOL), seed, state, "bot-car-invite-intro",
@@ -3091,7 +3092,7 @@ def _build_car_command_messages(
             ranks = "\n".join(
                 f"第{rank}名:\n第{rank}名:" for rank in "一二三四"
             )
-            return intro, f"{board_header}\n队长：{captain}\n{ranks}"
+            return intro, f"{board_header}\n队长：{captain}\n{ranks}\n{SCORE_MENTION_PROMPT}"
         if _is_sunday(event):
             roster = _latest_complete_relay_roster(
                 connection, event, captain, aliases_path=aliases_path,
@@ -3106,12 +3107,12 @@ def _build_car_command_messages(
             board_header = _scoreboard_header(event, state, note)
             template = (
                 f"{board_header}\n积分叠加日模板{weekend_note} 队长 {captain}\n"
-                f"{WEEKEND_SCORE_INSTRUCTION}\n{pairs}"
+                f"{WEEKEND_SCORE_INSTRUCTION}\n{pairs}\n{SCORE_MENTION_PROMPT}"
             )
             return intro, template
         ranks = "\n".join(f"第{rank}名:" for rank in "一二三四五六七八")
         board_header = _scoreboard_header(event, state, note)
-        template = f"{board_header}\n队长 {captain}\n{ranks}"
+        template = f"{board_header}\n队长 {captain}\n{ranks}\n{SCORE_MENTION_PROMPT}"
         return intro, template
     raise ValueError(f"不支持的开车命令事件：{event.kind}")
 
