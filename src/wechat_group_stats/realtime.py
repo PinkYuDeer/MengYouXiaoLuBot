@@ -2354,27 +2354,29 @@ def _event_anomalies(
             captain_id = str(car.get("captain_id") or "").strip()
             captain_battle_id = str(car.get("captain_battle_id") or "").strip()
             if status.startswith("待确认") or car.get("scoring_hold_reason"):
-                missing = "、".join(pending_ids) if pending_ids else "身份或模板结构待确认"
+                hold_reason = str(car.get("scoring_hold_reason") or "").strip()
+                if hold_reason:
+                    detail = f"暂停计分：{hold_reason}"
+                elif pending_ids:
+                    detail = f"本车有 {len(pending_ids)} 人次未登记：{'、'.join(pending_ids)}"
+                else:
+                    detail = status or "身份或模板结构待确认"
                 anomalies.append({
                     "type": "报分对象异常" if car.get("scoring_hold_reason") else "待确认车",
                     "location": location,
-                    "detail": (
-                        f"本车有 {len(pending_ids)} 人次未登记：{missing}；"
-                        f"状态：{status or '待确认'}"
-                    ),
+                    "detail": detail,
                 })
             if not captain_id:
                 anomalies.append({
                     "type": "队长为空",
                     "location": location,
-                    "detail": f"本车有 {len(pending_ids)} 人次未登记；没有可用的队长信号",
+                    "detail": "没有可用的队长信号",
                 })
             elif not captain_battle_id:
                 anomalies.append({
                     "type": "队长待确认",
                     "location": location,
                     "detail": (
-                        f"本车有 {len(pending_ids)} 人次未登记；"
                         f"识别到昵称 {captain_id}，但没有唯一战网ID"
                     ),
                 })

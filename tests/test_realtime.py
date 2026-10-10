@@ -2405,8 +2405,30 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
             datetime(2026, 9, 9).date(),
         )
         self.assertEqual(len(anomalies), 1)
-        self.assertIn("本车有 1 人次未登记：选手8", anomalies[0]["detail"])
+        self.assertEqual("本车有 1 人次未登记：选手8", anomalies[0]["detail"])
         self.assertNotIn("队长", anomalies[0]["detail"])
+
+    def test_pending_car_notice_preserves_hold_and_captain_issues_without_repeating_players(self) -> None:
+        car = {
+            "scoring_status": "待确认：柒月十五", "pending_ids": ["柒月十五"],
+            "captain_id": "队长", "captain_battle_id": "",
+            "final_message": {"message_key": "score"},
+        }
+        result = {"room_username": ROOM, "car_table": [car]}
+        def audit():
+            return _event_anomalies([result], [], datetime(2026, 10, 10).date())
+        issues = audit()
+        self.assertEqual(sum(row["detail"].count("柒月十五") for row in issues), 1)
+        self.assertEqual(issues[1]["detail"], "识别到昵称 队长，但没有唯一战网ID")
+        car["captain_id"] = ""
+        self.assertEqual(audit()[1]["detail"], "没有可用的队长信号")
+        car["scoring_hold_reason"] = "仍使用旧报分对象"
+        self.assertEqual(audit()[0]["detail"], "暂停计分：仍使用旧报分对象")
+        self.assertEqual(audit()[0]["type"], "报分对象异常")
+        car["scoring_hold_reason"] = ""
+        car["pending_ids"] = []
+        car["scoring_status"] = "待确认：模板结构不完整"
+        self.assertEqual(audit()[0]["detail"], "待确认：模板结构不完整")
 
     def test_recall_feedback_distinguishes_unprocessed_and_scored(self) -> None:
         event = RealtimeEvent("recall", ROOM, "score", 200)
