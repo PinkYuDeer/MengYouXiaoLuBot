@@ -67,8 +67,8 @@ WEEKEND_TEMPLATE_HINTS = frozenset(
         "在ID后冒号后填写积分而不是名次！",
     )
 )
-SCORE_MENTION_PROMPT = "填好后在此处@我→"
-SCORE_MENTION_PROMPT_RE = re.compile(r"(?m)^[^\S\r\n]*填好后在此处(?:@我)?(?:→)?")
+SCORE_MENTION_PROMPT = "所有人填好后在此处@我→"
+SCORE_MENTION_PROMPT_RE = re.compile(r"(?m)^[^\S\r\n]*(?:所有人)?填好后在此处(?:@我)?(?:→)?")
 WEEKEND_HEADER_PREFIX = "积分叠加日"
 WEEKEND_HEADER_RE = re.compile(r"(?:积|计|记)分叠加日(?:模板)?|周末积分车")
 # Full BattleTags and separated personal points make these rows unambiguous,
