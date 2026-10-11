@@ -180,7 +180,11 @@ class PointTemplateTest(unittest.TestCase):
             "八排内战 10-11_10:02_车08\n积分叠加日模板 队长 新无印#5001\n"
             f"在冒号后填写*名次*！随机分组结果：\n\n{groups}\n\n"
         )
-        for hint in ("填好后在此处", "填好后在此处@我", "填好后在此处@我→", "填好后在此处→"):
+        for hint in (
+            "填好后在此处", "填好后在此处@我", "填好后在此处@我→", "填好后在此处→",
+            "所有人填好后在此处", "所有人填好后在此处@我",
+            "所有人填好后在此处@我→", "所有人填好后在此处→",
+        ):
             with self.subTest(hint=hint):
                 text = body + hint + "@萌友小鹿机器人 备注"
                 self.assertTrue(is_scoring_candidate_text(text, text))

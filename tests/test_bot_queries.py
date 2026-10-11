@@ -1050,7 +1050,7 @@ class BotResponseTests(unittest.TestCase):
             "队长：玩家#1234",
             "第一名:", "第一名:", "第二名:", "第二名:",
             "第三名:", "第三名:", "第四名:", "第四名:",
-            "填好后在此处@我→",
+            "所有人填好后在此处@我→",
         ])
         self.assertTrue(all(name in pairing for name in roster))
 
@@ -1072,7 +1072,7 @@ class BotResponseTests(unittest.TestCase):
             "队长：玩家#1234",
             "第一名:", "第一名:", "第二名:", "第二名:",
             "第三名:", "第三名:", "第四名:", "第四名:",
-            "填好后在此处@我→",
+            "所有人填好后在此处@我→",
         ])
         self.assertNotIn("积分叠加日模板", template)
 
@@ -1112,7 +1112,7 @@ class BotResponseTests(unittest.TestCase):
         ])
         self.assertEqual(
             template.splitlines()[2:],
-            [*(f"第{rank}名:" for rank in "一二三四五六七八"), "填好后在此处@我→"],
+            [*(f"第{rank}名:" for rank in "一二三四五六七八"), "所有人填好后在此处@我→"],
         )
 
     def test_car_depart_direct_note_overrides_latest_invite_note(self) -> None:
@@ -1181,14 +1181,14 @@ class BotResponseTests(unittest.TestCase):
             "八排内战 09-13_20:00_车01", "积分叠加日模板 队长 玩家#1234",
         ])
         self.assertEqual(template.splitlines()[2], "在冒号后填写*名次*！随机分组结果：")
-        self.assertEqual(template.splitlines()[-1], "填好后在此处@我→")
+        self.assertEqual(template.splitlines()[-1], "所有人填好后在此处@我→")
         shuffled = list(roster)
         random.Random(f"{event.room_username}\0{event.message_key}\0{event.kind}").shuffle(shuffled)
         expected_groups = "\n\n".join(
             f"{shuffled[index]}:\n{shuffled[index + 1]}:" for index in range(0, 8, 2)
         )
         self.assertEqual(template, "\n".join([
-            *template.splitlines()[:3], "", expected_groups, "", "填好后在此处@我→",
+            *template.splitlines()[:3], "", expected_groups, "", "所有人填好后在此处@我→",
         ]))
         self.assertNotEqual(shuffled, roster)
         repeated_template = self.build(event, state).split("\n\n", 1)[1]
@@ -1257,7 +1257,7 @@ class BotResponseTests(unittest.TestCase):
                 f"{roster[index]}:{index + 1}\n{roster[index + 1]}:{index + 2}"
                 for index in range(0, 8, 2)
             ),
-            "", "填好后在此处@我→@萌友小鹿机器人",
+            "", "所有人填好后在此处@我→@萌友小鹿机器人",
         ])
         parsed = parse_score_message(
             {
@@ -1330,7 +1330,7 @@ class BotResponseTests(unittest.TestCase):
             "八排内战 09-13_20:00_车01", "积分叠加日模板 队长 玩家#1234",
         ])
         self.assertEqual(template.splitlines()[2], "在冒号后填写*名次*！随机分组结果：")
-        self.assertEqual(template.splitlines()[-1], "填好后在此处@我→")
+        self.assertEqual(template.splitlines()[-1], "所有人填好后在此处@我→")
         shuffled = list(roster)
         random.Random(f"{event.room_username}\0{event.message_key}\0{event.kind}").shuffle(shuffled)
         self.assertEqual(template.split("\n\n")[1:-1], [
