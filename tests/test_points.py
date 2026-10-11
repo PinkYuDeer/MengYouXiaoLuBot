@@ -170,6 +170,29 @@ class PointTemplateTest(unittest.TestCase):
                 with self.assertRaises(ParseError):
                     parse_score_message(row("rank-weekend-without-mention", hint_only), self.index)
 
+    def test_vertical_weekend_footer_edits_preserve_real_mention(self):
+        groups = "\n\n".join(
+            f"{MEMBERS[index].room_nickname}:{index + 1}\n"
+            f"{MEMBERS[index + 1].room_nickname}:{index + 2}"
+            for index in range(0, 8, 2)
+        )
+        body = (
+            "八排内战 10-11_10:02_车08\n积分叠加日模板 队长 新无印#5001\n"
+            f"在冒号后填写*名次*！随机分组结果：\n\n{groups}\n\n"
+        )
+        for hint in ("填好后在此处", "填好后在此处@我", "填好后在此处@我→", "填好后在此处→"):
+            with self.subTest(hint=hint):
+                text = body + hint + "@萌友小鹿机器人 备注"
+                self.assertTrue(is_scoring_candidate_text(text, text))
+                parsed = parse_score_message(row("footer-edit", text), self.index)
+                self.assertEqual([entry.rank for entry in parsed.entries], list(range(1, 9)))
+                self.assertEqual([entry.points for entry in parsed.entries], [15, 15, 11, 11, 7, 7, 3, 3])
+                self.assertEqual([entry.pair_index for entry in parsed.entries], [1, 1, 2, 2, 3, 3, 4, 4])
+                self.assertEqual(parsed.source_text, text)
+                with self.assertRaises(ParseError) as error:
+                    parse_score_message(row("hint-without-bot", body + hint), self.index)
+                self.assertEqual(error.exception.reason, "missing_required_mention")
+
     def test_vertical_weekend_invalid_or_duplicate_ranks_never_silently_score(self):
         for bad_value in ("0", "9", "10", "一", "", "1"):
             with self.subTest(bad_value=bad_value):

@@ -68,6 +68,7 @@ WEEKEND_TEMPLATE_HINTS = frozenset(
     )
 )
 SCORE_MENTION_PROMPT = "填好后在此处@我→"
+SCORE_MENTION_PROMPT_RE = re.compile(r"(?m)^[^\S\r\n]*填好后在此处(?:@我)?(?:→)?")
 WEEKEND_HEADER_PREFIX = "积分叠加日"
 WEEKEND_HEADER_RE = re.compile(r"(?:积|计|记)分叠加日(?:模板)?|周末积分车")
 # Full BattleTags and separated personal points make these rows unambiguous,
@@ -1073,7 +1074,7 @@ def parse_score_message(
     # Remove only the printed hint, preserving an actual mention (or score
     # data) appended after its arrow. The original source above still decides
     # whether the required bot mention exists.
-    score_source = normalized_source.replace(SCORE_MENTION_PROMPT, "")
+    score_source = SCORE_MENTION_PROMPT_RE.sub("", normalized_source)
     # The required mention terminates the score data on its line. Players
     # often append a note after it ("@萌友小鹿机器人 xxx"); retaining that
     # suffix would incorrectly turn the preceding player into "玩家xxx".
