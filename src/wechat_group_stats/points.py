@@ -149,6 +149,14 @@ def extract_battle_id(value: str) -> str:
     return f"{match.group(1).strip()}#{match.group(2)}"
 
 
+def _identity_lookup_key(value: str) -> str:
+    """Keep the BattleTag boundary: Player1#234 is not Player#1234."""
+    if battle_id := extract_battle_id(value):
+        name, suffix = battle_id.rsplit("#", 1)
+        return f"{normalize_identifier(name)}#{suffix}"
+    return normalize_identifier(value)
+
+
 @dataclass(frozen=True)
 class AliasRow:
     template_id: str
@@ -188,9 +196,9 @@ def _deduplicate_alias_rows(rows: Iterable[AliasRow]) -> tuple[AliasRow, ...]:
     seen: set[tuple[str, str, str]] = set()
     for row in rows:
         key = (
-            normalize_identifier(row.template_id),
-            normalize_identifier(row.room_nickname_id),
-            normalize_identifier(row.battle_id),
+            _identity_lookup_key(row.template_id),
+            _identity_lookup_key(row.room_nickname_id),
+            _identity_lookup_key(row.battle_id),
         )
         if key in seen:
             continue
@@ -206,8 +214,8 @@ def _room_nickname_keys(room_nickname: str) -> tuple[str, ...]:
     written before that rule was introduced working.
     """
     keys = (
-        normalize_identifier(room_nickname),
-        normalize_identifier(extract_battle_id(room_nickname)),
+        _identity_lookup_key(room_nickname),
+        _identity_lookup_key(extract_battle_id(room_nickname)),
         normalize_identifier(room_id(room_nickname)),
     )
     return tuple(dict.fromkeys(key for key in keys if key))
@@ -240,12 +248,20 @@ class Member:
 
     @property
     def score_identity_key(self) -> str:
-        battle_id = normalize_identifier(self.battle_id)
+        battle_id = _identity_lookup_key(self.battle_id)
         return f"battle:{battle_id}" if battle_id else f"wechat:{self.username}"
 
     @property
     def display_name(self) -> str:
         return self.battle_id or self.room_nickname or self.global_nickname or self.remark or self.username
+
+    def matches_battle_id(self, value: str) -> bool:
+        """Match a full tag, retaining intentional room-to-main-account aliases."""
+        key = _identity_lookup_key(extract_battle_id(value))
+        return bool(key) and key in {
+            _identity_lookup_key(self.battle_id),
+            _identity_lookup_key(extract_battle_id(self.room_nickname)),
+        }
 
 
 @dataclass(frozen=True)
@@ -273,16 +289,16 @@ class MemberIndex:
         self._refresh_members_by_username()
         self.alias_table = _coerce_alias_table(aliases)
         self.aliases = {
-            normalize_identifier(key): value
+            _identity_lookup_key(key): value
             for key, value in self.alias_table.template_aliases.items()
         }
         self.alias_rows = {
-            normalize_identifier(row.template_id): row
+            _identity_lookup_key(row.template_id): row
             for row in self.alias_table.rows
             if row.template_id
         }
         room_aliases = {
-            normalize_identifier(key): value
+            _identity_lookup_key(key): value
             for key, value in self.alias_table.room_aliases.items()
         }
         preferred_battle_ids: dict[str, str] = {}
@@ -338,11 +354,11 @@ class MemberIndex:
         # particular, a stale non-empty room nickname would otherwise keep
         # producing invalid_configured_alias until the next invocation.
         self.aliases = {
-            normalize_identifier(key): value
+            _identity_lookup_key(key): value
             for key, value in self.alias_table.template_aliases.items()
         }
         self.alias_rows = {
-            normalize_identifier(row.template_id): row
+            _identity_lookup_key(row.template_id): row
             for row in self.alias_table.rows
             if row.template_id
         }
@@ -488,15 +504,16 @@ class MemberIndex:
         key = normalize_identifier(matchable_input)
         if not key:
             return MatchResult(input_id, None, "empty", 0.0)
-        cached = self._resolve_cache.get(key)
+        lookup_key = _identity_lookup_key(matchable_input)
+        cached = self._resolve_cache.get(lookup_key)
         if cached is not None:
             return replace(cached, input_id=input_id)
 
         def remember(result: MatchResult) -> MatchResult:
-            self._resolve_cache[key] = result
+            self._resolve_cache[lookup_key] = result
             return result
 
-        alias_row = self.alias_rows.get(key)
+        alias_row = self.alias_rows.get(lookup_key)
         if alias_row:
             member = (
                 self._resolve_room_nickname_id(alias_row.room_nickname_id)
@@ -508,7 +525,7 @@ class MemberIndex:
                 # even when this room has never seen the player's account.
                 # Keep a separate scoring-only identity: do not invent a
                 # WeChat username/nickname or add it to fuzzy member search.
-                username = f"alias:{normalize_identifier(battle_id)}"
+                username = f"alias:{_identity_lookup_key(battle_id)}"
                 member = self.members_by_username.setdefault(
                     username,
                     Member(username, "", "", "", "", False, battle_id),
@@ -524,8 +541,9 @@ class MemberIndex:
             ))
 
         scored: dict[str, tuple[float, str, Member]] = {}
+        explicit_battle_id = extract_battle_id(matchable_input)
         for member in self.members:
-            score, method = self._score_member(key, member)
+            score, method = self._score_member(key, member, explicit_battle_id)
             if score <= 0:
                 continue
             previous = scored.get(member.username)
@@ -548,7 +566,7 @@ class MemberIndex:
             scored = local_exact
         elif not any(candidate[0] >= 0.75 for candidate in scored.values()):
             for member in self.fallback_members:
-                score, method = self._score_member(key, member)
+                score, method = self._score_member(key, member, explicit_battle_id)
                 if score <= 0:
                     continue
                 previous = scored.get(member.username)
@@ -589,7 +607,15 @@ class MemberIndex:
         return remember(MatchResult(input_id, best_member, best_method, best_score))
 
     def _resolve_override(self, target: str) -> Member | None:
-        normalized_target = normalize_identifier(target)
+        normalized_target = _identity_lookup_key(target)
+        if battle_id := extract_battle_id(target):
+            # A complete BattleTag must never fall back to a contact name,
+            # its bare name or a numeric prefix (#123 differs from #1234).
+            # Alias enrichment must not rebind a namesake account.
+            return self._coalesce_scoring_identity(
+                member for member in self.members
+                if member.matches_battle_id(battle_id)
+            )
         exact_matches = [
             member
             for member in self.members
@@ -607,9 +633,8 @@ class MemberIndex:
         if exact_match or exact_matches:
             return exact_match
 
-        # A room nickname may append a note after its BattleTag, for example
-        # “萌萌酱#51887（群主小号）”.  A configured alias containing the full
-        # BattleTag should still bind when that prefix identifies one member.
+        # Legacy suffix-less targets may be prefixes of a longer room name.
+        # Complete BattleTags were handled above with an exact tag comparison.
         prefix_matches = [
             member
             for member in self.members
@@ -635,12 +660,12 @@ class MemberIndex:
         Older tables stored only the part before "#", so a unique prefix match
         is still accepted as a fallback.
         """
-        normalized_target = normalize_identifier(target)
+        normalized_target = _identity_lookup_key(target)
         if not normalized_target:
             return None
         for candidate in (
-            lambda member: normalize_identifier(member.room_nickname),
-            lambda member: normalize_identifier(extract_battle_id(member.room_nickname)),
+            lambda member: _identity_lookup_key(member.room_nickname),
+            lambda member: _identity_lookup_key(extract_battle_id(member.room_nickname)),
             lambda member: normalize_identifier(room_id(member.room_nickname)),
         ):
             matches = [
@@ -665,7 +690,13 @@ class MemberIndex:
         )[0]
 
     @staticmethod
-    def _score_member(key: str, member: Member) -> tuple[float, str]:
+    def _score_member(
+        key: str, member: Member, explicit_battle_id: str = "",
+    ) -> tuple[float, str]:
+        if explicit_battle_id:
+            if not member.matches_battle_id(explicit_battle_id):
+                return 0.0, ""
+            return 0.99, "room_nickname_exact"
         base = normalize_identifier(room_id(member.room_nickname))
         full = normalize_identifier(member.room_nickname)
         other_values = {
@@ -1575,7 +1606,16 @@ class RelaySnapshot:
         return self.entries[0] if self.entries else ""
 
 
-def _template_header(source: str) -> tuple[str, str, str] | None:
+def _template_header(
+    source: str, *, preserve_battle_id: bool = False,
+) -> tuple[str, str, str] | None:
+    def captain_identity(value: str) -> str:
+        return (
+            extract_battle_id(value)
+            if preserve_battle_id and extract_battle_id(value)
+            else normalize_identifier(room_id(value))
+        )
+
     def captain_and_car(header: str, *, legacy_number: bool = True) -> tuple[str, str]:
         captain_part = header.split("队长", 1)[1] if "队长" in header else ""
         captain_part = captain_part.strip().lstrip(":：").strip()
@@ -1586,7 +1626,7 @@ def _template_header(source: str) -> tuple[str, str, str] | None:
             captain_part,
         )
         if ordinal:
-            return normalize_identifier(room_id(ordinal.group(1))), ordinal.group(2)
+            return captain_identity(ordinal.group(1)), ordinal.group(2)
         # Match labels may follow the captain name, for example
         # "队长 大白鼠 bo5 第一局". They identify the game rather than the
         # captain and must not poison captain resolution.
@@ -1597,11 +1637,11 @@ def _template_header(source: str) -> tuple[str, str, str] | None:
             flags=re.IGNORECASE,
         )
         if round_suffix:
-            return normalize_identifier(room_id(round_suffix.group(1))), ""
+            return captain_identity(round_suffix.group(1)), ""
         # A formal BattleTag after 队长 is an identity, not a legacy car
         # number. Keep only its name part for the captain-ID column.
         if extract_battle_id(captain_part):
-            return normalize_identifier(room_id(captain_part)), ""
+            return captain_identity(captain_part), ""
         car_match = re.match(r"^(.*?)(\d{3})$", normalize(captain_part))
         if car_match and legacy_number:
             return normalize_identifier(car_match.group(1)), car_match.group(2)
@@ -1653,13 +1693,16 @@ def _template_header(source: str) -> tuple[str, str, str] | None:
 def _car_captain_id(
     source: str,
     relay_chain: list[RelaySnapshot],
+    *,
+    preserve_battle_id: bool = False,
 ) -> str:
     """Resolve captain from an explicit template value, then relay player No. 1."""
-    header = _template_header(source)
+    header = _template_header(source, preserve_battle_id=preserve_battle_id)
     if header and header[1]:
         return header[1]
     if relay_chain:
-        return room_id(_chain_roster(relay_chain).captain_id).strip()
+        captain = _chain_roster(relay_chain).captain_id
+        return captain if preserve_battle_id else room_id(captain).strip()
     # A score table can be relayed by another player.  With neither an explicit
     # captain nor a usable relay, leave the captain pending instead of guessing
     # from the final message sender.
@@ -1741,6 +1784,9 @@ def _parse_relay_snapshots(
 
 
 def _identifier_similarity(left: str, right: str) -> float:
+    left_battle_id, right_battle_id = extract_battle_id(left), extract_battle_id(right)
+    if left_battle_id and right_battle_id:
+        return float(_identity_lookup_key(left_battle_id) == _identity_lookup_key(right_battle_id))
     left_key = normalize_identifier(left)
     right_key = normalize_identifier(room_id(right))
     if not left_key or not right_key:
@@ -2087,6 +2133,10 @@ def _context_evidence_for_entry(
                         f"邻近接龙名单命中 {relay.entries[index]}",
                     )
                 )
+    if explicit_battle_id := extract_battle_id(entry.input_id):
+        # A bare relay/sender label can suggest a namesake despite a full tag
+        # in the score. Validate the resolved member, not just the label.
+        evidence = [item for item in evidence if item[0].matches_battle_id(explicit_battle_id)]
     return evidence
 
 
@@ -2124,6 +2174,8 @@ def _infer_single_pending_from_relay(
     evidence = f"接龙8人减去已识别7人，唯一剩余 {member.display_name}"
     pending_index = pending_indexes[0]
     pending_entry = entries[pending_index]
+    if extract_battle_id(pending_entry.input_id) and not member.matches_battle_id(pending_entry.input_id):
+        return entries
     # A duplicate score row is deliberately left pending even when the relay
     # identifies the omitted eighth player. The score report itself assigned
     # two placements to one player, so silently substituting the relay member
@@ -3232,6 +3284,7 @@ def _captain_battle_id(
     match = member_index.resolve(captain_id)
     if match.member and match.member.battle_id:
         return match.member.battle_id
+    explicit_battle_id = extract_battle_id(captain_id)
     # The captain normally appears among the eight final score entries.  This
     # also covers historical members who are no longer present in the current
     # room-member snapshot but whose BattleTag was resolved from the message.
@@ -3239,13 +3292,19 @@ def _captain_battle_id(
         if (
             entry.member
             and entry.member.battle_id
+            and (not explicit_battle_id or entry.member.matches_battle_id(explicit_battle_id))
             and _identifier_similarity(captain_id, entry.input_id) >= 0.72
         ):
             return entry.member.battle_id
     if relay_chain:
         # The first relay entry is the captain and is usually written in full.
         roster_captain = _chain_roster(relay_chain).captain_id
-        if _identifier_similarity(captain_id, roster_captain) >= 0.72:
+        if (
+            (not explicit_battle_id or _identifier_similarity(
+                explicit_battle_id, extract_battle_id(roster_captain),
+            ) == 1.0)
+            and _identifier_similarity(captain_id, roster_captain) >= 0.72
+        ):
             relay_match = member_index.resolve(roster_captain)
             if relay_match.member and relay_match.member.battle_id:
                 return relay_match.member.battle_id
@@ -3340,7 +3399,8 @@ def _build_car_table_payloads(
                 "scoring_hold_reason": record.scoring_hold_reason,
                 "captain_id": captain_id,
                 "captain_battle_id": confirmed_captain or _captain_battle_id(
-                    captain_id, related_relays, member_index, record.entries
+                    _car_captain_id(record.source_text, related_relays, preserve_battle_id=True),
+                    related_relays, member_index, record.entries
                 ),
                 "relay_duration_seconds": relay_duration_seconds,
                 "final_message": message_payload(final_row),
