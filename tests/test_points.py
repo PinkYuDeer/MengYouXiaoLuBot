@@ -16,6 +16,7 @@ from wechat_group_stats.points import (
     ScoreEntry,
     ScoreRecord,
     _build_matrix,
+    _captain_battle_id,
     _deduplicate_same_input_ids,
     _template_header,
     analyze_points,
@@ -400,7 +401,7 @@ class PointTemplateTest(unittest.TestCase):
 
         self.assertIsNotNone(match.member)
         self.assertEqual(match.method, "confirmed_alias")
-        self.assertEqual(match.member.score_identity_key, "battle:怜墨酱5756")
+        self.assertEqual(match.member.score_identity_key, "battle:怜墨酱#5756")
 
     def test_duplicate_battletag_accounts_share_deduplication_identity(self):
         first = Member("wxid_main", "怜墨酱#5756", "", "", "", True)
@@ -774,6 +775,64 @@ class PointTemplateTest(unittest.TestCase):
         self.assertEqual(match.method, "invalid_configured_alias")
         self.assertEqual(match.confidence, 0.0)
 
+    def test_old_alias_cannot_rebind_new_namesake_or_rewrite_alias_csv(self):
+        old = Member("old", "一叶知秋#514773", "", "", "", True)
+        new = Member("new", "一叶知秋#521608", "", "", "", True)
+        aliases = AliasTable((AliasRow("一叶知秋", old.room_nickname, old.battle_id),))
+        for local, fallback in (([new], []), ([new], [old]), ([old, new], [])):
+            with self.subTest(local=local, fallback=fallback):
+                index = MemberIndex(local, aliases, fallback_members=fallback)
+                self.assertEqual(index.alias_table, aliases)
+                self.assertEqual(index.resolve(new.battle_id).member.battle_id, new.battle_id)
+                self.assertEqual(index.resolve("一叶知秋").member.battle_id, old.battle_id)
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory)/"aliases.csv"
+                    write_aliases(path, index.alias_table)
+                    self.assertEqual(load_aliases(path), aliases)
+
+    def test_explicit_battletag_never_fuzzy_matches_another_suffix(self):
+        old = Member("old", "一叶知秋#514773", "", "", "", True)
+        for input_id in ("一叶知秋#521608", "一叶知秋＃521608", "一叶知秋#5147739"):
+            with self.subTest(input_id=input_id):
+                index = MemberIndex([old])
+                self.assertIsNone(index.resolve(input_id).member)
+                self.assertIsNone(index.resolve_override_target(input_id))
+
+    def test_explicit_cross_room_battletag_beats_local_namesake(self):
+        old = Member("old", "一叶知秋#514773", "", "", "", True)
+        new = Member("new", "一叶知秋＃521608（新人）", "", "", "", True)
+        index = MemberIndex([old], fallback_members=[new])
+        self.assertEqual(index.resolve("一叶知秋 # 521608").member.battle_id, "一叶知秋#521608")
+
+    def test_explicit_alt_account_tag_keeps_deliberate_alias_mapping(self):
+        alt = Member("alt", "小号#5222", "", "", "", True)
+        aliases = AliasTable((AliasRow("小号模板", alt.room_nickname, "主号#5111"),))
+        index = MemberIndex([alt], aliases)
+        self.assertEqual(index.resolve(alt.room_nickname).member.battle_id, "主号#5111")
+
+    def test_battletag_separator_distinguishes_numeric_names_and_cache_entries(self):
+        first = Member("first", "Player1#234", "", "", "", True)
+        second = Member("second", "Player#1234", "", "", "", True)
+        index = MemberIndex([first, second])
+        for item in (first, second, first, second):
+            self.assertEqual(index.resolve(item.battle_id).member.username, item.username)
+        self.assertNotEqual(first.score_identity_key, second.score_identity_key)
+        self.assertIsNone(MemberIndex([first]).resolve(second.battle_id).member)
+        aliases = AliasTable((AliasRow(first.battle_id, first.battle_id, first.battle_id),))
+        self.assertEqual(MemberIndex([second], aliases).resolve(second.battle_id).member.username, "second")
+
+    def test_contact_names_and_bare_score_entry_cannot_override_captain_tag(self):
+        old = Member("old", "一叶知秋#514773", "一叶知秋#521608", "", "", True)
+        index = MemberIndex([old], {"一叶知秋": old.battle_id})
+        self.assertIsNone(index.resolve("一叶知秋#521608").member)
+        entry = ScoreEntry("一叶知秋", old, 1, 8, None, "confirmed_alias", 1.0)
+        self.assertEqual(_captain_battle_id("一叶知秋#521608", [], index, [entry]), "")
+        new = Member("new", "一叶知秋#521608", old.battle_id, "", "", True)
+        aliases = AliasTable((AliasRow("一叶知秋", old.battle_id, old.battle_id),))
+        index = MemberIndex([new], aliases)
+        self.assertEqual(index.alias_table, aliases)
+        self.assertEqual(index.resolve(new.battle_id).member.battle_id, new.battle_id)
+
     def test_absent_alias_survives_enrichment_and_csv_writeback(self):
         absent = AliasRow("凌波微步", "", "凌波微步#5893")
         aliases = AliasTable((absent, AliasRow("别名", "", MEMBERS[0].battle_id)))
@@ -955,6 +1014,57 @@ class PointAnalysisTest(unittest.TestCase):
 
     def tearDown(self):
         self.connection.close()
+
+    def test_namesake_score_and_captain_keep_explicit_new_battletag(self):
+        old_id, new_id = "一叶知秋#514773", "一叶知秋#521608"
+        self.connection.execute(
+            "insert into group_members values (?, ?, ?, ?, ?, ?, ?)",
+            (ROOM, "new", new_id, "", "", "", 1),
+        )
+        names = [new_id, *[m.room_nickname for m in MEMBERS[1:]]]
+        text = f"队长 {new_id}\n" + "\n".join(
+            f"第{rank}名:{name}" for rank, name in zip("一二三四五六七八", names)
+        ) + "\n@隐蔽之裤#566925"
+        self.connection.execute(
+            "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (ROOM, "new-score", "new", new_id, 1000, 1, text, text, 1, 1, ""),
+        )
+        for trust in (False, True):
+            with self.subTest(trust=trust):
+                result = analyze_points(self.connection, ROOM, 0, 2000,
+                    timezone=ZoneInfo("Asia/Shanghai"), trust_context=trust,
+                    aliases=AliasTable((AliasRow("一叶知秋", old_id, old_id),)))
+                scored = {r["群昵称"]:r for r in result["points_table"]["rows"]}
+                self.assertIn(new_id, scored)
+                self.assertNotIn(old_id, scored)
+                self.assertEqual(result["car_table"][0]["captain_battle_id"], new_id)
+
+    def test_explicit_missing_suffix_is_not_replaced_by_namesake_relay(self):
+        old_id, new_id = "一叶知秋#514773", "一叶知秋#521608"
+        self.connection.execute(
+            "insert into group_members values (?, ?, ?, ?, ?, ?, ?)",
+            (ROOM, "old", old_id, "", "", "", 1),
+        )
+        names = [new_id, *[m.room_nickname for m in MEMBERS[1:]]]
+        final = "队长 新无印\n" + "\n".join(
+            f"第{rank}名:{name}" for rank, name in zip("一二三四五六七八", names)
+        ) + "\n@隐蔽之裤#566925"
+        for relay_name in (old_id, "一叶知秋"):
+            with self.subTest(relay_name=relay_name):
+                roster = [relay_name, *names[1:]]
+                relay = "#接龙\n八排内战\n队长 新无印\n" + "\n".join(
+                    f"{i}. {name}" for i, name in enumerate(roster, 1)
+                )
+                self.connection.execute("delete from messages")
+                self.connection.executemany(
+                    "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(ROOM, key, "old", old_id, stamp, 1, text, text, 1, 1, "")
+                     for key, stamp, text in (("relay", 800, relay), ("final", 1000, final))],
+                )
+                result = analyze_points(self.connection, ROOM, 0, 2000,
+                    timezone=ZoneInfo("Asia/Shanghai"), trust_context=True)
+                self.assertEqual(result["car_table"][0]["pending_ids"], [new_id])
+                self.assertNotIn(old_id, {r["群昵称"] for r in result["points_table"]["rows"]})
 
     def _cross_room_message(self, room, key, stamp, *, names=None, valid=1,
                             mention="@隐蔽之裤#566925"):
