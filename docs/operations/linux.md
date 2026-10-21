@@ -135,11 +135,26 @@ systemctl is-active wechat-points-publish.timer   # 应为 inactive
 成员活跃度统计是独立任务，输出 `outputs/activity/微信群成员活跃度统计.xlsx`。在同一配置文件的
 `[activity]` 中分别设置 `enabled`、`time`、`rooms` 和 `trust`。时间支持 `HH:MM` 或
 `HH:MM:SS`；活跃度统计当前为每天北京时间 `00:00:01`，并允许服务器停机后补跑。然后重新执行
-`bash tools/linux/install_services.sh`。也可随时手工执行：
+`bash tools/linux/install_services.sh`。
+
+活跃度任务不重新解析历史报分。发言数据从采集库聚合；内战场次、最后内战时间和未打内战名单
+复用 `data/linux/realtime-snapshots/` 的每日积分快照，早期缺少快照的日期读取已有分群日表。
+保留用户统计、仅七天用户统计、未发言名单、未打内战名单四张表；缺失覆盖会明确提示，
+不会把未统计当成零场。`trust` 参数仅为旧命令兼容保留，不改变已经登记的快照结果。
+默认发言统计截至运行时刻，内战统计截至昨日末，避免午夜任务等待当天尚未生成的快照；
+表内分别注明统计区间。显式传入 `--date` 时，两项均截至所选日期末。
+
+`activity.service` 和 `publish.service` 共享 `wechat-points-batch.slice` 的整机 85% CPU 上限。
+例如两核服务器生成 `CPUQuota=170%`（systemd 的 100% 表示一核），两个任务同时运行也共用
+这个额度，至少不占用剩余 15% 的 CPU 容量。实时服务、采集服务和微信客户端位于该限制之外；
+这不是对其他系统进程的资源承诺。重新安装服务时按当前可用 CPU 核数生成额度。
+手工运行 Python/发布脚本不会自动加入此 slice，需要限额时使用对应 systemd 服务入口。
 
 `activity.send_to_group = true` 时，生成后将 Excel 发到内幕群（0群），不上传金山文档。
 同一天成功发送后不重复发送；回执不明确时先人工核查，不自动重试。命令行仅生成本地文件，
 加 `--send-to-group` 才发群；发送记录位于 `data/linux/activity-delivery.json`。
+
+也可随时手工执行：
 
 ```bash
 systemctl start wechat-points-activity.service
