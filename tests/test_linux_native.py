@@ -20,6 +20,24 @@ from wechat_group_stats.notifications import notify_anomalies, resolve_recipient
 
 
 class NativeConfigurationTests(unittest.TestCase):
+    def test_batch_jobs_share_cpu_ceiling_and_leave_realtime_outside(self):
+        for cores in (1, 2, 4):
+            with self.subTest(cores=cores):
+                units = build_units(
+                    PurePosixPath('/opt/wechat-points'), 'wechatpoints', 1001,
+                    load_settings(), cpu_count=cores,
+                )
+                self.assertIn(f'CPUQuota={85 * cores}%\n', units['wechat-points-batch.slice'])
+                for job in ('activity', 'publish'):
+                    self.assertIn('Slice=wechat-points-batch.slice\n', units[f'wechat-points-{job}.service'])
+                    self.assertNotIn('CPUQuota=', units[f'wechat-points-{job}.service'])
+                for job in ('realtime', 'bot', 'wechat'):
+                    self.assertNotIn('Slice=wechat-points-batch.slice', units[f'wechat-points-{job}.service'])
+        for invalid in (0, -1, True, 1.5):
+            with self.assertRaisesRegex(ValueError, 'cpu_count'):
+                build_units(PurePosixPath('/opt/wechat-points'), 'wechatpoints', 1001,
+                            load_settings(), cpu_count=invalid)
+
     def test_login_approval_list_is_validated_and_old_config_stays_supported(self):
         from wechat_group_stats.linux_config import DEFAULT_CONFIG
         source = DEFAULT_CONFIG.read_text(encoding='utf-8')

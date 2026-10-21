@@ -53,6 +53,7 @@ def build_units(
     settings: dict[str, Any],
     *,
     user_home: Path | None = None,
+    cpu_count: int | None = None,
 ) -> dict[str, str]:
     if not root.is_absolute() or re.search(r"[\s:%]", str(root)):
         raise ValueError("Native project path must be absolute, without whitespace, colon or percent")
@@ -60,6 +61,10 @@ def build_units(
         raise ValueError("Invalid service user")
     if uid <= 0:
         raise ValueError("Run WeChat as a dedicated non-root user")
+    if cpu_count is None:
+        cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    if isinstance(cpu_count, bool) or not isinstance(cpu_count, int) or cpu_count < 1:
+        raise ValueError("cpu_count must be a positive integer")
     runtime = root / ".runtime/linux"
     python = root / ".venv/bin/python"
     configured_data_root = str(settings["runtime"].get("wechat_data_root", "")).strip()
@@ -82,6 +87,14 @@ def build_units(
         f"Environment={quote('YOLO_CONFIG_DIR=' + str(runtime / 'ultralytics'))}",
     ])
     units: dict[str, str] = {}
+    # systemd 100% means one core. Both batch jobs share this ceiling so
+    # concurrent runs cannot each consume 85% of the entire machine.
+    batch_slice = f"{PREFIX}-batch.slice"
+    units[batch_slice] = (
+        "[Unit]\nDescription=WeChat batch jobs shared CPU budget\n\n"
+        "[Slice]\nCPUAccounting=yes\n"
+        f"CPUQuota={cpu_count * 85}%\n"
+    )
     prerequisites = {
         "xvfb": "",
         "desktop": f"{PREFIX}-xvfb.service",
@@ -148,6 +161,7 @@ def build_units(
         f"Requisite={PREFIX}-bot.service {PREFIX}-keyring.service\n\n"
         f"[Service]\nType=oneshot\nUser={user}\nWorkingDirectory={root}\n{env}\n"
         "UMask=0077\nNoNewPrivileges=true\nNice=10\nTimeoutStartSec=2h\n"
+        f"Slice={batch_slice}\nCPUAccounting=yes\n"
         f"ExecStart={quote(python)} -m wechat_group_stats.linux_pipeline publish --scheduled\n"
     )
     schedule = settings["schedule"]
@@ -170,6 +184,7 @@ def build_units(
         f"After={PREFIX}-bot.service\nRequisite={PREFIX}-bot.service\n\n"
         f"[Service]\nType=oneshot\nUser={user}\nWorkingDirectory={root}\n{env}\n"
         "UMask=0077\nNoNewPrivileges=true\nNice=10\nTimeoutStartSec=2h\n"
+        f"Slice={batch_slice}\nCPUAccounting=yes\n"
         f"ExecStart={' '.join(quote(item) for item in activity_args)}\n"
     )
     units[f"{PREFIX}-activity.timer"] = (
