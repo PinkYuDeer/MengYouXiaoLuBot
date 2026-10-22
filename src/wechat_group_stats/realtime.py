@@ -1154,7 +1154,17 @@ def _parse_quoted_void_reference(raw_content: str) -> QuotedVoidReference | None
     if refermsg is None:
         return None
     server_id = str(refermsg.findtext("svrid") or "").strip()
-    quoted_room = str(refermsg.findtext("fromusr") or "").strip()
+    # Desktop quotes may put the original author's wxid in fromusr, with an
+    # empty chatusr. Only an explicit @chatroom is a room constraint; the
+    # authoritative target lookup below is always scoped to the receiving room.
+    quoted_rooms = {
+        value.strip()
+        for value in (refermsg.findtext("fromusr") or "", refermsg.findtext("chatusr") or "")
+        if value.strip().endswith("@chatroom")
+    }
+    if len(quoted_rooms) > 1:
+        return None
+    quoted_room = next(iter(quoted_rooms), "")
     if not re.fullmatch(r"[1-9]\d{5,24}", server_id):
         return None
     quoted_content = str(refermsg.findtext("content") or "")
