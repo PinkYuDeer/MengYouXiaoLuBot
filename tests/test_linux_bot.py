@@ -9,6 +9,8 @@ from wechat_group_stats.linux_bot import (
     active_wechat_account_dir,
     decode_config_cipher_keys,
     extract_native_relay_title,
+    extract_native_quote_text,
+    native_quote_message_factory_class,
     native_relay_message_factory_class,
     native_message_sender_class,
     native_ocr_processor_class,
@@ -327,6 +329,62 @@ class NativeSqlCipherTests(unittest.TestCase):
                                    "数据库读取失败", (), None)
         self.assertFalse(filter_.filter(noisy))
         self.assertTrue(filter_.filter(useful))
+
+
+class NativeQuoteTests(unittest.TestCase):
+    def test_missing_contact_prefix_does_not_prevent_quote_decoding(self):
+        xml = (
+            'wxid_missing:\n<?xml version="1.0"?>\n<msg><appmsg>'
+            '<title>作废</title><type>57</type><refermsg>'
+            '<svrid>3678123583506840967</svrid><fromusr>wxid_missing</fromusr>'
+            '<chatusr/><displayname>玩家#521608</displayname>'
+            '<content>第一名:玩家\n第五名:x\n@萌友小鹿机器人</content>'
+            '<msgsource>&lt;msgsource&gt;&lt;atuserlist&gt;wxid_bot&lt;/atuserlist&gt;'
+            '&lt;/msgsource&gt;</msgsource></refermsg></appmsg></msg>\n'
+        )
+        self.assertEqual(
+            extract_native_quote_text(xml),
+            '作废\n引用：玩家#521608: 第一名:玩家\n第五名:x\n@萌友小鹿机器人',
+        )
+
+    def test_keeps_raw_metadata_and_does_not_resolve_nested_quotes(self):
+        class Base:
+            def create(self, message, user_info, db, contact, room):
+                return SimpleNamespace(
+                    local_type=message[2], message_content=message[12], content='old',
+                    server_id=message[1], real_sender_id=message[4], contact=contact,
+                )
+
+        row = [None] * 18
+        row[:6] = [25081, 6578396117222222903, 244813135921, 1, 1236, 1792653332]
+        row[12] = 'wxid_missing:\n<msg><appmsg><title>作废</title><type>57</type></appmsg></msg>'
+        row[15] = 0
+        database = SimpleNamespace()  # No referenced-message lookup is needed.
+        factory = native_quote_message_factory_class(Base)()
+        result = factory.create(tuple(row), None, database, None, None)
+        self.assertEqual(result.content, '作废')
+        self.assertEqual(result.message_content, row[12])
+        self.assertEqual(result.local_type, 244813135921)
+        self.assertEqual(result.real_sender_id, 1236)
+        self.assertIsNone(result.contact)
+        row[12] = 'wxid_missing:\n<msg><appmsg><title>作废'
+        with self.assertLogs('wechat_group_stats.linux_bot', level='WARNING'):
+            result = factory.create(tuple(row), None, database, None, None)
+        self.assertEqual(result.content, '')
+        self.assertEqual(result.message_content, row[12])
+
+    def test_does_not_decode_other_types_or_repair_invalid_xml(self):
+        for raw in (
+            '<msg><appmsg><title>作废</title><type>53</type></appmsg></msg>',
+            '<msg><appmsg><title>作废</title><type>57</type>',
+            '作废\n引用：某玩家',
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(extract_native_quote_text(raw), '')
+        self.assertEqual(
+            extract_native_quote_text('<msg><appmsg><title>A &amp; B</title><type>57</type></appmsg></msg>'),
+            'A & B',
+        )
 
 
 class NativeRelayTests(unittest.TestCase):

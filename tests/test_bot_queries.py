@@ -110,6 +110,19 @@ class BotCommandParserTests(unittest.TestCase):
         self.assertIsNone(parse_quoted_void_target(source("这车作废", "123456789")))
         self.assertIsNone(parse_quoted_void_target(source("作废", "0")))
         self.assertIsNone(parse_quoted_void_target("作废\n引用：玩家: 积分消息"))
+        desktop = source("作废", "123456789").replace(
+            f"<fromusr>{ROOM}</fromusr>", "<fromusr>wxid_author</fromusr><chatusr/>",
+        )
+        self.assertEqual(parse_quoted_void_target(desktop), ("123456789", ""))
+        self.assertEqual(
+            parse_quoted_void_target(desktop.replace("<chatusr/>", f"<chatusr>{ROOM}</chatusr>")),
+            ("123456789", ROOM),
+        )
+        self.assertIsNone(parse_quoted_void_target(
+            source("作废", "123456789").replace(
+                "</refermsg>", "<chatusr>another@chatroom</chatusr></refermsg>",
+            ),
+        ))
 
     def test_quoted_void_is_routed_to_exact_scoring_message(self) -> None:
         connection = sqlite3.connect(":memory:")
@@ -153,6 +166,20 @@ class BotCommandParserTests(unittest.TestCase):
         self.assertEqual(events[1].created_at, EVENT_TIME)
         self.assertEqual(events[1].content, "reply")
         self.assertEqual(cursor, 2)
+        for from_user, chat_user, expected in (
+            ("wxid-a", "", True),
+            ("wxid-a", ROOM, True),
+            ("wxid-a", "other@chatroom", False),
+            ("other@chatroom", "", False),
+        ):
+            with self.subTest(from_user=from_user, chat_user=chat_user):
+                desktop = quoted.replace(
+                    f"<fromusr>{ROOM}</fromusr>",
+                    f"<fromusr>{from_user}</fromusr><chatusr>{chat_user}</chatusr>",
+                )
+                connection.execute("update messages set raw_content=? where message_key='reply'", (desktop,))
+                replay, _, _ = read_new_events(connection, _new_state(message_rowid=1), [ROOM])
+                self.assertEqual(any(item.kind == "manual_void" for item in replay), expected)
         connection.execute(
             "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (ROOM, "pasted-xml", "111111111", EVENT_TIME + 400, 1,

@@ -183,6 +183,64 @@ def native_relay_message_factory_class(base: type) -> type:
     return NativeRelayMessageFactory
 
 
+def extract_native_quote_text(value: Any, ct_flag: Any = None) -> str:
+    """Decode a quote without relying on the sender being in Contacts.
+
+    Native room rows can start with ``username:\n`` even when that sender has
+    no Contact record. Upstream then passes that prefix to its XML parser and
+    drops the entire message. Keep the quote self-contained: resolving nested
+    messages through the factory can fail again or recurse through old quotes.
+    The collector retains the original XML for authoritative void validation.
+    """
+    from wechat_ai_bot.weixin.message_content import message_content_text
+
+    try:
+        source = message_content_text(value, ct_flag)
+    except TypeError:
+        source = message_content_text(value)
+    source = source.strip("\x00\ufeff \r\n")
+    if len(source) > 131072:
+        return ""
+    start = source.find("<?xml")
+    if start < 0:
+        start = source.find("<msg")
+    if start < 0:
+        return ""
+    try:
+        root = ElementTree.fromstring(source[start:])
+    except ElementTree.ParseError:
+        return ""
+    app_message = root.find("appmsg") if root.tag == "msg" else None
+    if app_message is None or (app_message.findtext("type") or "").strip() != "57":
+        return ""
+    title = app_message.findtext("title") or ""
+    quoted = app_message.find("refermsg")
+    if quoted is None:
+        return title
+    name = quoted.findtext("displayname") or ""
+    body = quoted.findtext("content") or ""
+    return f"{title}\n引用：{name}: {body}"
+
+
+def native_quote_message_factory_class(base: type) -> type:
+    """Preserve quote rows even when their XML or referenced contact is absent."""
+
+    class NativeQuoteMessageFactory(base):
+        def create(self, message: Any, user_info: Any, db: Any, contact: Any, room: Any) -> Any:
+            result = super().create(message, user_info, db, contact, room)
+            result.content = extract_native_quote_text(
+                message[12], message[15] if len(message) > 15 else None,
+            )
+            if not result.content:
+                logging.getLogger(__name__).warning(
+                    "引用消息正文解析失败，保留原始内容供核查: server_id=%s local_id=%s",
+                    message[1], message[0],
+                )
+            return result
+
+    return NativeQuoteMessageFactory
+
+
 def native_session_search_target(target: str) -> str:
     """Return a stable search term for a mutable WeChat group display name.
 
@@ -2418,6 +2476,9 @@ def main() -> Any:
     factory_logger.setLevel(logging.WARNING)
     factory_logger.addFilter(_UnknownMessageNoiseFilter())
     from wechat_ai_bot.weixin import message_factory
+    message_factory.FACTORY_REGISTRY[message_factory.MessageType.Quote] = (
+        native_quote_message_factory_class(message_factory.TextMessageFactory)()
+    )
     message_factory.FACTORY_REGISTRY[NATIVE_RELAY_LOCAL_TYPE] = (
         native_relay_message_factory_class(message_factory.TextMessageFactory)()
     )
