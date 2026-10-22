@@ -29,11 +29,18 @@ BOT_MENU_COMMAND_RE = re.compile(
     # Keep the retired ``来一车`` spelling here so an old instruction is
     # ignored instead of being misclassified as an incomplete score report.
     r"(?:查[询詢][积積]分|查[询詢][场場]次|查[询詢][车車]夫|查[询詢]成[员員]|"
+    r"[发發][车車]接[龙龍]|[计計记記积積]分板|[计計积積]分表|"
+    r"[记記]分[牌版器饭飯]|[计計]分|接[龙龍]|"
+    r"[帮幫]忙叫人|[帮幫]忙拉人|喊人|[规規][则則]|"
     r"[随隨][机機][发發][车車]|[随隨][机機]8|[发發][个個][车車]|出[发發][咯囉]|[发發][车車][咯囉]|[发發][车車]|"
     r"[开開]一[车車]|[车車][来來]|[来來]一[车車]|[帮幫]助|查[询詢]|"
     r"[夸誇]我|[夸誇][夸誇]|哄我|[骂罵]我|"
     r"展示[别別]名|[删刪]除[别別]名|[别別]名)"
     r"(?:(?:[^\S\r\n]+|(?=@))[^\r\n]*\S)?[^\S\r\n]*$"
+)
+BOT_RULES_UPDATE_RE = re.compile(
+    r"^[^\S\r\n]*@\s*(?:萌友小鹿机器人|小鹿萌友机器人)\s+"
+    r"更新[规規][则則][^\S\r\n]*$"
 )
 NEW_MENTION_RE = re.compile(r"@\s*萌友小鹿机器人(?=$|[\s@,，。!！:：;；])")
 OLD_MENTION_RE = re.compile(r"@\s*隐蔽之裤\s*[#＃]\s*566925")
@@ -1218,6 +1225,23 @@ def _source_text(raw_content: str, content: str) -> str:
     return "\n".join(lines).strip()
 
 
+def parse_rules_update(content: str, raw_content: str = "") -> str | None:
+    """Share the command gate with realtime without normalizing rule body text."""
+    for source in (raw_content, content):
+        header, separator, body = str(source or "").partition("\n")
+        if separator and header.rstrip().endswith((":", "：")):
+            header, separator, body = body.partition("\n")
+        normalized_header = unicodedata.normalize("NFKC", header.rstrip("\r")).translate({
+            ord("\u200b"): None,
+            ord("\u200c"): None,
+            ord("\u200d"): None,
+            ord("\ufeff"): None,
+        })
+        if BOT_RULES_UPDATE_RE.fullmatch(normalized_header):
+            return body.strip()
+    return None
+
+
 def recognized_score_participant_count(raw_content: str, content: str) -> int:
     """Count structurally recognizable players without resolving identities.
 
@@ -1237,6 +1261,7 @@ def recognized_score_participant_count(raw_content: str, content: str) -> int:
         normalized.lstrip().startswith(INTERNAL_REVIEW_PREFIX)
         or not MENTION_RE.search(normalized)
         or BOT_MENU_COMMAND_RE.match(normalized)
+        or parse_rules_update(content, raw_content) is not None
     ):
         return 0
     clean_source = MENTION_RE.sub("", normalized)

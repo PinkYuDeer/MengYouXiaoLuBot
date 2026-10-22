@@ -64,6 +64,7 @@ from .points import (
     is_scoring_candidate_text,
     load_aliases,
     normalize_identifier,
+    parse_rules_update,
     read_csv_text,
     room_id,
     write_aliases,
@@ -76,6 +77,7 @@ DEFAULT_ONLINE_CONFIG = ROOT / "config/在线积分表.json"
 DEFAULT_DATABASE = ROOT / "data/wechat-ai/group_stats/group_stats.db"
 DEFAULT_STATE = ROOT / "data/linux/realtime-state.json"
 DEFAULT_PINNED_OVERRIDE = ROOT / "data/linux/realtime-pinned-content.json"
+DEFAULT_RULES_PATH = ROOT / "data/linux/realtime-room-rules.json"
 DEFAULT_RANDOM_POOL_OVERRIDES = ROOT / "data/linux/realtime-random-pools.json"
 NOTICE_STATE = ROOT / "data/linux/realtime-notification-attempts.json"
 SNAPSHOT_DIRECTORY = ROOT / "data/linux/realtime-snapshots"
@@ -121,7 +123,9 @@ UPDATE_RANDOM_POOL_RE = re.compile(
 BOT_COMMAND_TOKEN_PATTERN = (
     r"展示[别別]名|[删刪]除[别別]名|[别別]名|"
     r"查[询詢][积積]分|查[询詢][场場]次|查[询詢][车車]夫|查[询詢]成[员員]|"
-    r"[随隨][机機][发發][车車]|[随隨][机機]8|[发發][车車]接[龙龍]|[记記]分板|"
+    r"[随隨][机機][发發][车車]|[随隨][机機]8|[发發][车車]接[龙龍]|"
+    r"[计計记記积積]分板|[计計积積]分表|[记記]分[牌版器饭飯]|[计計]分|接[龙龍]|"
+    r"[帮幫]忙叫人|[帮幫]忙拉人|喊人|[规規][则則]|"
     r"[发發][个個][车車]|"
     r"[发發][车車](?:[咯囉啦了])?|出[发發](?:[咯囉啦了])?|"
     r"[开開]一[车車]|[车車][来來]|[帮幫]助|查[询詢]|[夸誇]我|[夸誇][夸誇]|哄我|[骂罵]我|"
@@ -140,6 +144,7 @@ BOT_QUERY_EVENT_KINDS = frozenset({
     "bot_scold", "bot_car_invite", "bot_car_depart", "bot_announcement",
     "bot_random_pool", "bot_doubles_random_car", "bot_random_eight",
     "bot_alias", "bot_alias_list", "bot_alias_delete",
+    "bot_call_people", "bot_rules",
 })
 BOT_CAR_EVENT_KINDS = frozenset({
     "bot_car_invite", "bot_car_depart", "bot_doubles_random_car",
@@ -167,6 +172,20 @@ BOT_COMMAND_KINDS = {
     "随机8": "bot_random_eight",
     "发车接龙": "bot_car_invite",
     "记分板": "bot_car_depart",
+    "计分板": "bot_car_depart",
+    "积分板": "bot_car_depart",
+    "计分表": "bot_car_depart",
+    "积分表": "bot_car_depart",
+    "记分牌": "bot_car_depart",
+    "记分版": "bot_car_depart",
+    "记分器": "bot_car_depart",
+    "记分饭": "bot_car_depart",
+    "计分": "bot_car_depart",
+    "接龙": "bot_car_depart",
+    "喊人": "bot_call_people",
+    "帮忙叫人": "bot_call_people",
+    "帮忙拉人": "bot_call_people",
+    "规则": "bot_rules",
     "发个车": "bot_car_invite",
     "开一车": "bot_car_invite",
     "车来": "bot_car_invite",
@@ -187,6 +206,7 @@ BOT_COMMAND_TRADITIONAL_TRANSLATION = str.maketrans({
     "發": "发", "個": "个", "開": "开", "誇": "夸", "罵": "骂",
     "幫": "帮", "頂": "顶", "來": "来", "囉": "咯", "隨": "随", "機": "机",
     "記": "记", "龍": "龙", "別": "别", "刪": "删",
+    "計": "计", "飯": "饭", "規": "规", "則": "则",
 })
 CAR_INVITE_CONTEXT_SECONDS = 12 * 60 * 60
 CAR_NOTE_MAX_LENGTH = 80
@@ -1351,6 +1371,15 @@ def read_new_events(
         raw_content = unicodedata.normalize("NFKC", original_raw_content)
         # Administrative bodies are display text. Parse them from the exact
         # stored strings before NFKC can fold ①/Ａ and similar characters.
+        rules_content = parse_rules_update(original_content, original_raw_content)
+        if rules_content is not None:
+            if is_rules_room(room) and not bool(row["is_self_sent"]):
+                events.append(RealtimeEvent(
+                    "update_rules", room, str(row["message_key"]),
+                    int(row["created_at"]), rules_content,
+                ))
+            # Even an unauthorized/empty update must not become a score report.
+            continue
         command_content = parse_pinned_update(original_content, original_raw_content)
         if command_content is not None:
             if room == command_room_username:
@@ -1388,6 +1417,7 @@ def read_new_events(
                 room in bot_rooms
                 and not bool(row["is_self_sent"])
                 and bot_command in BOT_QUERY_EVENT_KINDS
+                and (bot_command != "bot_rules" or is_rules_room(room))
                 and (
                     bot_command not in BOT_NOTICE_ADMIN_EVENT_KINDS
                     or room == command_room_username
@@ -1502,6 +1532,15 @@ def read_new_events(
     )
 
 
+def is_rules_room(room_username: str) -> bool:
+    """Resolve the rules scope by exact configured shorthand, never group text."""
+    matches = [
+        row for row in load_room_table(online_points.DEFAULT_ROOMS)
+        if row.short_name == "7"
+    ]
+    return len(matches) == 1 and matches[0].room_username == room_username
+
+
 def parse_pinned_update(content: str, raw_content: str = "") -> str | None:
     for source in (content, raw_content):
         # Normalize only the command header. NFKC intentionally folds visual
@@ -1594,6 +1633,7 @@ def parse_bot_command_request(
             kind = BOT_COMMAND_KINDS[command]
             if argument and kind in {
                 "bot_help", "collector_member_query", "bot_praise", "bot_scold",
+                "bot_call_people", "bot_rules",
             }:
                 continue
             parsed.append((kind, argument))
@@ -3549,10 +3589,21 @@ def build_bot_response(
     aliases_path: Path = online_points.DEFAULT_ALIASES,
     online_config: Path = DEFAULT_ONLINE_CONFIG,
     pinned_override_path: Path | None = DEFAULT_PINNED_OVERRIDE,
+    rules_path: Path = DEFAULT_RULES_PATH,
     publish_interval_seconds: int = DEFAULT_PUBLISH_INTERVAL_SECONDS,
 ) -> str:
     """Build a short, exact-identity response from the last completed snapshot."""
     seed = f"{event.room_username}\0{event.message_key}\0{event.kind}"
+    if event.kind == "bot_call_people":
+        return "需要根据群名联系管理员，小鹿暂时不可以打扰大家喵~"
+    if event.kind == "bot_rules":
+        if not is_rules_room(event.room_username):
+            return "规则功能仅在7群开放。"
+        if rules_path.is_file():
+            payload = json.loads(rules_path.read_text(encoding="utf-8"))
+            if payload.get("room_username") == event.room_username and payload.get("content"):
+                return "当前规则：\n\n" + str(payload["content"])
+        return "7群尚未设置规则。\n更新方式：\n@萌友小鹿机器人 更新规则\n规则正文"
     if event.kind == "bot_announcement":
         return "当前公告：\n\n" + _current_announcement(
             load_realtime_messages(
@@ -4487,6 +4538,41 @@ async def _send_configured_text(
             delivery_kind=delivery_kind,
         ))
     return statuses
+
+
+async def handle_rules_update(
+    event: RealtimeEvent,
+    state: dict[str, Any],
+    state_path: Path,
+    *,
+    rules_path: Path = DEFAULT_RULES_PATH,
+    call: Any = mcp_call,
+    database: Path | None = None,
+) -> str:
+    if not is_rules_room(event.room_username):
+        raise RuntimeError("更新规则命令只能来自7群")
+    body = event.content.strip()
+    if not body or len(body) > 1600:
+        confirmation = (
+            "规则内容须为 1..1600 个字符。\n用法：\n"
+            "@萌友小鹿机器人 更新规则\n规则正文"
+        )
+    else:
+        write_json(rules_path, {
+            "room_username": event.room_username,
+            "content": body,
+            "updated_at": datetime.now(online_points.TIMEZONE).isoformat(),
+        })
+        confirmation = f"7群规则已更新，共 {len(body)} 个字符。"
+    return await _send_text_attempt(
+        event.room_username,
+        confirmation,
+        _feedback_key("update-rules", event),
+        state,
+        state_path,
+        database=database,
+        call=call,
+    )
 
 
 async def handle_pinned_update(
@@ -6253,6 +6339,7 @@ def serve(
             except Exception as error:
                 print(f"实时回复自动重发失败：{type(error).__name__}", flush=True)
         command_events = [event for event in events if event.kind == "update_pinned"]
+        rules_update_events = [event for event in events if event.kind == "update_rules"]
         random_pool_update_events = [
             event for event in events if event.kind == "update_random_pool"
         ]
@@ -6286,6 +6373,14 @@ def serve(
                 print(f"内幕群随机池更新处理完成：{status}", flush=True)
             except Exception as error:
                 print(f"内幕群随机池更新失败：{type(error).__name__}", flush=True)
+        for command_event in rules_update_events:
+            try:
+                status = asyncio.run(handle_rules_update(
+                    command_event, state, state_path, database=database,
+                ))
+                print(f"7群规则更新处理完成：{status}", flush=True)
+            except Exception as error:
+                print(f"7群规则更新失败：{type(error).__name__}", flush=True)
         enqueue_events(
             state,
             scoring_events,
