@@ -267,7 +267,7 @@ def test_midnight_previous_day_publish_creates_empty_new_season_ranking() -> Non
         seasons.write_text(
             "赛季,开始日期,结束日期,自动统计开始日期,历史积分工作表,封档\n"
             "S3,2026-09-20,2026-09-20,2026-09-20,,否\n"
-            "S4,2026-09-21,2026-10-25,2026-09-21,,否\n",
+            "S4,2026-09-21,未定,2026-09-21,,否\n",
             encoding="utf-8",
         )
         online = root / "online.json"

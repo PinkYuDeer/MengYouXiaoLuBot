@@ -1015,6 +1015,23 @@ class PointAnalysisTest(unittest.TestCase):
     def tearDown(self):
         self.connection.close()
 
+    def test_compact_season_columns_keep_year_after_calendar_rollover(self):
+        from datetime import datetime
+
+        timezone = ZoneInfo("Asia/Shanghai")
+        start = int(datetime(2026, 9, 21, tzinfo=timezone).timestamp())
+        stamp = int(datetime(2028, 2, 29, 20, 30, tzinfo=timezone).timestamp())
+        text = "队长 新无印\n" + "\n".join(
+            f"第{rank}名:{item.room_nickname}" for rank, item in zip("一二三四五六七八", MEMBERS)
+        ) + "\n@萌友小鹿机器人"
+        self.connection.execute(
+            "insert into messages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (ROOM, "cross-year-score", "wxid_1", "新无印", stamp, 1, text, text, 1, 1, ""),
+        )
+        result = analyze_points(self.connection, ROOM, start, stamp + 1, timezone=timezone, compact=True)
+        self.assertEqual(result["points_table"]["columns"][1], "车01_2028-02-29_20-30")
+        self.assertEqual(len(result["points_table"]["rows"]), 8)
+
     def test_namesake_score_and_captain_keep_explicit_new_battletag(self):
         old_id, new_id = "一叶知秋#514773", "一叶知秋#521608"
         self.connection.execute(

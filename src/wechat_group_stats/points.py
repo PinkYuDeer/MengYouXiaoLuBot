@@ -2628,9 +2628,15 @@ def analyze_points(
     structurally_valid.sort(
         key=lambda record: (record.car_timestamp, record.created_at, record.message_key)
     )
+    analysis_year = datetime.fromtimestamp(start_timestamp, timezone).year
     for index, record in enumerate(structurally_valid, start=1):
+        column_format = (
+            "%Y-%m-%d_%H-%M"
+            if compact and datetime.fromtimestamp(record.car_timestamp, timezone).year != analysis_year
+            else "%m-%d_%H-%M"
+        )
         record.column = (
-            f"车{index:02d}_{_format_time(record.car_timestamp, timezone, '%m-%d_%H-%M')}"
+            f"车{index:02d}_{_format_time(record.car_timestamp, timezone, column_format)}"
         )
 
     # A pending car can still contain identities that are already trustworthy.

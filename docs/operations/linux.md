@@ -199,6 +199,8 @@ systemctl status wechat-points-activity.service
 - 检查采集：`journalctl -u wechat-points-bot.service -n 80 --no-pager`。
 - 查看采集状态：`.venv/bin/python -m wechat_group_stats.stats_cli status`。
 - 修改别名、赛季、奖惩、历史确认或在线文案后无需重启；下一次查询或重算会重新读取。
+- `config/赛季时间表.csv` 的最新赛季默认将“结束日期”填为 `未定`（留空也可），持续计分，排行榜保持“正在进行”。确定换季时，先填旧赛季的实际结束日期，再新增下一赛季及其开始日期；新赛季的结束日期继续填 `未定`。未定赛季不能封档，也不能放在其他赛季之前；系统不会自行推算换季日期。
+- 若赛季跨年，后续年份的每日页和双打明细会带年份，例如 `S4(2027.1.1)`，避免覆盖原有月日相同的记录。
 - 修改采集插件、机器人适配代码或采集群列表时，只重启 `wechat-points-bot.service`；微信客户端保持在线，不需要扫码。首次部署做全历史回填；已有完成水位的后续重启仅回查最近一小时重叠区间。
 - 修改 `config/linux_service.toml` 的服务或定时配置后运行 `install_services.sh`，再重启受影响的后台服务；安装服务本身不会主动拉起微信界面。
 - 只有切换微信账号、微信掉线或升级微信客户端时才操作 `wechat-points-wechat.service`，并准备手机确认登录。当前生产已验证微信 Linux `4.1.13.9`；后续升级应先备份登录目录并重新验证数据库密钥扫描和原生群接龙。
