@@ -1515,7 +1515,7 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(anomalies), 1)
         self.assertEqual(anomalies[0]["type"], "实时回复落点错误")
 
-    async def test_native_relay_uses_completed_ui_ack_instead_of_text_mirror(self) -> None:
+    async def test_native_relay_keeps_ui_ack_only_without_collector_database(self) -> None:
         calls = []
 
         async def call(_name, args):
@@ -1560,6 +1560,134 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
             "confirmed_native",
         )
         self.assertEqual(state["feedback_delivery"]["native-relay"]["message_kind"], "原生接龙")
+
+    def test_native_relay_digest_normalizes_card_whitespace_only(self) -> None:
+        template = "#接龙\n八排内战\n队长 玩家#1234\n\n1.玩家#1234"
+        card = "#接龙\r\n八排内战\r\n队长玩家#1234\r\n1. 玩家#1234"
+        self.assertEqual(_feedback_text_digest(template), _feedback_text_digest(card))
+        self.assertNotEqual(_feedback_text_digest("玩家 1234"), _feedback_text_digest("玩家1234"))
+
+    async def test_native_relay_requires_collector_card_in_the_expected_room(self) -> None:
+        relay = "#接龙\n八排内战\n队长 玩家#1234\n\n1.玩家#1234"
+        card = "#接龙\n八排内战\n队长玩家#1234\n1. 玩家#1234"
+        for actual_room in (ROOM, NOTICE_ROOM):
+            with self.subTest(actual_room=actual_room), tempfile.TemporaryDirectory() as directory:
+                database = Path(directory) / "collector.db"
+                path = Path(directory) / "state.json"
+                connection = sqlite3.connect(database)
+                self.addCleanup(connection.close)
+                connection.row_factory = sqlite3.Row
+                connection.execute("""create table messages (
+                    room_username text, local_type integer, content text,
+                    raw_content text, is_self_sent integer, created_at integer
+                )""")
+                # A prior matching card must not confirm this new submission.
+                connection.execute(
+                    "insert into messages values (?, ?, ?, '', 1, 98)",
+                    (ROOM, realtime.NATIVE_RELAY_LOCAL_TYPE, card),
+                )
+                connection.commit()
+
+                async def call(_name, args):
+                    if args.get("dry_run"):
+                        return {
+                            "status": "dry_run",
+                            "resolved": {"username": ROOM, "is_chatroom": True},
+                        }
+                    return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+                state = _new_state()
+                with mock.patch.object(realtime.time, "time", return_value=100):
+                    result = await _send_text_attempt(
+                        ROOM, relay, "native", state, path, database=database, call=call,
+                    )
+                self.assertEqual(result, "sent")
+                self.assertEqual(state["feedback_delivery"]["native"]["status"], "pending")
+                self.assertNotIn("verified_at", state["feedback_delivery"]["native"])
+                # Plain text resembling a native card is not card evidence.
+                connection.execute(
+                    "insert into messages values (?, 1, ?, '', 1, 98)", (ROOM, card),
+                )
+                self.assertEqual(verify_feedback_deliveries(
+                    connection, state, path, now=125,
+                ), [])
+                self.assertEqual(state["feedback_delivery"]["native"]["status"], "pending")
+                # The native timestamp can trail the sending host by seconds.
+                connection.execute(
+                    "insert into messages values (?, ?, ?, '', 1, 98)",
+                    (actual_room, realtime.NATIVE_RELAY_LOCAL_TYPE, card),
+                )
+                anomalies = verify_feedback_deliveries(connection, state, path, now=126)
+                self.assertEqual(
+                    state["feedback_delivery"]["native"]["status"],
+                    "confirmed" if actual_room == ROOM else "misrouted",
+                )
+                self.assertEqual(state["feedback_delivery"]["native"]["observed_rooms"], [actual_room])
+                self.assertEqual(len(anomalies), 0 if actual_room == ROOM else 1)
+                connection.close()
+
+    async def test_timed_out_native_relay_alerts_once_and_verifies_late_without_retry(self) -> None:
+        relay = "#接龙\n八排内战\n队长 玩家#1234\n\n1.玩家#1234"
+        for with_database in (True, False):
+            for raises in (True, False):
+                with self.subTest(with_database=with_database, raises=raises), \
+                        tempfile.TemporaryDirectory() as directory:
+                    database = Path(directory) / "collector.db"
+                    path = Path(directory) / "state.json"
+                    connection = sqlite3.connect(database)
+                    self.addCleanup(connection.close)
+                    connection.row_factory = sqlite3.Row
+                    connection.execute("""create table messages (
+                        room_username text, local_type integer, content text,
+                        raw_content text, is_self_sent integer, created_at integer
+                    )""")
+                    connection.commit()
+                    sends = 0
+
+                    async def call(_name, args):
+                        nonlocal sends
+                        if args.get("dry_run"):
+                            return {
+                                "status": "dry_run",
+                                "resolved": {"username": ROOM, "is_chatroom": True},
+                            }
+                        sends += 1
+                        if raises:
+                            raise TimeoutError("RPA wait timed out")
+                        return {"status": "timeout", "queued": True, "completed": False}
+
+                    state = _new_state()
+                    with mock.patch.object(realtime.time, "time", return_value=100):
+                        with self.assertRaises(TimeoutError if raises else RuntimeError):
+                            await _send_text_attempt(
+                                ROOM, relay, "native", state, path, call=call,
+                                database=database if with_database else None,
+                            )
+                    state = json.loads(path.read_text(encoding="utf-8"))
+                    anomalies = verify_feedback_deliveries(
+                        connection, state, path, now=145, rpa_queue_empty=True,
+                    )
+                    self.assertEqual(len(anomalies), 1)
+                    self.assertEqual(anomalies[0]["_retry"], "0")
+                    self.assertIn("原生接龙可能已经提交", anomalies[0]["detail"])
+                    self.assertEqual(
+                        await realtime._retry_unverified_feedback(anomalies, state, path, call=call), [],
+                    )
+                    self.assertEqual(sends, 1)
+                    self.assertEqual(verify_feedback_deliveries(
+                        connection, state, path, now=150, rpa_queue_empty=True,
+                    ), [])
+                    self.assertEqual(state["feedback_delivery"]["native"]["status"], "unverified")
+                    connection.execute(
+                        "insert into messages values (?, ?, ?, '', 1, 98)",
+                        (ROOM, realtime.NATIVE_RELAY_LOCAL_TYPE, relay),
+                    )
+                    self.assertEqual(verify_feedback_deliveries(
+                        connection, state, path, now=185, rpa_queue_empty=True,
+                    ), [])
+                    self.assertEqual(state["feedback_delivery"]["native"]["status"], "confirmed")
+                    self.assertEqual(sends, 1)
+                    connection.close()
 
     def test_unverified_text_waits_for_queue_then_returns_readable_one_retry(self) -> None:
         connection = sqlite3.connect(":memory:")
@@ -1699,6 +1827,296 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(delivery["resume_after_restart"])
         self.assertEqual(delivery["delivery_kind"], "score_result")
         self.assertFalse(delivery["dispatch_completed"])
+        self.assertEqual(delivery["dispatch_status"], "error")
+        self.assertEqual(delivery["dispatch_error"], "RuntimeError")
+
+    async def test_rpa_idle_requires_send_and_collector_work_to_finish(self) -> None:
+        cases = (
+            ({"empty": True, "size": 0, "unfinished": 1}, False),
+            ({"empty": False, "size": 1, "unfinished": 1}, False),
+            ({"empty": True, "size": 0, "unfinished": 0}, True),
+            ({"size": 0, "unfinished": 0}, True),
+            ({"empty": False, "size": 1, "unfinished": 0}, False),
+            ({"empty": True, "size": 1, "unfinished": 0}, False),
+            ({"empty": True, "size": 0}, None),
+            ({"empty": True, "size": 0, "unfinished": False}, None),
+            ({"empty": True, "size": 0, "unfinished": "0"}, None),
+            ({"empty": True, "size": 0, "unfinished": -1}, None),
+            ({"unfinished": 0}, None),
+            ({}, None),
+        )
+        for name in ("rpa_task_queue", "message_queue"):
+            for queue, expected in cases:
+                with self.subTest(name=name, queue=queue):
+                    queues = {
+                        key: {"empty": True, "size": 0, "unfinished": 0}
+                        for key in ("rpa_task_queue", "message_queue")
+                    }
+                    queues[name] = queue
+                    call = mock.AsyncMock(return_value={
+                        "queues": queues,
+                        "services": {"processor": {"is_running": True, "pending_messages": 0}},
+                    })
+                    self.assertIs(await realtime._rpa_queue_empty(call=call), expected)
+                    call.assert_awaited_once_with("get_runtime_status", {})
+        for pending, expected in ((0, True), (1, False), (None, None), (False, None), (-1, None), ("0", None)):
+            with self.subTest(processor_pending=pending):
+                call = mock.AsyncMock(return_value={
+                    "queues": {
+                        name: {"empty": True, "size": 0, "unfinished": 0}
+                        for name in ("rpa_task_queue", "message_queue")
+                    },
+                    "services": {"processor": {"is_running": True, "pending_messages": pending}},
+                })
+                self.assertIs(await realtime._rpa_queue_empty(call=call), expected)
+        for running, expected in ((False, False), (None, None), ("true", None)):
+            with self.subTest(processor_running=running):
+                call = mock.AsyncMock(return_value={
+                    "queues": {
+                        name: {"empty": True, "size": 0, "unfinished": 0}
+                        for name in ("rpa_task_queue", "message_queue")
+                    },
+                    "services": {"processor": {"is_running": running, "pending_messages": 0}},
+                })
+                self.assertIs(await realtime._rpa_queue_empty(call=call), expected)
+
+    async def test_collector_processing_backlog_defers_missing_delivery_alert(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.row_factory = sqlite3.Row
+        connection.execute("""create table messages (
+            room_username text, local_type integer, content text, raw_content text,
+            is_self_sent integer, created_at integer
+        )""")
+        state = _new_state()
+        state["feedback_delivery"]["slow-collector"] = {
+            "status": "pending", "recipient": ROOM, "attempted_at": 100,
+            "completed_at": 105, "message_rowid": 0,
+            "text_digest": _feedback_text_digest("查询结果"), "message": "查询结果",
+        }
+        call = mock.AsyncMock(return_value={
+            "queues": {
+                name: {"empty": True, "size": 0, "unfinished": 0}
+                for name in ("rpa_task_queue", "message_queue")
+            },
+            "services": {"processor": {"is_running": True, "pending_messages": 1}},
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            idle = await realtime._rpa_queue_empty(call=call)
+            self.assertIs(idle, False)
+            self.assertEqual(verify_feedback_deliveries(
+                connection, state, path, now=145, rpa_queue_empty=idle,
+            ), [])
+            self.assertEqual(state["feedback_delivery"]["slow-collector"]["status"], "pending")
+            # The card was sent at 100; decoding and collector insertion can
+            # lag hundreds of seconds even with both entrance queues empty.
+            connection.execute(
+                "insert into messages values (?, 1, ?, '', 1, 100)", (ROOM, "查询结果"),
+            )
+            self.assertEqual(verify_feedback_deliveries(
+                connection, state, path, now=430, rpa_queue_empty=True,
+            ), [])
+        self.assertEqual(state["feedback_delivery"]["slow-collector"]["status"], "confirmed")
+
+    def test_unverified_text_reconciles_late_receipt_without_another_alert(self) -> None:
+        for actual_room in (ROOM, NOTICE_ROOM):
+            with self.subTest(actual_room=actual_room), tempfile.TemporaryDirectory() as directory:
+                connection = sqlite3.connect(":memory:")
+                self.addCleanup(connection.close)
+                connection.row_factory = sqlite3.Row
+                connection.execute("""create table messages (
+                    room_username text, local_type integer, content text,
+                    raw_content text, is_self_sent integer, created_at integer
+                )""")
+                state = _new_state()
+                state["feedback_attempts"]["late"] = {"status": "sent", "retry_count": 1}
+                state["feedback_delivery"]["late"] = {
+                    "status": "pending", "recipient": ROOM, "attempted_at": 100,
+                    "message_rowid": 0, "text_digest": _feedback_text_digest("查询结果"),
+                    "message": "查询结果", "retry_count": 1,
+                }
+                path = Path(directory) / "state.json"
+                first_alert = verify_feedback_deliveries(
+                    connection, state, path, now=145, rpa_queue_empty=True,
+                )
+                self.assertEqual(len(first_alert), 1)
+                self.assertEqual(first_alert[0]["_retry"], "0")
+                self.assertEqual(verify_feedback_deliveries(
+                    connection, state, path, now=150, rpa_queue_empty=True,
+                ), [])
+                connection.execute(
+                    "insert into messages values (?, 1, ?, '', 1, 100)", (actual_room, "查询结果"),
+                )
+                self.assertEqual(verify_feedback_deliveries(
+                    connection, state, path, now=430, rpa_queue_empty=True,
+                ), [])
+                delivery = state["feedback_delivery"]["late"]
+                self.assertEqual(delivery["status"], "confirmed" if actual_room == ROOM else "misrouted")
+                self.assertEqual(delivery["retry_count"], 1)
+                self.assertEqual(delivery["observed_rooms"], [actual_room])
+
+    def test_unverified_late_reconciliation_stops_at_fifteen_minutes(self) -> None:
+        cases = (
+            ("unverified", 900, "confirmed"),
+            ("unverified", 901, "unverified"),
+            ("pending", 901, "confirmed"),
+        )
+        for status, elapsed, expected in cases:
+            with self.subTest(status=status, elapsed=elapsed), tempfile.TemporaryDirectory() as directory:
+                connection = sqlite3.connect(":memory:")
+                self.addCleanup(connection.close)
+                connection.row_factory = sqlite3.Row
+                connection.execute("""create table messages (
+                    room_username text, local_type integer, content text,
+                    raw_content text, is_self_sent integer, created_at integer
+                )""")
+                connection.execute(
+                    "insert into messages values (?, 1, ?, '', 1, 100)", (ROOM, "查询结果"),
+                )
+                queries = []
+                connection.set_trace_callback(queries.append)
+                state = _new_state()
+                state["feedback_delivery"]["late"] = {
+                    "status": status, "recipient": ROOM, "attempted_at": 100,
+                    "completed_at": 105, "message_rowid": 0,
+                    "text_digest": _feedback_text_digest("查询结果"), "message": "查询结果",
+                }
+                anomalies = verify_feedback_deliveries(
+                    connection, state, Path(directory) / "state.json", now=105 + elapsed,
+                )
+                self.assertEqual(anomalies, [])
+                self.assertEqual(state["feedback_delivery"]["late"]["status"], expected)
+                if expected == "unverified":
+                    self.assertEqual(queries, [])
+
+    async def test_failed_interactive_send_can_verify_late_collector_delivery(self) -> None:
+        for outcome in ("timeout", "queued-timeout", "failed"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "state.json"
+                state = _new_state()
+
+                async def call(_name, args):
+                    if args.get("dry_run"):
+                        return {
+                            "status": "dry_run",
+                            "resolved": {"username": ROOM, "is_chatroom": True},
+                        }
+                    before_dispatch = json.loads(path.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        before_dispatch["feedback_delivery"]["interactive"]["dispatch_status"],
+                        "dispatching",
+                    )
+                    if outcome == "timeout":
+                        raise TimeoutError("RPA wait timed out")
+                    if outcome == "queued-timeout":
+                        return {"status": "timeout", "queued": True, "completed": False}
+                    return {"status": "failed", "completed": True, "result": {"ok": False}}
+
+                with mock.patch.object(realtime.time, "time", return_value=100):
+                    with self.assertRaises(TimeoutError if outcome == "timeout" else RuntimeError):
+                        await _send_text_attempt(
+                            ROOM, "查询结果", "interactive", state, path, call=call,
+                        )
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                delivery = saved["feedback_delivery"]["interactive"]
+                self.assertEqual(delivery["status"], "pending")
+                self.assertFalse(delivery["resume_after_restart"])
+                self.assertEqual(delivery["delivery_kind"], "interactive")
+                self.assertEqual(delivery["dispatch_failed_at"], 100)
+                self.assertEqual(delivery["dispatch_completed"], outcome == "failed")
+                self.assertEqual(
+                    delivery["dispatch_status"],
+                    {"timeout": "error", "queued-timeout": "timeout", "failed": "failed"}[outcome],
+                )
+                self.assertEqual(
+                    delivery["dispatch_error"], "TimeoutError" if outcome == "timeout" else "RuntimeError",
+                )
+                # This pending record is useful in the current run, while a
+                # restart still expires interactive replies instead of replaying.
+                resumed = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(realtime._expire_nonresumable_feedback(resumed, now=120), 1)
+                self.assertEqual(
+                    resumed["feedback_delivery"]["interactive"]["status"], "expired_on_resume",
+                )
+                connection = sqlite3.connect(":memory:")
+                self.addCleanup(connection.close)
+                connection.row_factory = sqlite3.Row
+                connection.execute("""create table messages (
+                    room_username text, local_type integer, content text,
+                    raw_content text, is_self_sent integer, created_at integer
+                )""")
+                connection.execute(
+                    "insert into messages values (?, 1, ?, '', 1, 110)", (ROOM, "查询结果"),
+                )
+                anomalies = verify_feedback_deliveries(connection, saved, path, now=130)
+                self.assertEqual(anomalies, [])
+                self.assertEqual(
+                    saved["feedback_delivery"]["interactive"]["status"], "confirmed",
+                )
+
+    async def test_failed_interactive_send_retries_once_after_rpa_is_idle(self) -> None:
+        for outcome in ("timeout", "queued-timeout", "failed"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "state.json"
+                state = _new_state()
+                sends = 0
+
+                async def call(_name, args):
+                    nonlocal sends
+                    if args.get("dry_run"):
+                        return {
+                            "status": "dry_run",
+                            "resolved": {"username": ROOM, "is_chatroom": True},
+                        }
+                    sends += 1
+                    if sends == 1:
+                        if outcome == "timeout":
+                            raise TimeoutError("RPA wait timed out")
+                        if outcome == "queued-timeout":
+                            return {"status": "timeout", "queued": True, "completed": False}
+                        return {"status": "failed", "completed": True, "result": {"ok": False}}
+                    return {"status": "executed", "completed": True, "result": {"ok": True}}
+
+                with mock.patch.object(realtime.time, "time", return_value=100):
+                    with self.assertRaises(TimeoutError if outcome == "timeout" else RuntimeError):
+                        await _send_text_attempt(
+                            ROOM, "查询结果", "interactive", state, path, call=call,
+                        )
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                connection = sqlite3.connect(":memory:")
+                self.addCleanup(connection.close)
+                connection.row_factory = sqlite3.Row
+                connection.execute("""create table messages (
+                    room_username text, local_type integer, content text,
+                    raw_content text, is_self_sent integer
+                )""")
+                self.assertEqual(verify_feedback_deliveries(
+                    connection, saved, path, now=145, rpa_queue_empty=False,
+                ), [])
+                anomalies = verify_feedback_deliveries(
+                    connection, saved, path, now=150, rpa_queue_empty=True,
+                )
+                self.assertEqual(len(anomalies), 1)
+                self.assertEqual(anomalies[0]["_retry"], "1")
+                with mock.patch.object(realtime.time, "time", return_value=150):
+                    first = await realtime._retry_unverified_feedback(anomalies, saved, path, call=call)
+                    second = await realtime._retry_unverified_feedback(anomalies, saved, path, call=call)
+                self.assertEqual(len(first), 1)
+                self.assertEqual(second, [])
+                self.assertEqual(sends, 2)
+                retry_key = saved["feedback_delivery"]["interactive"]["retry_attempt_key"]
+                self.assertEqual(saved["feedback_delivery"][retry_key]["retry_count"], 1)
+                self.assertFalse(saved["feedback_delivery"][retry_key]["resume_after_restart"])
+                exhausted = verify_feedback_deliveries(
+                    connection, saved, path, now=195, rpa_queue_empty=True,
+                )
+                self.assertEqual(len(exhausted), 1)
+                self.assertEqual(exhausted[0]["_retry"], "0")
+                self.assertEqual(
+                    await realtime._retry_unverified_feedback(exhausted, saved, path, call=call), [],
+                )
+                self.assertEqual(sends, 2)
 
     async def test_immediate_and_completion_feedback_use_configured_text(self) -> None:
         sent = []

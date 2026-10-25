@@ -40,7 +40,7 @@ _ROOM_ROUTE_REFERENCE_DIR = Path(
         "/config/runtime_images/room_route_references",
     )
 )
-_ROOM_ROUTE_REFERENCE_MAGIC = b"WRP1"
+_ROOM_ROUTE_REFERENCE_MAGIC = b"WRP2"
 # Exact UI renders are normally identical.  Allow a small amount of
 # anti-aliasing/notification noise, but not enough for one room digit or name
 # to be accepted as another managed room.
@@ -306,16 +306,18 @@ def native_session_title_matches(target: str, labels: Iterable[Any]) -> bool:
     # matching: managed group names are similar and a false positive can leak
     # a reply into another group.
     combined = "".join(observed)
-    if any(expected in label for label in observed) or expected in combined:
-        return True
-    # RapidOCR can drop the low-contrast first few characters of a long group
-    # header. Managed numbered rooms are still uniquely and safely identified
-    # by their exact standalone group number. Do not use a substring check:
-    # ``0群`` must never accept ``10群``.
-    number = re.search(r"(?<!\d)(\d+)群", expected)
-    if number and re.search(rf"(?<!\d){re.escape(number.group(1))}群", combined):
-        return True
-    return False
+    if native_session_uses_ui_remark(target):
+        # Only the title's leading remark is authoritative. A duty suffix or
+        # the next message can mention another room; neither proves routing.
+        # Ignore separate OCR blocks for window controls, but never accept a
+        # bare room number after OCR dropped the identifying remark.
+        observed = [label for label in observed
+                    if label not in {"口", "r口"} and re.search(r"[\u4e00-\u9fff]", label)]
+        combined = "".join(observed)
+        number = re.fullmatch(r"萌友(\d+)群", expected).group(1)
+        prefix = rf"(?:萌友|(?:炉石)?萌友小酒馆){number}群"
+        return bool(re.match(rf"^{prefix}(?:\(|$|萌友|炉石|[|丨｜-])", combined))
+    return any(expected in label for label in observed) or expected in combined
 
 
 def _uses_recent_session_fallback(target: str) -> bool:
@@ -748,6 +750,108 @@ def _image_rgb_snapshot(image: Any) -> tuple[int, int, bytes] | None:
         return None
 
 
+def _room_route_has_glyphs(snapshot: tuple[int, int, bytes] | None) -> bool:
+    """Blank crops must never become reusable room identity proofs."""
+    if snapshot is None:
+        return False
+    pixels = snapshot[2]
+    shades = [sum(pixels[index:index + 3]) // 3 for index in range(0, len(pixels), 3)]
+    if not shades:
+        return False
+    brightest = max(shades)
+    return brightest - min(shades) >= 40 and sum(
+        shade <= brightest - 40 for shade in shades
+    ) >= 8
+
+
+def native_queue_stats(base: Any, task_queue: Any, message_queue: Any = None) -> Any:
+    """Include running sends and pending collection work in the idle proof."""
+    def get_stats() -> dict[str, Any]:
+        stats = base()
+        # qsize() acquires this same lock. Read both counters together so a
+        # worker dequeuing the last item cannot masquerade as an idle sender.
+        for name, queue in (("rpa_task_queue", task_queue), ("message_queue", message_queue)):
+            if queue is None:
+                continue
+            with queue.mutex:
+                size = queue._qsize()
+                unfinished = queue.unfinished_tasks
+            stats[name] = {
+                **stats.get(name, {}),
+                "size": size,
+                "empty": size == 0,
+                "unfinished": unfinished,
+            }
+        return stats
+
+    return get_stats
+
+
+def native_async_runner_class(base: type) -> type:
+    """Track submitted plugin work until collection actually finishes."""
+    class NativeTrackedAsyncRunner(base):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._native_pending_lock = threading.Lock()
+            self._native_pending = 0
+
+        def pending_messages(self) -> int:
+            with self._native_pending_lock:
+                return self._native_pending
+
+        def submit_task(self, message: Any, context: dict) -> Any:
+            if not self.is_running:
+                return super().submit_task(message, context)
+            with self._native_pending_lock:
+                self._native_pending += 1
+            try:
+                return super().submit_task(message, context)
+            except Exception:
+                with self._native_pending_lock:
+                    self._native_pending -= 1
+                raise
+
+        async def _process_and_handle_result(self, message: Any, context: dict) -> Any:
+            try:
+                return await super()._process_and_handle_result(message, context)
+            finally:
+                with self._native_pending_lock:
+                    self._native_pending -= 1
+
+    return NativeTrackedAsyncRunner
+
+
+def native_processor_service_class(base: type) -> type:
+    """Report every stage between native message ingress and collector commit."""
+    class NativeTrackedProcessor(base):
+        def get_status(self) -> dict[str, Any]:
+            pending = 0
+            # Read stages in forward order. A transfer to the async runner
+            # cannot disappear between reading its old and new queues.
+            with self.session_queue_lock:
+                queues = [self.message_queue, *self.session_queues.values()]
+                for queue in queues:
+                    with queue.mutex:
+                        pending += queue.unfinished_tasks
+            pending += self.async_runner.pending_messages()
+            collectors = [
+                plugin for plugin in self.plugin_manager.plugins
+                if getattr(plugin, "name", "") == "group-stats-collector"
+            ]
+            collector_queue = getattr(collectors[0], "_queue", None) if len(collectors) == 1 else None
+            worker = getattr(collectors[0], "_worker", None) if len(collectors) == 1 else None
+            # handle_message hands off to this final writer queue and returns
+            # immediately. An idle async runner alone does not prove commit.
+            if collector_queue is None or worker is None or not worker.is_alive():
+                pending = None
+            else:
+                with collector_queue.mutex:
+                    pending += collector_queue.unfinished_tasks
+            return {**super().get_status(), "pending_messages": pending}
+
+    return NativeTrackedProcessor
+
+
 def _snapshot_difference_ratio(
     reference: tuple[int, int, bytes] | None,
     image: Any,
@@ -758,6 +862,8 @@ def _snapshot_difference_ratio(
     current = _image_rgb_snapshot(image)
     if reference is None or current is None or reference[:2] != current[:2]:
         return -1.0
+    if threshold > 0 and reference[2] == current[2]:
+        return 0.0
     first = reference[2]
     second = current[2]
     width, height = reference[:2]
@@ -1036,23 +1142,27 @@ def native_send_text_handler_class(base: type) -> type:
                     self._cancel_relay_editor()
 
         def execute(self, action: Any) -> bool:
-            parsed = parse_native_relay_template(action.content)
-            if parsed is None:
-                success = super().execute(action)
-            else:
-                try:
-                    success = self._execute_native_relay(action, *parsed)
-                finally:
-                    self._cleanup()
-            if success:
-                marker = getattr(
-                    getattr(self, "window_manager", None),
-                    "mark_session_action_success",
-                    None,
-                )
-                if callable(marker):
-                    marker(str(getattr(action, "target", "") or ""))
-            return success
+            success = False
+            manager = getattr(self, "window_manager", None)
+            try:
+                parsed = parse_native_relay_template(action.content)
+                if parsed is None:
+                    success = super().execute(action)
+                else:
+                    try:
+                        success = self._execute_native_relay(action, *parsed)
+                    finally:
+                        self._cleanup()
+                if success:
+                    marker = getattr(manager, "mark_session_action_success", None)
+                    if callable(marker):
+                        marker(str(getattr(action, "target", "") or ""))
+                return success
+            finally:
+                if not success:
+                    invalidate = getattr(manager, "_invalidate_verified_session", None)
+                    if callable(invalidate):
+                        invalidate()
 
     return NativeRelaySendTextMessageHandler
 
@@ -1064,13 +1174,14 @@ def native_window_manager_class(base: type) -> type:
             self._recent_verified_target = ""
             self._recent_verified_at = 0.0
             self._recent_verified_window_id = ""
+            self._recent_verified_title = None
             self._room_route_references: dict[
                 tuple[str, str], tuple[int, int, bytes] | None
             ] = {}
 
         def _room_route_reference_path(self, target: str, area: str) -> Path:
             digest = hashlib.sha256(
-                f"v1\0{target}".encode("utf-8")
+                f"v2\0{target}".encode("utf-8")
             ).hexdigest()[:24]
             return _ROOM_ROUTE_REFERENCE_DIR / f"{digest}.{area}.rgbz"
 
@@ -1094,9 +1205,12 @@ def native_window_manager_class(base: type) -> type:
                 if len(pixels) != width * height * 3:
                     raise ValueError("invalid room-route reference payload")
                 reference = (width, height, pixels)
+                if not _room_route_has_glyphs(reference):
+                    raise ValueError("room-route reference contains no title glyphs")
             except FileNotFoundError:
                 pass
             except Exception as exc:
+                reference = None
                 self.logger.warning(
                     "Ignoring invalid room-route pixel reference: target=%s area=%s error=%s",
                     target,
@@ -1113,7 +1227,7 @@ def native_window_manager_class(base: type) -> type:
             image: Any,
         ) -> None:
             reference = _image_rgb_snapshot(image)
-            if reference is None:
+            if not _room_route_has_glyphs(reference):
                 return
             key = (target, area)
             self._room_route_references[key] = reference
@@ -1180,6 +1294,10 @@ def native_window_manager_class(base: type) -> type:
             self._recent_verified_target = ""
             self._recent_verified_at = 0.0
             self._recent_verified_window_id = ""
+            self._recent_verified_title = None
+            self.last_switch_session = None
+            self.last_switch_session_time = None
+            self.current_session_name = ""
 
         def mark_session_action_success(self, target: str) -> None:
             target = str(target or "").strip()
@@ -1188,6 +1306,9 @@ def native_window_manager_class(base: type) -> type:
             self._recent_verified_target = target
             self._recent_verified_at = time.monotonic()
             self._recent_verified_window_id = str(getattr(self, "window_id", "") or "")
+            self._recent_verified_title = _image_rgb_snapshot(
+                self._current_session_title_image(target)
+            )
 
         def _can_reuse_verified_session(self, target: str) -> bool:
             target = str(target or "").strip()
@@ -1200,11 +1321,22 @@ def native_window_manager_class(base: type) -> type:
             ):
                 return False
             window_id = str(getattr(self, "window_id", "") or "")
-            return (
+            same_window = (
                 bool(self._recent_verified_window_id)
                 and bool(window_id)
                 and self._recent_verified_window_id == window_id
             )
+            if not same_window:
+                self._invalidate_verified_session()
+                return False
+            reference = self._recent_verified_title
+            difference = _snapshot_difference_ratio(
+                reference, self._current_session_title_image(target)
+            ) if _room_route_has_glyphs(reference) else -1.0
+            if not 0 <= difference <= _ROOM_ROUTE_MAX_DIFFERENCE:
+                self._invalidate_verified_session()
+                return False
+            return True
 
         def _dismiss_stale_file_choosers(self) -> int:
             """Close only known orphaned transient windows before an RPA action.
@@ -1393,6 +1525,7 @@ def native_window_manager_class(base: type) -> type:
             """Run UI cleanup only after collector verification found a failure."""
             if not _RPA_RECOVERY_REQUEST.is_file():
                 return False
+            self._invalidate_verified_session()
             self.logger.warning("Recovering WeChat UI after an unverified delivery")
             self._dismiss_stale_file_choosers()
             recovered = self._dismiss_in_window_transient()
@@ -1418,7 +1551,14 @@ def native_window_manager_class(base: type) -> type:
                     self.logger.info("Reusing recently verified WeChat session: %s", target)
                     return True
                 self._invalidate_verified_session()
-            return super().ensure_action_ready(action)
+            try:
+                ready = super().ensure_action_ready(action)
+            except Exception:
+                self._invalidate_verified_session()
+                raise
+            if not ready:
+                self._invalidate_verified_session()
+            return ready
 
         def _clear_session_search(self) -> None:
             """Clear the left session-list search box without invoking Ctrl+F.
@@ -1604,19 +1744,23 @@ def native_window_manager_class(base: type) -> type:
                     region=list(_ROOM_ROUTE_TITLE_REGION),
                 )
             except Exception as exc:
-                self.logger.debug("截取会话标题像素区域失败: %s", exc)
+                logging.getLogger(__name__).debug("截取会话标题像素区域失败: %s", exc)
                 return None
 
         def _current_session_title_labels(self) -> list[str]:
             x = int(getattr(self, "MSG_TOP_X", 0) or 0)
             width = int(getattr(self, "MSG_WIDTH", 0) or 0)
-            height = max(96, int(getattr(self, "TITLE_BAR_HEIGHT", 0) or 0))
-            if x <= 0 or width <= 0 or height <= 0:
+            if x <= 0 or width <= 0:
                 return []
+            # The fixed native desktop title starts at y=38. Capture its first
+            # line only, including a margin left of the detected pane boundary;
+            # OCR must not borrow a group number from a duty suffix or message.
+            x = max(0, x - 12)
+            height = 28
             try:
                 started = time.perf_counter()
                 screenshot = self.image_processor.take_screenshot(
-                    region=[x, 0, width, height],
+                    region=[x, 30, width, height],
                     save_path="/config/runtime_images/session_title_verify.png",
                 )
                 if screenshot is None:
@@ -1826,10 +1970,23 @@ def native_window_manager_class(base: type) -> type:
             if self._can_reuse_verified_session(target):
                 self.logger.info("Skipping repeated room search for verified session: %s", target)
                 return True
+            # A failed search can leave any of the probed rooms selected.
+            # Invalidate *before* touching UI, including upstream's own cache.
+            self._invalidate_verified_session()
+            success = False
+            try:
+                success = self._switch_session_uncached(target)
+                if success:
+                    self.mark_session_action_success(target)
+                return success
+            finally:
+                if not success:
+                    self._invalidate_verified_session()
+
+        def _switch_session_uncached(self, target: str) -> bool:
             managed_recent = _uses_recent_session_fallback(target)
             if managed_recent:
                 if self._switch_recent_session(target):
-                    self.mark_session_action_success(target)
                     return True
                 self.logger.error(
                     "Managed room was not found through the sidebar; refusing Ctrl+F fallback: %s",
@@ -1857,7 +2014,6 @@ def native_window_manager_class(base: type) -> type:
                     switched = super().switch_session(search_target)
                     labels = self._current_session_title_labels() if switched else []
                     if switched and native_session_title_matches(target, labels):
-                        self.mark_session_action_success(target)
                         return True
                     self.logger.error(
                         "Selected WeChat session did not match target (attempt %s/2): "
@@ -1866,9 +2022,6 @@ def native_window_manager_class(base: type) -> type:
                         search_target,
                         labels,
                     )
-                    self.last_switch_session = None
-                    self.last_switch_session_time = None
-                    self.current_session_name = ""
                     self._invalidate_verified_session()
                 return False
             finally:
@@ -2475,6 +2628,20 @@ def main() -> Any:
     )
     factory_logger.setLevel(logging.WARNING)
     factory_logger.addFilter(_UnknownMessageNoiseFilter())
+    from wechat_ai_bot.common import queues
+    queues.get_queue_stats = native_queue_stats(
+        queues.get_queue_stats, queues.rpa_task_queue, queues.message_queue
+    )
+    # debug may have been imported by a plugin before this native entry point.
+    from wechat_ai_bot.mcp import debug
+    debug.get_queue_stats = queues.get_queue_stats
+    from wechat_ai_bot.services.core import async_plugin_runner, processor_service
+    tracked_runner = native_async_runner_class(async_plugin_runner.AsyncPluginRunner)
+    async_plugin_runner.AsyncPluginRunner = tracked_runner
+    processor_service.AsyncPluginRunner = tracked_runner
+    processor_service.ProcessorService = native_processor_service_class(
+        processor_service.ProcessorService
+    )
     from wechat_ai_bot.weixin import message_factory
     message_factory.FACTORY_REGISTRY[message_factory.MessageType.Quote] = (
         native_quote_message_factory_class(message_factory.TextMessageFactory)()
