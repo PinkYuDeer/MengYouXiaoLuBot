@@ -38,6 +38,7 @@ from .linux_config import (
     write_json,
 )
 from .linux_bot import (
+    NATIVE_RELAY_LOCAL_TYPE,
     native_session_search_target,
     native_session_uses_ui_remark,
     parse_native_relay_template,
@@ -92,6 +93,8 @@ SNAPSHOT_SCHEMA_VERSION = 1
 PINNED_SCHEDULE_ID = "pinned_links"
 FEEDBACK_DELIVERY_VERIFY_DELAY_SECONDS = 20
 FEEDBACK_DELIVERY_VERIFY_TIMEOUT_SECONDS = 40
+FEEDBACK_DELIVERY_CLOCK_SKEW_SECONDS = 2
+FEEDBACK_DELIVERY_LATE_VERIFY_SECONDS = 15 * 60
 FEEDBACK_QUEUE_RECHECK_SECONDS = 5
 FEEDBACK_HISTORY_LIMIT = 5000
 DEFAULT_PUBLISH_INTERVAL_SECONDS = 6 * 60
@@ -3971,8 +3974,12 @@ def _room_source_label(room_username: str, room_rows: Sequence[RoomRow]) -> str:
 
 
 def _feedback_text_digest(text: str) -> str:
-    """Hash text exactly as the collector stores it after normalizing line ends."""
+    """Hash collector text, allowing native relay formatting whitespace."""
     normalized = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    if parse_native_relay_template(normalized) is not None:
+        # WeChat renders the native card with spaces after its numbered entry
+        # and may collapse empty lines from the submitted editor template.
+        normalized = "".join(normalized.split())
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
@@ -4060,20 +4067,27 @@ def verify_feedback_deliveries(
     """Reconcile RPA's optimistic success signal with collector evidence.
 
     RPA can report a completed action even when a failed chat search leaves the
-    previous conversation selected. Text sends are confirmed from their exact
-    mirrored content. Once the 40-second deadline has passed, a retry becomes
-    eligible only after the live RPA queue is proven empty; the caller first
-    sends the returned human-readable anomaly to the insider room and then
-    performs the one allowed retry.
+    previous conversation selected. Text and native relay sends are confirmed
+    from mirrored content and room IDs. After 40 seconds, a text retry becomes
+    eligible only when RPA and collector processing are proven idle. Native
+    relay submissions can commit before the editor closes, so missing evidence
+    only produces an alert.
     """
     now = int(time.time()) if now is None else int(now)
     deliveries = state.setdefault("feedback_delivery", {})
     attempts = state.setdefault("feedback_attempts", {})
     pending: list[tuple[str, Mapping[str, Any]]] = []
     for key, value in deliveries.items():
-        if not isinstance(value, Mapping) or value.get("status") != "pending":
+        if not isinstance(value, Mapping) or value.get("status") not in {"pending", "unverified"}:
             continue
         attempted_at = int(value.get("completed_at") or value.get("attempted_at") or 0)
+        if (
+            value.get("status") == "unverified"
+            and now - attempted_at > FEEDBACK_DELIVERY_LATE_VERIFY_SECONDS
+        ):
+            # Bound late reconciliation so old alerts never force every poll
+            # to scan the collector from a historical message watermark.
+            continue
         digest = str(value.get("text_digest") or "")
         queue_check_after = int(value.get("queue_check_after") or 0)
         if (
@@ -4100,15 +4114,15 @@ def verify_feedback_deliveries(
     time_column = "created_at" if "created_at" in columns else "null"
     rows = connection.execute(
         f"""
-        select rowid, room_username, content, raw_content,
+        select rowid, room_username, local_type, content, raw_content,
                {self_column} as is_self_sent, {time_column} as created_at
         from messages
-        where rowid > ? and local_type in (1, 2)
+        where rowid > ? and local_type in (1, 2, ?)
         order by rowid
         """,
-        (minimum_rowid,),
+        (minimum_rowid, NATIVE_RELAY_LOCAL_TYPE),
     ).fetchall()
-    by_digest: dict[str, set[tuple[int, str, int | None]]] = defaultdict(set)
+    by_digest: dict[str, set[tuple[int, str, int | None, int]]] = defaultdict(set)
     for row in rows:
         if not bool(row["is_self_sent"]):
             continue
@@ -4116,6 +4130,7 @@ def verify_feedback_deliveries(
             if content:
                 by_digest[_feedback_text_digest(content)].add((
                     int(row["rowid"]), str(row["room_username"]), row["created_at"],
+                    int(row["local_type"]),
                 ))
 
     anomalies: list[dict[str, Any]] = []
@@ -4124,6 +4139,10 @@ def verify_feedback_deliveries(
         attempted_at = int(value.get("completed_at") or value["attempted_at"])
         sent_after = int(value.get("attempted_at") or attempted_at)
         watermark = int(value.get("message_rowid") or 0)
+        is_native_relay = (
+            value.get("message_kind") == "原生接龙"
+            or parse_native_relay_template(str(value.get("message") or "")) is not None
+        )
         expected = str(value.get("recipient") or "")
         expected_display = str(value.get("recipient_display") or expected)
         expected_label = (
@@ -4136,6 +4155,9 @@ def verify_feedback_deliveries(
             limit=320,
         )
         accepted_digests = {str(value.get("text_digest") or "")}
+        if is_native_relay:
+            # Older pending records hashed the editor's original whitespace.
+            accepted_digests.add(_feedback_text_digest(str(value.get("message") or "")))
         extra_digests = value.get("accepted_text_digests")
         if isinstance(extra_digests, list):
             accepted_digests.update(
@@ -4144,8 +4166,15 @@ def verify_feedback_deliveries(
         observed = sorted({
             room
             for digest in accepted_digests
-            for rowid, room, created_at in by_digest.get(digest, set())
-            if rowid > watermark and (created_at is None or int(created_at) >= sent_after)
+            for rowid, room, created_at, local_type in by_digest.get(digest, set())
+            if rowid > watermark
+            # Native timestamps may trail the host clock by a few seconds.
+            # Keep the rowid watermark and reject genuinely old backfills.
+            and (
+                created_at is None
+                or int(created_at) >= sent_after - FEEDBACK_DELIVERY_CLOCK_SKEW_SECONDS
+            )
+            and (not is_native_relay or local_type == NATIVE_RELAY_LOCAL_TYPE)
         })
         if expected in observed:
             deliveries[key] = {**value, "status": "confirmed", "verified_at": now, "observed_rooms": observed}
@@ -4155,16 +4184,21 @@ def verify_feedback_deliveries(
             deliveries[key] = {**value, "status": "misrouted", "verified_at": now, "observed_rooms": observed}
             if key in attempts:
                 attempts[key]["status"] = "misrouted"
-            anomalies.append({
-                "type": "实时回复落点错误",
-                "location": f"{expected_display} / 回执 {key[:12]}",
-                "detail": (
-                    f"目标群：{expected_label}\n"
-                    f"消息内容：{message_summary}\n"
-                    f"实际采集于：{'、'.join(observed)}。落点错误不自动重发，请人工核对。"
-                ),
-            })
+            if value.get("status") != "unverified":
+                anomalies.append({
+                    "type": "实时回复落点错误",
+                    "location": f"{expected_display} / 回执 {key[:12]}",
+                    "detail": (
+                        f"目标群：{expected_label}\n"
+                        f"消息内容：{message_summary}\n"
+                        f"实际采集于：{'、'.join(observed)}。落点错误不自动重发，请人工核对。"
+                    ),
+                })
             changed = True
+        elif value.get("status") == "unverified":
+            # Collector decoding can lag well beyond the delivery deadline.
+            # Reconcile late evidence after one alert, without another resend.
+            continue
         elif now - attempted_at >= FEEDBACK_DELIVERY_VERIFY_TIMEOUT_SECONDS:
             if rpa_queue_empty is False:
                 deliveries[key] = {
@@ -4175,8 +4209,12 @@ def verify_feedback_deliveries(
                 continue
             retry_count = int(value.get("retry_count") or 0)
             queue_known = rpa_queue_empty is not None
-            retry_ready = queue_known and rpa_queue_empty and retry_count == 0 and bool(
-                str(value.get("message") or "")
+            retry_ready = (
+                not is_native_relay
+                and queue_known
+                and rpa_queue_empty
+                and retry_count == 0
+                and bool(str(value.get("message") or ""))
             )
             status = "retry_ready" if retry_ready else "unverified"
             deliveries[key] = {
@@ -4189,7 +4227,9 @@ def verify_feedback_deliveries(
             if key in attempts:
                 attempts[key]["status"] = status
             if retry_ready:
-                outcome = "RPA 发送队列为空；已向 0 群告警，随后将只重发 1 次。"
+                outcome = "发送与采集任务均已完成；已向 0 群告警，随后将只重发 1 次。"
+            elif is_native_relay:
+                outcome = "原生接龙可能已经提交；未采集到卡片，停止自动重发，请人工核对。"
             elif retry_count >= 1:
                 outcome = "这已经是唯一一次重发，仍未采集到；停止重发，请人工核对。"
             elif not queue_known:
@@ -4252,25 +4292,49 @@ def _request_rpa_recovery(path: Path = RPA_RECOVERY_REQUEST) -> None:
 
 
 async def _rpa_queue_empty(*, call: Any = mcp_call) -> bool | None:
-    """Read the live aggregate RPA queue conservatively.
+    """Prove that both sending and collector work have drained.
 
-    The upstream queue does not expose per-action IDs. An empty queue proves
-    that an already-completed send is no longer waiting; a nonempty queue makes
-    us defer recovery until the sender is idle. Missing/invalid status never
-    authorizes an automatic duplicate.
+    Queue.empty() excludes work already taken by a worker. The native adapter
+    exposes Queue.unfinished_tasks for RPA and incoming messages, including
+    actions being executed and incoming messages awaiting session dispatch.
+    Processor.pending_messages also covers per-session and submitted async
+    plugin work. A send cannot be retried while its receipt may still arrive.
     """
     status = await call("get_runtime_status", {})
     queues = status.get("queues")
     queues = queues if isinstance(queues, Mapping) else {}
-    queue = queues.get("rpa_task_queue")
-    queue = queue if isinstance(queue, Mapping) else {}
-    empty = queue.get("empty")
-    if isinstance(empty, bool):
-        return empty
-    size = queue.get("size")
-    if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
-        return size == 0
-    return None
+    idle: list[bool | None] = []
+    for name in ("rpa_task_queue", "message_queue"):
+        queue = queues.get(name)
+        queue = queue if isinstance(queue, Mapping) else {}
+        unfinished = queue.get("unfinished")
+        if type(unfinished) is not int or unfinished < 0:
+            idle.append(None)
+            continue
+        empty = queue.get("empty")
+        size = queue.get("size")
+        valid_size = type(size) is int and size >= 0
+        if unfinished or empty is False or (valid_size and size > 0):
+            idle.append(False)
+        elif empty is True or (valid_size and size == 0):
+            idle.append(True)
+        else:
+            idle.append(None)
+    services = status.get("services")
+    services = services if isinstance(services, Mapping) else {}
+    processor = services.get("processor")
+    processor = processor if isinstance(processor, Mapping) else {}
+    pending = processor.get("pending_messages")
+    running = processor.get("is_running")
+    if running is False:
+        idle.append(False)
+    elif running is not True:
+        idle.append(None)
+    else:
+        idle.append(pending == 0 if type(pending) is int and pending >= 0 else None)
+    if False in idle:
+        return False
+    return None if None in idle else True
 
 
 async def _retry_unverified_feedback(
@@ -4406,34 +4470,42 @@ async def _send_text_attempt(
         "dispatch_status": "dispatching",
         "dispatch_completed": False,
     }
-    # Score results are the only replies allowed to survive a service
-    # restart. Persist their complete verification/retry contract *before*
-    # entering RPA: a timeout or process interruption is precisely the case in
-    # which post-send reconstruction is impossible.
-    if resume_after_restart:
-        state.setdefault("feedback_delivery", {})[attempt_key] = delivery
+    # Every send needs collector verification even when RPA times out or
+    # rejects it. Persist before dispatch, while resume_after_restart still
+    # limits recovery across service restarts to score results.
+    state.setdefault("feedback_delivery", {})[attempt_key] = delivery
     write_json(state_path, state)
-    result = await call("send_text_msg", {**args, "dry_run": False})
-    if not (
-        result.get("status") == "executed"
-        and result.get("completed")
-        and (result.get("result") or {}).get("ok")
-    ):
-        raise RuntimeError("实时消息未得到明确成功回执")
+    try:
+        result = await call("send_text_msg", {**args, "dry_run": False})
+        delivery["dispatch_status"] = str(result.get("status") or "unknown")
+        delivery["dispatch_completed"] = bool(result.get("completed"))
+        delivery["dispatch_ok"] = bool((result.get("result") or {}).get("ok"))
+        if not (
+            result.get("status") == "executed"
+            and delivery["dispatch_completed"]
+            and delivery["dispatch_ok"]
+        ):
+            raise RuntimeError("实时消息未得到明确成功回执")
+    except Exception as error:
+        if delivery["dispatch_status"] == "dispatching":
+            delivery["dispatch_status"] = "error"
+        delivery["dispatch_error"] = type(error).__name__
+        delivery["dispatch_failed_at"] = int(time.time())
+        write_json(state_path, state)
+        raise
     completed_at = int(time.time())
+    offline_native_ack = is_native_relay and database is None
     attempts[attempt_key]["status"] = "sent"
     attempts[attempt_key]["completed_at"] = completed_at
     state.setdefault("feedback_delivery", {})[attempt_key] = {
         **delivery,
-        # Native relay cards are stored by WeChat as an unsupported non-text
-        # application type (currently 227633266737), so the text mirror cannot
-        # confirm them. The native handler itself verifies that the relay editor
-        # closed after submit; its completed OK result is the authoritative ack.
-        "status": "confirmed_native" if is_native_relay else "pending",
+        # Production verifies native card content and room IDs in the collector.
+        # Retain the UI-only acknowledgement for offline callers without a DB.
+        "status": "confirmed_native" if offline_native_ack else "pending",
         "completed_at": completed_at,
         "dispatch_status": str(result.get("status") or ""),
         "dispatch_completed": bool(result.get("completed")),
-        **({"verified_at": completed_at} if is_native_relay else {}),
+        **({"verified_at": completed_at} if offline_native_ack else {}),
     }
     if len(attempts) > FEEDBACK_HISTORY_LIMIT:
         state["feedback_attempts"] = dict(sorted(

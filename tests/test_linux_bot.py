@@ -20,6 +20,9 @@ from wechat_group_stats.linux_bot import (
     native_session_uses_ui_remark,
     native_session_title_matches,
     native_window_manager_class,
+    native_queue_stats,
+    native_async_runner_class,
+    native_processor_service_class,
     parse_native_relay_template,
     path_is_on_readonly_mount,
     mention_unique_candidate_pixel_changed,
@@ -589,6 +592,11 @@ class NativeRoomSearchTests(unittest.TestCase):
                 self.window_aligned = True
                 self.actual_window_geometry = {}
                 self.last_window_state = "ready"
+                self.image_processor = SimpleNamespace(
+                    take_screenshot=lambda **kwargs: _FakeImage(48, 15).with_rectangle(
+                        2, 2, 10, 12, (0, 0, 0)
+                    ),
+                )
 
             def _window_geometry(self, window_id):
                 calls.append(("geometry", window_id))
@@ -619,6 +627,111 @@ class NativeRoomSearchTests(unittest.TestCase):
         self.assertNotIn(("slow-switch", "测试群"), calls)
         self.assertIn(("geometry", "77"), calls)
         self.assertNotIn(("xdotool", "key", "Escape"), calls)
+
+    def _cached_room_manager(self):
+        class Upstream:
+            logger = logging.getLogger("test.route")
+            window_id = "77"
+
+        manager = native_window_manager_class(Upstream)()
+        manager.selected = "萌友2群"
+        manager._current_session_title_image = lambda _target: (
+            _FakeImage(48, 15).with_rectangle(2, 2, 10, 12, (0, 0, 0))
+            if manager.selected == "萌友2群" else
+            _FakeImage(48, 15).with_rectangle(25, 4, 45, 7, (0, 0, 0))
+        )
+        manager.mark_session_action_success("萌友2群")
+        return manager
+
+    def test_failed_or_interrupted_switch_cannot_reuse_previous_room(self):
+        for exception in (False, True):
+            with self.subTest(exception=exception):
+                manager = self._cached_room_manager()
+
+                def failed_switch(_target):
+                    self.assertEqual(manager._recent_verified_target, "")
+                    self.assertIsNone(manager.last_switch_session)
+                    manager.selected = "萌友4群"
+                    if exception:
+                        raise RuntimeError("search interrupted")
+                    return False
+
+                manager._switch_recent_session = failed_switch
+                if exception:
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        manager.switch_session("萌友3群")
+                else:
+                    self.assertFalse(manager.switch_session("萌友3群"))
+                self.assertEqual(manager._recent_verified_target, "")
+                self.assertEqual(manager.current_session_name, "")
+                searched = []
+
+                def verified_switch(target):
+                    searched.append(target)
+                    manager.selected = target
+                    return True
+
+                manager._switch_recent_session = verified_switch
+                self.assertTrue(manager.switch_session("萌友2群"))
+                self.assertEqual(searched, ["萌友2群"])
+                self.assertEqual(manager.selected, "萌友2群")
+
+    def test_same_window_changed_room_requires_fresh_route(self):
+        manager = self._cached_room_manager()
+        manager.selected = "萌友4群"
+        searched = []
+        manager._switch_recent_session = lambda target: searched.append(target) or False
+        with patch("wechat_group_stats.linux_bot.time.sleep") as sleep:
+            self.assertFalse(manager.switch_session("萌友2群"))
+        self.assertEqual(searched, ["萌友2群"])
+        sleep.assert_not_called()
+
+    def test_blank_title_is_never_reused_or_persisted(self):
+        import struct
+        import zlib
+
+        manager = self._cached_room_manager()
+        manager._current_session_title_image = lambda _target: _FakeImage(48, 15)
+        manager.mark_session_action_success("萌友2群")
+        self.assertFalse(manager._can_reuse_verified_session("萌友2群"))
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "wechat_group_stats.linux_bot._ROOM_ROUTE_REFERENCE_DIR", Path(directory)
+        ):
+            manager._remember_room_route_reference("萌友2群", "title", _FakeImage(48, 15))
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            path = manager._room_route_reference_path("萌友2群", "title")
+            for magic, pixels in ((b"WRP2", b"\xff" * (48 * 15 * 3)),
+                                  (b"WRP1", _image_rgb_snapshot(
+                                      _FakeImage(48, 15).with_rectangle(2, 2, 10, 12)
+                                  )[2])):
+                with self.subTest(magic=magic):
+                    path.write_bytes(magic + struct.pack(">II", 48, 15) + zlib.compress(pixels))
+                    manager._room_route_references.clear()
+                    self.assertIsNone(manager._load_room_route_reference("萌友2群", "title"))
+                    self.assertIsNone(manager._room_route_references[("萌友2群", "title")])
+
+    def test_failed_text_handler_invalidates_route_cache(self):
+        for exception in (False, True):
+            with self.subTest(exception=exception):
+                manager = self._cached_room_manager()
+
+                class Upstream:
+                    def execute(self, _action):
+                        if exception:
+                            raise RuntimeError("send interrupted")
+                        return False
+
+                handler = native_send_text_handler_class(Upstream)()
+                handler.window_manager = manager
+                if exception:
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        handler.execute(SimpleNamespace(content="普通回复", target="萌友2群"))
+                else:
+                    self.assertFalse(handler.execute(SimpleNamespace(
+                        content="普通回复", target="萌友2群"
+                    )))
+                self.assertEqual(manager._recent_verified_target, "")
+                self.assertIsNone(manager.last_switch_session)
 
     def test_unverified_delivery_marker_triggers_one_cleanup(self):
         calls = []
@@ -666,6 +779,7 @@ class NativeRoomSearchTests(unittest.TestCase):
 
             self.assertFalse(marker.exists())
             self.assertIn(("xdotool", "key", "Escape"), calls)
+            self.assertEqual(manager._recent_verified_target, "")
 
     def test_uses_stable_group_name_before_mutable_suffix(self):
         self.assertEqual(
@@ -1128,7 +1242,7 @@ class NativeRoomSearchTests(unittest.TestCase):
             )
 
         self.assertEqual(len(clicks), 2)
-        self.assertEqual(screenshots[0], [270, 0, 730, 96])
+        self.assertEqual(screenshots[0], [258, 30, 730, 28])
         self.assertEqual(screenshots[1], [60, 75, 210, 704])
         self.assertEqual(manager.current_session_name, "萌友小酒馆0群-内幕群丨关注值班表")
 
@@ -1145,7 +1259,7 @@ class NativeRoomSearchTests(unittest.TestCase):
             "炉石萌友小酒馆1群",
             ["炉石萌友小酒馆4群|萌友杯专用群"],
         ))
-        self.assertTrue(native_session_title_matches(
+        self.assertFalse(native_session_title_matches(
             "萌友小酒馆0群-内幕群丨关注值班表",
             ["×", "R口", "馆0群内草群羊注值班表（19）"],
         ))
@@ -1153,6 +1267,100 @@ class NativeRoomSearchTests(unittest.TestCase):
             "萌友小酒馆0群-内幕群丨关注值班表",
             ["萌友小酒馆10群-测试群（19）"],
         ))
+        for labels in (
+            ["萌友4群|联系2群值班"],
+            ["无关测试2群"],
+            ["萌友4群", "萌友2群"],
+            ["萌友20群"],
+        ):
+            with self.subTest(labels=labels):
+                self.assertFalse(native_session_title_matches("萌友2群", labels))
+        self.assertTrue(native_session_title_matches("萌友2群", ["口", "萌友", "2群(457)"]))
+
+
+class NativeQueueStatsTests(unittest.TestCase):
+    def test_async_collection_is_counted_from_submission_through_completion(self):
+        import asyncio
+        from queue import Queue
+        from threading import Lock
+
+        class Runner:
+            is_running = True
+
+            def submit_task(self, message, context):
+                if message == "submit-error":
+                    raise RuntimeError("cannot submit")
+
+            async def _process_and_handle_result(self, message, context):
+                if message == "process-error":
+                    raise RuntimeError("cannot process")
+
+        class Processor:
+            def get_status(self):
+                return {"is_running": True}
+
+        runner = native_async_runner_class(Runner)()
+        processor = native_processor_service_class(Processor)()
+        processor.message_queue = Queue()
+        processor.session_queues = {"room": Queue()}
+        processor.session_queue_lock = Lock()
+        processor.async_runner = runner
+        collector = SimpleNamespace(
+            name="group-stats-collector", _queue=Queue(),
+            _worker=SimpleNamespace(is_alive=lambda: True),
+        )
+        processor.plugin_manager = SimpleNamespace(plugins=[collector])
+        queue = processor.session_queues["room"]
+        queue.put("message")
+        queue.get_nowait()
+        self.assertEqual(processor.get_status()["pending_messages"], 1)
+        runner.submit_task("message", {})
+        queue.task_done()
+        self.assertEqual(processor.get_status()["pending_messages"], 1)
+        collector._queue.put("message")
+        asyncio.run(runner._process_and_handle_result("message", {}))
+        # The plugin returns before its writer thread commits the snapshot.
+        # Even an empty ingress/session/async pipeline must remain busy here.
+        self.assertEqual(processor.get_status()["pending_messages"], 1)
+        collector._queue.get_nowait()
+        self.assertEqual(processor.get_status()["pending_messages"], 1)
+        collector._queue.task_done()
+        self.assertEqual(processor.get_status()["pending_messages"], 0)
+        runner.submit_task("process-error", {})
+        with self.assertRaisesRegex(RuntimeError, "cannot process"):
+            asyncio.run(runner._process_and_handle_result("process-error", {}))
+        with self.assertRaisesRegex(RuntimeError, "cannot submit"):
+            runner.submit_task("submit-error", {})
+        self.assertEqual(processor.get_status(), {"is_running": True, "pending_messages": 0})
+        collector._worker = SimpleNamespace(is_alive=lambda: False)
+        self.assertIsNone(processor.get_status()["pending_messages"])
+        processor.plugin_manager.plugins = []
+        self.assertIsNone(processor.get_status()["pending_messages"])
+
+    def test_dequeued_action_is_still_unfinished(self):
+        from queue import Queue
+
+        queue = Queue()
+        stats = native_queue_stats(lambda: {"message_queue": {"size": 0}}, queue)
+        queue.put("send")
+        self.assertEqual(stats()["rpa_task_queue"], {"size": 1, "empty": False, "unfinished": 1})
+        queue.get_nowait()
+        self.assertEqual(stats()["rpa_task_queue"], {"size": 0, "empty": True, "unfinished": 1})
+        queue.task_done()
+        self.assertEqual(stats()["rpa_task_queue"], {"size": 0, "empty": True, "unfinished": 0})
+        self.assertEqual(stats()["message_queue"], {"size": 0})
+
+    def test_collector_backlog_is_included_until_processing_finishes(self):
+        from queue import Queue
+
+        rpa, messages = Queue(), Queue()
+        stats = native_queue_stats(lambda: {}, rpa, messages)
+        messages.put("incoming")
+        messages.get_nowait()
+        self.assertEqual(stats()["message_queue"], {"size": 0, "empty": True, "unfinished": 1})
+        self.assertEqual(stats()["rpa_task_queue"]["unfinished"], 0)
+        messages.task_done()
+        self.assertEqual(stats()["message_queue"]["unfinished"], 0)
 
     def test_window_manager_fails_closed_after_two_wrong_titles(self):
         class Upstream:
