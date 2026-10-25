@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -294,7 +295,10 @@ class KdocsUploadRetryTest(unittest.TestCase):
 
             self.assertTrue(_cloud_baseline_is_current(output, url, digest))
             self.assertFalse(_cloud_baseline_is_current(output, url, "0" * 40))
+            changed_at = output.stat().st_mtime_ns + 1_000_000_000
             output.write_bytes(b"manual-local-change")
+            # Same-size writes can share a timestamp tick on Linux filesystems.
+            os.utime(output, ns=(changed_at, changed_at))
             self.assertFalse(_cloud_baseline_is_current(output, url, digest))
 
     def test_cloud_baseline_tracks_complete_local_and_separate_verified_projection(self) -> None:
