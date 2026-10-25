@@ -35,6 +35,7 @@ from .online_points import (
     _cloud_publication_path,
     _cloud_daily_matrices,
     _day_bounds,
+    _daily_sheet_name,
     _matrix_equal,
     _load_captain_config as _load_config,
     _parse_date,
@@ -50,7 +51,7 @@ from .stats_cli import connect
 
 
 CAPTAIN_START = date(2026, 8, 31)
-DAILY_NAME_RE = re.compile(r"^(S\d+)\((\d{1,2})\.(\d{1,2})\)$")
+DAILY_NAME_RE = re.compile(r"^(S\d+)\((?:(\d{4})\.)?(\d{1,2})\.(\d{1,2})\)$")
 
 
 def _save_config_url(path: Path, url: str) -> None:
@@ -65,7 +66,7 @@ def _save_config_url(path: Path, url: str) -> None:
 
 
 def _day_name(season: Season, day: date) -> str:
-    return f"{season.name}({day.month}.{day.day})"
+    return _daily_sheet_name(season, day)
 
 
 def _sheet_day(name: str, seasons: Sequence[Season]) -> date | None:
@@ -75,11 +76,9 @@ def _sheet_day(name: str, seasons: Sequence[Season]) -> date | None:
     season = next((item for item in seasons if item.name == match.group(1)), None)
     if season is None:
         return None
-    try:
-        result = date(season.start.year, int(match.group(2)), int(match.group(3)))
-    except ValueError:
-        return None
-    return result if season.start <= result <= season.end else None
+    return season.calendar_day(
+        int(match.group(3)), int(match.group(4)), int(match.group(2)) if match.group(2) else None,
+    )
 
 
 def _competition_rows(counts: Mapping[str, int]) -> list[list[Any]]:

@@ -63,10 +63,69 @@ class SeasonConfigTest(unittest.TestCase):
         self.assertEqual(s3.end, date(2026, 9, 20))
         self.assertEqual(s4.start, date(2026, 9, 21))
         self.assertEqual(s4.automatic_start, date(2026, 9, 21))
-        self.assertEqual(s4.end, date(2026, 10, 25))
+        self.assertEqual(s4.end, date.max)
+        self.assertFalse(s4.final)
         self.assertEqual(s4.legacy_sheets, ())
         self.assertFalse(s3.archived)
         self.assertFalse(s4.archived)
+
+    def test_latest_season_stays_active_until_an_end_is_confirmed(self) -> None:
+        for end_text in ("未定", "", "2026-11-30"):
+            with self.subTest(end=end_text), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "seasons.csv"
+                path.write_text(
+                    "赛季,开始日期,结束日期,自动统计开始日期,历史积分工作表,封档\n"
+                    f"S4,2026-09-21,{end_text},2026-09-21,,否\n",
+                    encoding="utf-8",
+                )
+                season, = load_seasons(path)
+                expected_end = date(2026, 11, 30) if end_text.startswith("2026") else date.max
+                self.assertEqual(season.end, expected_end)
+                self.assertTrue(season.start <= date(2026, 10, 26) <= season.end)
+                self.assertEqual(_sheet_day("S4(10.26)", (season,)), date(2026, 10, 26))
+
+    def test_open_end_must_be_latest_and_cannot_be_archived(self) -> None:
+        for rows, error in (
+            ("S4,2026-09-21,未定,2026-09-21,,否\nS5,2026-11-01,未定,2026-11-01,,否\n", "只有最新赛季"),
+            ("S4,2026-09-21,未定,2026-09-21,,是\n", "不能封档"),
+        ):
+            with self.subTest(rows=rows), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "seasons.csv"
+                path.write_text(
+                    "赛季,开始日期,结束日期,自动统计开始日期,历史积分工作表,封档\n" + rows,
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, error):
+                    load_seasons(path)
+
+    def test_open_season_can_be_explicitly_scheduled_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "seasons.csv"
+            path.write_text(
+                "赛季,开始日期,结束日期,自动统计开始日期,历史积分工作表,封档\n"
+                "S4,2026-09-21,2026-11-30,2026-09-21,,否\n"
+                "S5,2026-12-01,未定,2026-12-01,,否\n",
+                encoding="utf-8",
+            )
+            seasons = load_seasons(path)
+        for day, expected in ((date(2026, 11, 30), "S4"), (date(2026, 12, 1), "S5")):
+            self.assertEqual(next(item.name for item in seasons if item.start <= day <= item.end), expected)
+        self.assertEqual([item.name for item in _seasons_started_through(seasons, date(2026, 11, 30))], ["S4"])
+
+    def test_open_season_month_day_labels_roll_over_to_next_year(self) -> None:
+        from wechat_group_stats.captain_points import _sheet_day as captain_sheet_day, _day_name
+        from wechat_group_stats.online_points import _daily_sheet_name
+
+        season = Season("S4", date(2026, 9, 21), date.max, date(2026, 9, 21), ())
+        self.assertEqual(_sheet_day("S4(1.1)", (season,)), date(2027, 1, 1))
+        self.assertEqual(captain_sheet_day("S4(1.1)", (season,)), date(2027, 1, 1))
+        self.assertIsNone(season.calendar_day(2, 30))
+        for day in (date(2026, 9, 21), date(2027, 9, 21), date(2028, 2, 29)):
+            name = _daily_sheet_name(season, day)
+            self.assertEqual(_sheet_day(name, (season,)), day)
+            self.assertEqual(_day_name(season, day), name)
+            self.assertEqual(captain_sheet_day(name, (season,)), day)
+        self.assertEqual(_daily_sheet_name(season, date(2027, 9, 21)), "S4(2027.9.21)")
 
     def test_future_season_stays_dormant_until_its_start(self) -> None:
         seasons = (

@@ -150,7 +150,7 @@ SUMMARY_COLOR_SCALES = {
 class Season:
     name: str
     start: date
-    end: date
+    end: date  # date.max represents an end date that has not been decided.
     automatic_start: date
     legacy_sheets: tuple[str, ...]
     archived: bool = False
@@ -158,6 +158,24 @@ class Season:
     @property
     def final(self) -> bool:
         return datetime.now(TIMEZONE).date() > self.end
+
+    def day_label(self, day: date) -> str:
+        year = f"{day.year}." if day.year != self.start.year else ""
+        return f"{year}{day.month}.{day.day}"
+
+    def calendar_day(self, month: int, day: int, year: int | None = None) -> date | None:
+        """Resolve month/day sheet labels, including a calendar-year rollover."""
+        years = (year,) if year is not None else (self.start.year, self.start.year + 1)
+        for candidate_year in years:
+            if candidate_year > date.max.year:
+                continue
+            try:
+                candidate = date(candidate_year, month, day)
+            except ValueError:
+                continue
+            if self.start <= candidate <= self.end:
+                return candidate
+        return None
 
 
 @dataclass
@@ -260,7 +278,8 @@ def load_seasons(path: Path) -> tuple[Season, ...]:
         if not name:
             continue
         start = _parse_date(str(row["开始日期"]), "开始日期")
-        end = _parse_date(str(row["结束日期"]), "结束日期")
+        end_text = str(row.get("结束日期") or "").strip()
+        end = date.max if end_text in {"", "未定"} else _parse_date(end_text, "结束日期")
         automatic_start = _parse_date(str(row["自动统计开始日期"]), "自动统计开始日期")
         if end < start:
             raise ValueError(f"{name} 的结束日期早于开始日期")
@@ -273,11 +292,15 @@ def load_seasons(path: Path) -> tuple[Season, ...]:
         )
         archived_value = normalize_identifier(str(row.get("封档") or ""))
         archived = archived_value in {"是", "true", "yes", "1", "已封档"}
+        if end == date.max and archived:
+            raise ValueError(f"{name} 的结束日期未定，不能封档")
         seasons.append(Season(name, start, end, automatic_start, sheets, archived))
     if not seasons:
         raise ValueError("赛季时间表没有有效赛季")
     seasons.sort(key=lambda item: item.start)
     for previous, current in zip(seasons, seasons[1:], strict=False):
+        if previous.end == date.max:
+            raise ValueError(f"只有最新赛季可将结束日期设为未定；请先确定 {previous.name} 的结束日期")
         if current.start <= previous.end:
             raise ValueError(f"赛季日期重叠：{previous.name} 与 {current.name}")
     return tuple(seasons)
@@ -927,12 +950,13 @@ def leaderboard_rows(
 def _daily_game_header(value: Any) -> Any:
     """Format the shared car ID for display without changing the lookup key."""
     match = re.fullmatch(
-        r"(.+-车\d+)[_-](\d{2})[-/](\d{2})[_-](\d{2})[-:](\d{2})", str(value)
+        r"(.+-车\d+)[_-](?:(\d{4})[-/])?(\d{2})[-/](\d{2})[_-](\d{2})[-:](\d{2})", str(value)
     )
     if not match:
         return value
-    prefix, month, day, hour, minute = match.groups()
-    return f"{prefix}-{month}/{day}-{hour}:{minute}"
+    prefix, year, month, day, hour, minute = match.groups()
+    year_prefix = f"{year}/" if year else ""
+    return f"{prefix}-{year_prefix}{month}/{day}-{hour}:{minute}"
 
 
 def daily_rows(
@@ -1136,7 +1160,7 @@ def _daily_values_from_sheet(
 
 
 def _daily_sheet_name(season: Season, day: date) -> str:
-    return f"{season.name}({day.month}.{day.day})"
+    return f"{season.name}({season.day_label(day)})"
 
 
 def _halfwidth_sheet_name(name: str) -> str:
@@ -1157,17 +1181,15 @@ def _sheet_day(name: str, seasons: Sequence[Season]) -> date | None:
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", name):
         candidate = date.fromisoformat(name)
         return candidate if any(season.start <= candidate <= season.end for season in seasons) else None
-    match = re.fullmatch(r"(S\d+)[（(](\d{1,2})\.(\d{1,2})[）)]", name)
+    match = re.fullmatch(r"(S\d+)[（(](?:(\d{4})\.)?(\d{1,2})\.(\d{1,2})[）)]", name)
     if not match:
         return None
     season = next((item for item in seasons if item.name.casefold() == match.group(1).casefold()), None)
     if season is None:
         return None
-    try:
-        candidate = date(season.start.year, int(match.group(2)), int(match.group(3)))
-    except ValueError:
-        return None
-    return candidate if season.start <= candidate <= season.end else None
+    return season.calendar_day(
+        int(match.group(3)), int(match.group(4)), int(match.group(2)) if match.group(2) else None,
+    )
 
 
 def _copy_worksheet(source: Worksheet, target_workbook: Workbook, name: str) -> Worksheet:

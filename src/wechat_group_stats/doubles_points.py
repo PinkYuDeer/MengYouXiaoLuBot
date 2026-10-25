@@ -68,15 +68,16 @@ def _slice_matrix(
 
 def _game_column_datetime(column: Any, season: online_points.Season) -> datetime:
     match = re.search(
-        r"(\d{2})[-/](\d{2})[_-](\d{2})[-:](\d{2})$",
+        r"(?:(\d{4})[-/])?(\d{2})[-/](\d{2})[_-](\d{2})[-:](\d{2})$",
         str(column),
     )
     if not match:
         raise ValueError(f"双打车次列缺少日期：{column}")
-    month, day, hour, minute = (int(value) for value in match.groups())
-    candidate = date(season.start.year, month, day)
-    if candidate < season.start and season.end.year > season.start.year:
-        candidate = date(season.end.year, month, day)
+    year = int(match.group(1)) if match.group(1) else None
+    month, day, hour, minute = (int(value) for value in match.groups()[1:])
+    candidate = season.calendar_day(month, day, year)
+    if candidate is None:
+        raise ValueError(f"双打车次日期不在 {season.name} 内：{column}")
     return datetime(candidate.year, candidate.month, candidate.day, hour, minute)
 
 
@@ -118,11 +119,13 @@ def _detail_sheet_identity(
 ) -> tuple[str, str]:
     first = _game_column_day(columns[0], season)
     last = _game_column_day(columns[-1], season)
+    first_label = season.day_label(first)
+    last_label = season.day_label(last)
     if first == last:
-        range_name = f"{first.month}.{first.day}"
+        range_name = first_label
         range_title = f"{first.month}月{first.day}日"
     else:
-        range_name = f"{first.month}.{first.day}-{last.month}.{last.day}"
+        range_name = f"{first_label}-{last_label}"
         range_title = f"{first.month}月{first.day}日-{last.month}月{last.day}日"
     suffix = f"-{occurrence}" if occurrence > 1 else ""
     batch = f"（第{occurrence}批）" if occurrence > 1 else ""

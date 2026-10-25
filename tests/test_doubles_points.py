@@ -18,11 +18,23 @@ from wechat_group_stats.doubles_points import (
     _seasons_through,
     _slice_matrix,
     _sort_matrix_game_columns,
+    _game_column_datetime,
 )
 from wechat_group_stats.online_points import Season
 
 
 class DoublesWorkbookTest(unittest.TestCase):
+    def test_open_season_car_dates_do_not_use_unbounded_end_year(self) -> None:
+        season = Season("S4", date(2026, 9, 21), date.max, date(2026, 9, 21), ())
+        value = _game_column_datetime("3群-车01_01-01_20-00", season)
+        self.assertEqual(value.date(), date(2027, 1, 1))
+        self.assertEqual((value.hour, value.minute), (20, 0))
+        self.assertEqual(
+            _game_column_datetime("3群-车01_2028-02-29_20-00", season).date(), date(2028, 2, 29),
+        )
+        name, _ = _detail_sheet_identity(season, ["3群-车01_2027-09-21_20-00"], 1)
+        self.assertEqual(name, "S4(2027.9.21)")
+
     def test_analysis_cache_is_small_metadata_sidecar_and_round_trips(self) -> None:
         with TemporaryDirectory() as directory:
             output = Path(directory) / "points.xlsx"
