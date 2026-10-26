@@ -570,6 +570,62 @@ class NativeRelayTests(unittest.TestCase):
         self.assertEqual(handler._relay_submit_region([1200, 1200, 1300, 1250]),
                          handler._relay_editor_region())
 
+    def test_relay_submit_pixel_proof_is_opt_in_and_ocr_confirmed(self):
+        green = _FakeImage(28, 15, [(7, 193, 96)] * (28 * 15))
+        enabled = green.with_rectangle(13, 1, 18, 13, (255, 255, 255))
+        changed = enabled.with_rectangle(20, 1, 23, 13, (255, 255, 255))
+        disabled = _FakeImage(28, 15, [(180, 200, 185)] * (28 * 15)).with_rectangle(
+            13, 1, 18, 13, (255, 255, 255)
+        )
+        bbox = [861, 1270, 923, 1291]
+        for gate, initial, current, expected_ocr in (
+            ("1", enabled, enabled, 1),
+            ("1", enabled, changed, 2),
+            ("1", enabled, disabled, 2),
+            ("1", green, green, 2),
+            ("0", enabled, enabled, 2),
+        ):
+            with self.subTest(gate=gate, expected_ocr=expected_ocr, current=current):
+                handler = native_send_text_handler_class(type("Base", (), {}))()
+                handler.window_manager = SimpleNamespace(
+                    size_config=SimpleNamespace(width=1920, height=1916),
+                    MSG_TOP_X=301,
+                )
+                handler.logger = SimpleNamespace(info=lambda *args: None,
+                                                 warning=lambda *args: None)
+                image = [initial]
+                captures = []
+                ocr = []
+
+                def screenshot(**kwargs):
+                    captures.append(kwargs['region'])
+                    return image[0]
+
+                def find_text(*args, **kwargs):
+                    ocr.append(args)
+                    return [{"pixel_bbox": bbox}]
+
+                handler.image_processor = SimpleNamespace(take_screenshot=screenshot)
+                handler._find_text = find_text
+                with patch.dict('os.environ', {"WECHAT_RELAY_SUBMIT_PIXEL_CONFIRMED": gate}):
+                    self.assertEqual(handler._find_relay_submit_bbox(), bbox)
+                    image[0] = current
+                    self.assertEqual(handler._find_relay_submit_bbox(), bbox)
+                self.assertEqual(len(ocr), expected_ocr)
+                self.assertTrue(all(region == [863, 1271, 28, 15] for region in captures))
+                if gate == "0":
+                    self.assertEqual(captures, [])
+
+    def test_relay_submit_pixel_proof_rejects_changed_layout_or_button_position(self):
+        handler = native_send_text_handler_class(type("Base", (), {}))()
+        handler.window_manager = SimpleNamespace(
+            size_config=SimpleNamespace(width=1920, height=1916), MSG_TOP_X=301,
+        )
+        with patch.dict('os.environ', {"WECHAT_RELAY_SUBMIT_PIXEL_CONFIRMED": "1"}):
+            self.assertIsNone(handler._relay_submit_pixel_region([880, 1270, 942, 1291]))
+            handler.window_manager.size_config.width = 1008
+            self.assertIsNone(handler._relay_submit_pixel_region([861, 1270, 923, 1291]))
+
     def test_non_relay_text_keeps_upstream_handler(self):
         class Base:
             def execute(self, action):
@@ -938,7 +994,7 @@ class NativeRoomSearchTests(unittest.TestCase):
             manager._remember_room_route_reference("萌友2群", "title", _FakeImage(48, 15))
             self.assertEqual(list(Path(directory).iterdir()), [])
             path = manager._room_route_reference_path("萌友2群", "title")
-            for magic, pixels in ((b"WRP2", b"\xff" * (48 * 15 * 3)),
+            for magic, pixels in ((b"WRP3", b"\xff" * (48 * 15 * 3)),
                                   (b"WRP1", _image_rgb_snapshot(
                                       _FakeImage(48, 15).with_rectangle(2, 2, 10, 12)
                                   )[2])):
@@ -1199,9 +1255,15 @@ class NativeRoomSearchTests(unittest.TestCase):
         self.assertEqual(manager._target_window_size(), (1920, 1916))
         self.assertEqual(manager.size_config.width, 1920)
         self.assertEqual(manager.size_config.height, 1916)
-        self.assertEqual(manager._room_route_search_region(), [160, 128, 52, 15])
+        self.assertEqual(manager._room_route_search_region(), [128, 128, 64, 18])
         self.assertEqual(manager._room_route_result_click(), (185, 135))
-        self.assertEqual(manager._room_route_title_region(), [414, 38, 48, 15])
+        self.assertEqual(manager._room_route_title_region(), [436, 38, 64, 18])
+        old_path = manager._room_route_reference_path("萌友2群", "title")
+        manager.MSG_TOP_X = 301
+        manager.SIDE_BAR_WIDTH = 61
+        self.assertEqual(manager._room_route_title_region(), [317, 38, 64, 18])
+        self.assertEqual(manager._room_route_search_region(), [128, 128, 64, 18])
+        self.assertNotEqual(old_path, manager._room_route_reference_path("萌友2群", "title"))
 
     def test_fullscreen_resize_requests_ewmh_fullscreen_and_verifies_geometry(self):
         calls = []
