@@ -515,6 +515,7 @@ def run(
                     chunk_points,
                     rank_table=chunk_ranks,
                     ordinary_game_columns=set(chunk_columns),
+                    multiplier_game_points=online_points._combined_multiplier_game_points(season_results),
                 )
                 desired = online_points._desired_matrix(title, headers, rows)
                 existing = workbook[name] if name in workbook.sheetnames else None

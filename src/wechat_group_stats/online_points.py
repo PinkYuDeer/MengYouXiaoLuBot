@@ -407,14 +407,14 @@ def _as_number(value: Any) -> float | None:
     if isinstance(value, (int, float)):
         return float(value)
     if isinstance(value, str) and (match := OVERLAY_SCORE_RE.fullmatch(value)):
-        # The second value is the actual pair-summed score. The first is the
+        # The second value is the actual award (pair-summed or multiplied). The first is the
         # player's own 1..8 result, retained only for human-readable auditing.
         return float(match.group(2))
     return None
 
 
 def _personal_score(value: Any, *, overlay: bool) -> float | None:
-    """Return the score used for averages, not the pair-summed award."""
+    """Return the personal score used for averages before any award bonus."""
     if isinstance(value, str) and (match := OVERLAY_SCORE_RE.fullmatch(value)):
         return float(match.group(1))
     if overlay:
@@ -888,6 +888,20 @@ def _combined_ordinary_game_columns(results: Sequence[Mapping[str, Any]]) -> set
     return columns
 
 
+def _combined_multiplier_game_points(results: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, int]]:
+    columns: dict[str, dict[str, int]] = {}
+    for result in results:
+        shorthand = result["room_short_name"] or result["room_username"]
+        prefix = f"{shorthand}群" if str(shorthand).isdigit() else str(shorthand)
+        for record in [*result["valid_messages"], *result["pending_messages"]]:
+            if any(int(entry.get("points_multiplier", 1)) > 1 for entry in record["participants"]):
+                columns[f"{prefix}-{record['game_column']}"] = {
+                    entry["room_nickname"]: int(entry["personal_points"])
+                    for entry in record["participants"] if entry.get("room_nickname")
+                }
+    return columns
+
+
 def _overlay_records(
     results: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, tuple[int, int]]]:
@@ -964,6 +978,7 @@ def daily_rows(
     *,
     rank_table: Mapping[str, Any] | None = None,
     ordinary_game_columns: set[str] | None = None,
+    multiplier_game_points: Mapping[str, Mapping[str, int]] | None = None,
 ) -> tuple[list[str], list[list[Any]], set[int]]:
     source_columns = list(points_table["columns"])
     game_columns = source_columns[1:-2]
@@ -1009,6 +1024,11 @@ def daily_rows(
             value = row[column]
             if value is None:
                 displayed_games.append(value)
+                continue
+            personal = (multiplier_game_points or {}).get(column, {}).get(str(row["群昵称"]))
+            if personal is not None:
+                displayed_games.append(f"{personal}({int(value)})")
+                average_values.append(personal)
                 continue
             if index not in overlay_indexes:
                 displayed_games.append(value)
@@ -3050,6 +3070,7 @@ def run(
                     day_points,
                     rank_table=day_ranks,
                     ordinary_game_columns=_combined_ordinary_game_columns(day_results),
+                    multiplier_game_points=_combined_multiplier_game_points(day_results),
                 )
                 day_title = (
                     f"【炉石萌友小酒馆】积分表{active_season.name}"
