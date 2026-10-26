@@ -250,6 +250,19 @@ def prepare(root: Path, user: str, uid: int, user_home: Path,
     template.setdefault("mcp", {}).update(host="127.0.0.1", port=settings["runtime"]["mcp_port"])
     template.setdefault("logging", {}).update(path=str(data / "logs"))
     template.setdefault("visual_message", {}).update(enabled=False, fallback_when_database_unavailable=False)
+    # Native RPA uses absolute X11 coordinates for the fixed left sidebar.
+    # Keep the main WeChat window at the display origin and full display size
+    # from the first successful login onward. An explicit false in an existing
+    # native config remains an opt-out for diagnostics.
+    rpa = template.setdefault("rpa", {})
+    if not isinstance(rpa, dict):
+        rpa = {}
+        template["rpa"] = rpa
+    window = rpa.setdefault("window", {})
+    if not isinstance(window, dict):
+        window = {}
+        rpa["window"] = window
+    window.setdefault("fullscreen", True)
     template.setdefault("plugins", {})["group-stats-collector"] = {
         "enabled": True, "priority": 3000, "database_path": str(data / "group_stats/group_stats.db"),
         "target_rooms": collector_rooms, "member_refresh_seconds": 300,

@@ -613,8 +613,14 @@ class NativeRoomSearchTests(unittest.TestCase):
                 calls.append(("slow-switch", target))
                 return True
 
+        def run(*args):
+            calls.append(("run", *args))
+            if args == ("xdotool", "getactivewindow"):
+                return SimpleNamespace(returncode=0, stdout="77\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
         xfce = SimpleNamespace(
-            _run=lambda *args: calls.append(("run", *args)),
+            _run=run,
             _xdotool=lambda *args: calls.append(("xdotool", *args)),
         )
         manager = native_window_manager_class(Upstream)()
@@ -627,6 +633,130 @@ class NativeRoomSearchTests(unittest.TestCase):
         self.assertNotIn(("slow-switch", "测试群"), calls)
         self.assertIn(("geometry", "77"), calls)
         self.assertNotIn(("xdotool", "key", "Escape"), calls)
+
+    def test_preflight_moves_small_window_drift_before_reusing_absolute_coordinates(self):
+        calls = []
+        geometries = iter((
+            {"x": 5, "y": 3, "width": 1008, "height": 1820},
+            {"x": 0, "y": 0, "width": 1008, "height": 1820},
+            {"x": 0, "y": 0, "width": 1008, "height": 1820},
+        ))
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.window_id = "77"
+                self.action_delay = 0
+                self.image_processor = SimpleNamespace(
+                    take_screenshot=lambda **kwargs: _FakeImage(48, 15).with_rectangle(
+                        2, 2, 10, 12, (0, 0, 0)
+                    ),
+                )
+
+            def _window_geometry(self, _window_id):
+                return next(geometries)
+
+            def _geometry_matches_target(self, geom):
+                return geom["width"] == 1008 and geom["height"] == 1820
+
+            def ensure_action_ready(self, _action=None):
+                calls.append(("slow-ready",))
+                return True
+
+        def run(*args):
+            calls.append(("run", *args))
+            if args[1:] == ("getactivewindow",):
+                return SimpleNamespace(returncode=0, stdout="77\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        manager = native_window_manager_class(Upstream)()
+        manager.mark_session_action_success("测试群")
+        with patch(
+            "wechat_group_stats.linux_bot._native_xfce_module",
+            return_value=SimpleNamespace(_run=run),
+        ), patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(manager.ensure_action_ready(SimpleNamespace(target="测试群")))
+
+        self.assertIn(("run", "xdotool", "windowmove", "--sync", "77", "0", "0"), calls)
+        self.assertIn(("run", "xdotool", "getactivewindow"), calls)
+        self.assertNotIn(("slow-ready",), calls)
+
+    def test_preflight_fails_closed_when_window_drift_cannot_be_fixed(self):
+        calls = []
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.window_id = "77"
+                self.action_delay = 0
+
+            def _window_geometry(self, _window_id):
+                return {"x": 5, "y": 3, "width": 1008, "height": 1820}
+
+            def ensure_action_ready(self, _action=None):
+                calls.append(("slow-ready",))
+                return True
+
+        def run(*args):
+            calls.append(("run", *args))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        manager = native_window_manager_class(Upstream)()
+        with patch(
+            "wechat_group_stats.linux_bot._native_xfce_module",
+            return_value=SimpleNamespace(_run=run),
+        ), patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertFalse(manager.ensure_action_ready(SimpleNamespace(target="测试群")))
+
+        self.assertNotIn(("slow-ready",), calls)
+        self.assertNotIn(("run", "xdotool", "getactivewindow"), calls)
+
+    def test_preflight_fails_closed_when_activation_lands_on_another_window(self):
+        calls = []
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.window_id = "77"
+                self.action_delay = 0
+
+            def _window_geometry(self, _window_id):
+                return {"x": 0, "y": 0, "width": 1008, "height": 1820}
+
+            def ensure_action_ready(self, _action=None):
+                calls.append(("slow-ready",))
+                return True
+
+        def run(*args):
+            calls.append(("run", *args))
+            if args[1:] == ("getactivewindow",):
+                return SimpleNamespace(returncode=0, stdout="88\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        manager = native_window_manager_class(Upstream)()
+        with patch(
+            "wechat_group_stats.linux_bot._native_xfce_module",
+            return_value=SimpleNamespace(_run=run),
+        ), patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertFalse(manager.ensure_action_ready(SimpleNamespace(target="测试群")))
+
+        self.assertIn(("slow-ready",), calls)
+        self.assertIn(("run", "xdotool", "getactivewindow"), calls)
 
     def _cached_room_manager(self):
         class Upstream:
@@ -761,8 +891,14 @@ class NativeRoomSearchTests(unittest.TestCase):
                 calls.append(("slow-ready", getattr(action, "target", "")))
                 return True
 
+        def run(*args):
+            calls.append(("run", *args))
+            if args == ("xdotool", "getactivewindow"):
+                return SimpleNamespace(returncode=0, stdout="77\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
         xfce = SimpleNamespace(
-            _run=lambda *args: calls.append(("run", *args)),
+            _run=run,
             _xdotool=lambda *args: calls.append(("xdotool", *args)),
         )
         manager = native_window_manager_class(Upstream)()
@@ -928,6 +1064,71 @@ class NativeRoomSearchTests(unittest.TestCase):
         self.assertTrue(any(call[:4] == ("mousemove", "--sync", "135", "55") for call in calls))
         self.assertTrue(any(call[:4] == ("mousemove", "--sync", "153", "135") for call in calls))
         self.assertEqual(manager.current_session_name, "萌友2群")
+
+    def test_fullscreen_target_uses_display_and_route_probes_follow_measured_layout(self):
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.rpa_config = {"window": {"fullscreen": True}}
+                self.size_config = SimpleNamespace(width=1008, height=1820)
+                self.target_window_size = (1008, 1820)
+
+            def _display_size(self):
+                return (1920, 1916)
+
+            def _target_window_size(self):
+                raise AssertionError("fullscreen override should not delegate")
+
+        manager = native_window_manager_class(Upstream)()
+        manager.SIDE_BAR_WIDTH = 92
+        manager.MSG_TOP_X = 420
+
+        self.assertEqual(manager._target_window_size(), (1920, 1916))
+        self.assertEqual(manager.size_config.width, 1920)
+        self.assertEqual(manager.size_config.height, 1916)
+        self.assertEqual(manager._room_route_search_region(), [160, 128, 52, 15])
+        self.assertEqual(manager._room_route_result_click(), (185, 135))
+        self.assertEqual(manager._room_route_title_region(), [414, 38, 48, 15])
+
+    def test_fullscreen_resize_requests_ewmh_fullscreen_and_verifies_geometry(self):
+        calls = []
+
+        class Upstream:
+            logger = SimpleNamespace(
+                info=lambda *args: None,
+                warning=lambda *args: None,
+                error=lambda *args: None,
+            )
+
+            def __init__(self):
+                self.rpa_config = {"window": {"fullscreen": True}}
+                self.action_delay = 0
+
+            def _window_geometry(self, _window_id):
+                return {"x": 0, "y": 0, "width": 1920, "height": 1916}
+
+        def run(*args):
+            calls.append(args)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        manager = native_window_manager_class(Upstream)()
+        with patch(
+            "wechat_group_stats.linux_bot._native_xfce_module",
+            return_value=SimpleNamespace(_run=run),
+        ), patch("wechat_group_stats.linux_bot.time.sleep"):
+            geometry = manager._resize_wechat_window("77", 1920, 1916)
+
+        self.assertEqual(geometry, {"x": 0, "y": 0, "width": 1920, "height": 1916})
+        self.assertIn(
+            ("wmctrl", "-ir", "77", "-b", "add,fullscreen"),
+            calls,
+        )
+        self.assertNotIn(("xdotool", "windowsize", "--sync", "77", "1920", "1916"), calls)
 
     def test_stale_room_route_reference_never_clicks_the_wrong_first_result(self):
         calls = []
