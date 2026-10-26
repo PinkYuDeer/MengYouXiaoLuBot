@@ -2094,7 +2094,11 @@ class _XFakeRun:
         elif args == ("xdotool", "getactivewindow"):
             stdout = self.active + "\n"
         elif args[:2] == ("xdotool", "getwindowname"):
-            stdout = self.names.get(args[2], "") + "\n"
+            name = self.names.get(args[2], "")
+            if isinstance(name, list):
+                # A new WeChat window is renamed after it is first mapped.
+                name = name.pop(0) if len(name) > 1 else name[0]
+            stdout = name + "\n"
         elif args[:2] == ("wmctrl", "-ir") and args[-1] == "add,fullscreen":
             self.geometries[args[2]] = {"x": 0, "y": 0, "width": 1920, "height": 1916}
         elif args == ("wmctrl", "-lG"):
@@ -2261,8 +2265,11 @@ class NativeRoomWindowTests(unittest.TestCase):
             return menu
 
         manager = self._manager()
+        sidebar_scans = []
         manager.image_processor = SimpleNamespace(take_screenshot=lambda **kwargs: kwargs["region"])
-        manager.ocr_processor = SimpleNamespace(process_image=lambda **kwargs: process_image(kwargs["image"]))
+        manager.ocr_processor = SimpleNamespace(process_image=lambda **kwargs: (
+            sidebar_scans.append(True) if kwargs["image"][2] == 220 else None
+        ) or process_image(kwargs["image"]))
         manager._all_managed_windows = lambda: [Window("微信", "100"), Window("萌友3群", "300")]
         geometries = {
             "100": {"x": 0, "y": 0, "width": 1920, "height": 1916},
@@ -2273,7 +2280,8 @@ class NativeRoomWindowTests(unittest.TestCase):
         manager._window_geometry = lambda window_id: geometries.get(window_id)
         menu_click = lambda y: (180 - 30 + 90, 52 + y + 10 - 12 + 170)
         x11 = _XFakeRun(
-            names={"100": "微信", "300": "萌友3群", "400": "萌友0群", "500": "文件传输助手"},
+            names={"100": "微信", "300": "萌友3群", "400": ["微信", "微信", "萌友0群"],
+                   "500": "文件传输助手"},
             geometries=geometries,
             popouts={menu_click(40): "400", menu_click(160): "500"},
         )
@@ -2282,6 +2290,8 @@ class NativeRoomWindowTests(unittest.TestCase):
             self.assertEqual(manager._bootstrap_room_windows(), 2)
 
         self.assertEqual(manager._room_windows, {"萌友3群": "300", "萌友0群": "400"})
+        # Rows stay listed after their window opens, so one OCR pass suffices.
+        self.assertEqual(len(sidebar_scans), 1)
         self.assertIn(("wmctrl", "-ir", "400", "-b", "add,fullscreen"), x11.calls)
         # A pinned chat outside the managed rooms is returned to the main window.
         self.assertIn(("wmctrl", "-ic", "500"), x11.calls)

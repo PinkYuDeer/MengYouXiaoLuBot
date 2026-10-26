@@ -2647,8 +2647,12 @@ def native_window_manager_class(base: type) -> type:
             )
             time.sleep(0.3)
             attempted: set[str] = set()
+            rows: list[tuple[str, int]] | None = None
             for _attempt in range(2 * _SIDEBAR_OCR_ROWS):
-                rows = self._sidebar_room_rows(sidebar, title_height, height)
+                # Docked rows stay listed after their window opens. Re-OCR
+                # only when a click proved that pinned rows were reordered.
+                if rows is None:
+                    rows = self._sidebar_room_rows(sidebar, title_height, height)
                 pending = [
                     (name, y) for name, y in rows
                     if name not in known and name not in attempted
@@ -2661,8 +2665,12 @@ def native_window_manager_class(base: type) -> type:
                 if opened is not None:
                     known[opened[0]] = opened[1]
                     self._room_windows = dict(known)
+                if opened is not None and opened[0] != name:
+                    rows = None
                 if not self._activate_main_window_and_verify(main_id):
-                    break
+                    time.sleep(0.3)
+                    if not self._activate_main_window_and_verify(main_id):
+                        break
                 time.sleep(0.15)
             return len(known)
 
@@ -2741,15 +2749,17 @@ def native_window_manager_class(base: type) -> type:
             window_id = ""
             title = ""
             started = time.perf_counter()
+            # WeChat maps the new window as "微信" and renames it to the room
+            # remark shortly afterwards, so wait for the final title.
             while time.perf_counter() - started < 3.0:
                 time.sleep(0.05)
                 active = xfce._run("xdotool", "getactivewindow")
                 candidate = self._normalized_window_id(getattr(active, "stdout", ""))
                 if candidate and candidate != main:
                     name = xfce._run("xdotool", "getwindowname", candidate)
+                    window_id = candidate
                     title = str(getattr(name, "stdout", "") or "").strip()
-                    if title:
-                        window_id = candidate
+                    if _ROOM_WINDOW_NAME_RE.fullmatch(title):
                         break
             if not window_id:
                 self.logger.warning("No room window appeared for session row y=%s", y)
