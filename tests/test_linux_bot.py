@@ -469,12 +469,15 @@ class NativeRelayTests(unittest.TestCase):
             [{"pixel_bbox": [380, 1210, 490, 1250]}],
             [],
             [{"pixel_bbox": [380, 1710, 520, 1770]}],
+            [{"pixel_bbox": [380, 1210, 490, 1250]}],
             [],
         ])
+        regions = []
 
         class UIHelper:
             def find_text_elements(self, **kwargs):
                 events.append(("find", kwargs["text"]))
+                regions.append(kwargs["region"])
                 return next(results)
 
             def click_element(self, bbox):
@@ -516,7 +519,56 @@ class NativeRelayTests(unittest.TestCase):
             ("find", "发起接龙"),
             ("find", "编辑接龙表格"),
             ("find", "发起接龙"),
+            ("find", "发起接龙"),
         ])
+        # Both post-submit checks and cached-button validation use a small,
+        # complete glyph crop. An absent button must not cause a second click.
+        self.assertEqual(regions[2], (355, 1198, 160, 64))
+        self.assertEqual(regions[4:], [regions[2], regions[2]])
+        self.assertEqual(events.count(("click", [380, 1210, 490, 1250])), 2)
+
+    def test_relay_submit_cache_is_verified_and_relocated_before_clicking(self):
+        handler = native_send_text_handler_class(type("Base", (), {}))()
+        handler.window_manager = SimpleNamespace(
+            size_config=SimpleNamespace(width=1008, height=1820),
+            MSG_TOP_X=301,
+        )
+        handler.logger = SimpleNamespace(info=lambda *args: None,
+                                         error=lambda *args: None,
+                                         warning=lambda *args: None)
+        stale = [380, 1210, 490, 1250]
+        fresh = [450, 1310, 560, 1350]
+        handler._remember_relay_bbox("submit", stale)
+        regions = []
+        results = iter(([], [{"pixel_bbox": fresh}]))
+
+        def find_text(_text, region, *, fuzzy):
+            regions.append(region)
+            return next(results)
+
+        handler._find_text = find_text
+        self.assertEqual(handler._find_relay_submit_bbox(), fresh)
+        self.assertEqual(regions, [
+            handler._relay_submit_region(stale), handler._relay_editor_region()
+        ])
+        self.assertEqual(handler._cached_relay_bbox("submit"), fresh)
+
+        # Ambiguous matches in both crops never authorize a submit coordinate.
+        buttons = [{"pixel_bbox": stale}, {"pixel_bbox": fresh}]
+        handler._find_text = lambda *_args, **_kwargs: buttons
+        self.assertIsNone(handler._find_relay_submit_bbox())
+
+    def test_relay_submit_crop_stays_on_screen_and_invalid_bbox_uses_full_editor(self):
+        handler = native_send_text_handler_class(type("Base", (), {}))()
+        handler.window_manager = SimpleNamespace(
+            size_config=SimpleNamespace(width=1008, height=1820),
+            MSG_TOP_X=301,
+        )
+        self.assertEqual(handler._relay_submit_region([0, 0, 60, 20]), (0, 0, 160, 64))
+        self.assertEqual(handler._relay_submit_region([950, 1800, 1008, 1820]),
+                         (848, 1756, 160, 64))
+        self.assertEqual(handler._relay_submit_region([1200, 1200, 1300, 1250]),
+                         handler._relay_editor_region())
 
     def test_non_relay_text_keeps_upstream_handler(self):
         class Base:
@@ -815,6 +867,62 @@ class NativeRoomSearchTests(unittest.TestCase):
             self.assertFalse(manager.switch_session("萌友2群"))
         self.assertEqual(searched, ["萌友2群"])
         sleep.assert_not_called()
+
+    def test_recent_title_pixels_avoid_ocr_and_stale_pixels_can_recalibrate(self):
+        manager = self._cached_room_manager()
+        reference = manager._recent_verified_title
+        manager._load_room_route_reference = lambda *_args: reference
+        manager._current_session_title_labels = lambda: self.fail("unexpected title OCR")
+        self.assertTrue(manager._recent_session_title_proof("萌友2群")[0])
+        manager.selected = "萌友4群"
+        self.assertFalse(manager._recent_session_title_proof(
+            "萌友2群", pixels_only=True
+        )[0])
+        manager._current_session_title_labels = lambda: ["萌友2群（493）"]
+        learned = []
+        manager._remember_room_route_reference = lambda *args: learned.append(args)
+        self.assertTrue(manager._recent_session_title_proof("萌友2群")[0])
+        self.assertEqual(learned[0][:2], ("萌友2群", "title"))
+
+    def test_recent_linear_fallback_uses_pixels_then_recovers_stale_reference(self):
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                manager = self._cached_room_manager()
+                manager.logger = logging.getLogger("test.route")
+                manager.SIDE_BAR_WIDTH = 60
+                manager.SESSION_LIST_WIDTH = 210
+                manager.TITLE_BAR_HEIGHT = 75
+                manager.size_config = SimpleNamespace(height=900)
+                manager._switch_sidebar_search = lambda _target: False
+                manager._switch_visible_session_by_ocr = lambda *_a, **_kw: None
+                manager._clear_session_search = lambda: None
+                reference = manager._recent_verified_title
+                manager._load_room_route_reference = lambda *_a: reference
+                if stale:
+                    manager._current_session_title_image = lambda _target: _FakeImage(48, 15)
+                ocr_calls = []
+                manager._current_session_title_labels = lambda: (
+                    ocr_calls.append(manager.selected) or [manager.selected]
+                )
+                manager._remember_room_route_reference = lambda *_a: None
+                clicks = []
+
+                def xdotool(*args):
+                    if args[0] == "mousemove":
+                        manager.selected = "萌友2群" if args[-1] == "259" else "萌友4群"
+                    elif args[0] == "click":
+                        clicks.append(manager.selected)
+
+                with patch("wechat_group_stats.linux_bot._native_xfce_module",
+                           return_value=SimpleNamespace(_xdotool=xdotool)), \
+                        patch("wechat_group_stats.linux_bot.time.sleep"):
+                    self.assertTrue(manager._switch_recent_session("萌友2群"))
+                self.assertEqual(manager.current_session_name, "萌友2群")
+                if stale:
+                    self.assertEqual(ocr_calls, ["萌友4群", "萌友4群", "萌友2群"])
+                else:
+                    self.assertEqual(ocr_calls, [])
+                    self.assertEqual(len(clicks), 4)
 
     def test_blank_title_is_never_reused_or_persisted(self):
         import struct
@@ -1245,6 +1353,29 @@ class NativeRoomSearchTests(unittest.TestCase):
         self.assertEqual(calls.count(("cleanup",)), 1)
         self.assertEqual(calls.count(("click", "1")), 2)
         self.assertIn(("mousemove", "--sync", "121", "302"), calls)
+
+    def test_sidebar_merged_preview_only_locates_candidate_until_header_is_verified(self):
+        for selected in ("萌友6群（400）", "萌友4群（300）"):
+            with self.subTest(selected=selected):
+                calls = []
+                manager = native_window_manager_class(type("Upstream", (), {}))()
+                manager.logger = logging.getLogger("test.route")
+                manager.image_processor = SimpleNamespace(take_screenshot=lambda **k: object())
+                manager.ocr_processor = SimpleNamespace(process_image=lambda **k: [{
+                    "label": "萌友6群 嘿！别只顾着聊天，小鹿的..",
+                    "pixel_bbox": [46, 629, 215, 665],
+                }])
+                manager._current_session_title_labels = lambda: [selected]
+                manager._dismiss_in_window_transient = lambda: False
+                with patch("wechat_group_stats.linux_bot._native_xfce_module",
+                           return_value=SimpleNamespace(_xdotool=lambda *a: calls.append(a))), \
+                        patch("wechat_group_stats.linux_bot.time.sleep"):
+                    result = manager._switch_visible_session_by_ocr(
+                        "萌友6群", sidebar=73, sessions=228, title_height=52,
+                        height=1916, row_height=65, first_y=106, visible_rows=10, delay=0.6,
+                    )
+                self.assertEqual(result, selected.startswith("萌友6群"))
+                self.assertIn(("mousemove", "--sync", "203", "699"), calls)
 
     def test_original_tavern_scans_recent_sessions_before_unreliable_search(self):
         clicks = []
