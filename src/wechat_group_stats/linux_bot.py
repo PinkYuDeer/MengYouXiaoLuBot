@@ -1006,6 +1006,40 @@ def native_send_text_handler_class(base: type) -> type:
                 self._relay_bbox_cache = cache
             cache[name] = [int(item) for item in bbox]
 
+        def _relay_submit_region(self, bbox: list[int]) -> tuple[int, int, int, int]:
+            """Keep submit checks around the live button, rather than the whole modal."""
+            width, height = self._window_size()
+            left, top, right, bottom = bbox
+            if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+                return self._relay_editor_region()
+            crop_width = min(width, max(160, right - left + 48))
+            crop_height = min(height, max(64, bottom - top + 24))
+            x = min(max(0, (left + right - crop_width) // 2), width - crop_width)
+            y = min(max(0, (top + bottom - crop_height) // 2), height - crop_height)
+            return x, y, crop_width, crop_height
+
+        def _find_relay_submit_bbox(self) -> list[int] | None:
+            cached = self._cached_relay_bbox("submit")
+            if cached is not None:
+                buttons = self._find_text(
+                    "发起接龙", self._relay_submit_region(cached), fuzzy=90
+                )
+                if len(buttons) == 1:
+                    bbox = buttons[0]["pixel_bbox"]
+                    self._remember_relay_bbox("submit", bbox)
+                    self.logger.info("Verified cached native relay submit coordinate")
+                    return bbox
+                self.logger.warning("Cached native relay submit button needs recalibration")
+            buttons = self._find_text("发起接龙", self._relay_editor_region(), fuzzy=90)
+            if len(buttons) != 1:
+                self.logger.error(
+                    "Native relay submit button not unique: count=%s", len(buttons)
+                )
+                return None
+            bbox = buttons[0]["pixel_bbox"]
+            self._remember_relay_bbox("submit", bbox)
+            return bbox
+
         def _type_relay_marker(self) -> bool:
             pyautogui, set_clipboard_text = _native_relay_modules()
             # A full paste is only ordinary text in WeChat 4.1.13. Generate
@@ -1103,25 +1137,18 @@ def native_send_text_handler_class(base: type) -> type:
                 if not self._fill_field(field_x, int(height * 0.471), first_entry):
                     return False
 
-                submit_bbox = self._cached_relay_bbox("submit")
+                submit_bbox = self._find_relay_submit_bbox()
                 if submit_bbox is None:
-                    buttons = self._find_text("发起接龙", self._relay_editor_region(), fuzzy=90)
-                    if len(buttons) != 1:
-                        self.logger.error(
-                            "Native relay submit button not unique: count=%s", len(buttons)
-                        )
-                        return False
-                    submit_bbox = buttons[0]["pixel_bbox"]
-                    self._remember_relay_bbox("submit", submit_bbox)
-                else:
-                    self.logger.info("Using cached native relay submit coordinate")
+                    return False
                 self.ui_helper.click_element(submit_bbox)
                 time.sleep(max(0.6, float(self.window_manager.action_delay)))
-                remaining = self._find_text("发起接龙", self._relay_editor_region(), fuzzy=90)
+                remaining = self._find_text(
+                    "发起接龙", self._relay_submit_region(submit_bbox), fuzzy=90
+                )
                 if remaining:
-                    # Cached/fixed clicks are optimistic. A current OCR result
-                    # is the safe fallback.  Once that unique live button has
-                    # been clicked, do not OCR the modal yet again: WeChat
+                    # Retry only the unique button still visible at its live,
+                    # verified location. Once that button has been clicked,
+                    # do not OCR the modal yet again: WeChat
                     # 4.1.13 can keep the editor painted briefly even though
                     # the native relay row is already committed, which used to
                     # turn a successful send into a 7-second false failure.
@@ -2004,6 +2031,29 @@ def native_window_manager_class(base: type) -> type:
                 logging.getLogger(__name__).debug("截取会话标题像素区域失败: %s", exc)
                 return None
 
+        def _recent_session_title_proof(
+            self, target: str, *, pixels_only: bool = False,
+        ) -> tuple[bool, list[str]]:
+            """Use a calibrated header before paying for another title OCR."""
+            search_target = native_session_search_target(target)
+            reference = self._load_room_route_reference(search_target, "title")
+            if reference is not None:
+                image = self._current_session_title_image(search_target)
+                difference = _snapshot_difference_ratio(reference, image)
+                if 0 <= difference <= _ROOM_ROUTE_MAX_DIFFERENCE:
+                    return True, ["pixel-reference:" + search_target]
+                if pixels_only:
+                    return False, []
+            labels = self._current_session_title_labels()
+            matched = native_session_title_matches(target, labels)
+            if matched:
+                # Recent-row recovery must calibrate the same title proof as
+                # the search route, including after a layout/theme change.
+                self._remember_room_route_reference(
+                    search_target, "title", self._current_session_title_image(search_target)
+                )
+            return matched, labels
+
         def _current_session_title_labels(self) -> list[str]:
             x = int(getattr(self, "MSG_TOP_X", 0) or 0)
             width = int(getattr(self, "MSG_WIDTH", 0) or 0)
@@ -2088,9 +2138,20 @@ def native_window_manager_class(base: type) -> type:
 
             matched_points: set[tuple[int, int]] = set()
             for item in results or []:
-                if not isinstance(item, dict) or not native_session_title_matches(
-                    target, [item.get("label")]
-                ):
+                if not isinstance(item, dict):
+                    continue
+                label = str(item.get("label") or "")
+                matched = native_session_title_matches(target, [label])
+                if not matched and native_session_uses_ui_remark(target):
+                    # OCR merges the room name and the next preview line into
+                    # one block, e.g. "萌友6群 嘿！...". Use its leading name
+                    # only to locate a candidate; the selected header still
+                    # requires the full exact title/pixel proof below.
+                    leading = label.split(maxsplit=1)
+                    matched = bool(leading) and native_session_title_matches(
+                        target, leading[:1]
+                    )
+                if not matched:
                     continue
                 bbox = item.get("pixel_bbox") or []
                 if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
@@ -2109,8 +2170,8 @@ def native_window_manager_class(base: type) -> type:
             xfce_window_manager._xdotool("mousemove", "--sync", str(x), str(y))
             xfce_window_manager._xdotool("click", "1")
             time.sleep(delay)
-            labels = self._current_session_title_labels()
-            if not native_session_title_matches(target, labels):
+            matched, labels = self._recent_session_title_proof(target)
+            if not matched:
                 self.logger.warning(
                     "Sidebar OCR click did not select target: "
                     "target=%s point=(%s,%s) labels=%s retry=%s",
@@ -2164,6 +2225,9 @@ def native_window_manager_class(base: type) -> type:
             first_y = title_height + 54
             visible_rows = max(0, min(10, (height - first_y - 40) // row_height + 1))
             delay = max(0.6, min(float(getattr(self, "switch_contact_delay", 0.8)), 1.0))
+            has_title_reference = self._load_room_route_reference(
+                native_session_search_target(target), "title"
+            ) is not None
             # A command has just made its source room the first recent session.
             # Try that fixed row before paying for a full-sidebar OCR pass;
             # exact title OCR makes this fail closed if another room raced it.
@@ -2173,8 +2237,10 @@ def native_window_manager_class(base: type) -> type:
             xfce_window_manager._xdotool("mousemove", "--sync", str(x), str(y))
             xfce_window_manager._xdotool("click", "1")
             time.sleep(delay)
-            labels = self._current_session_title_labels()
-            if native_session_title_matches(target, labels):
+            matched, labels = self._recent_session_title_proof(
+                target, pixels_only=has_title_reference,
+            )
+            if matched:
                 self.logger.info(
                     "Selected managed room from fixed first recent row: title_labels=%s",
                     labels,
@@ -2201,26 +2267,31 @@ def native_window_manager_class(base: type) -> type:
                 # cleanup could not activate it. Clicking every other row only
                 # wastes seconds and risks moving farther from the target.
                 return False
-            if native_session_title_matches(target, self._current_session_title_labels()):
-                return True
-
             self._clear_session_search()
-            for row_index in range(visible_rows):
-                y = first_y + row_index * row_height
-                xfce_window_manager._xdotool("mousemove", "--sync", str(x), str(y))
-                xfce_window_manager._xdotool("click", "1")
-                time.sleep(delay)
-                labels = self._current_session_title_labels()
-                if native_session_title_matches(target, labels):
-                    self.logger.info(
-                        "Selected managed room from recent sessions: row=%s title_labels=%s",
-                        row_index + 1,
-                        labels,
+            # A missed sidebar label used to cause up to ten full title OCR
+            # calls. Scan calibrated title pixels first; only if the entire
+            # scan fails do an OCR pass to recover a stale reference safely.
+            passes = (True, False) if has_title_reference else (False,)
+            for pixels_only in passes:
+                for row_index in range(visible_rows):
+                    y = first_y + row_index * row_height
+                    xfce_window_manager._xdotool("mousemove", "--sync", str(x), str(y))
+                    xfce_window_manager._xdotool("click", "1")
+                    time.sleep(delay)
+                    matched, labels = self._recent_session_title_proof(
+                        target, pixels_only=pixels_only,
                     )
-                    self.last_switch_session = target
-                    self.last_switch_session_time = time.time()
-                    self.current_session_name = target
-                    return True
+                    if matched:
+                        self.logger.info(
+                            "Selected managed room from recent sessions: "
+                            "row=%s title_labels=%s",
+                            row_index + 1,
+                            labels,
+                        )
+                        self.last_switch_session = target
+                        self.last_switch_session_time = time.time()
+                        self.current_session_name = target
+                        return True
             return False
 
         def switch_session(self, target: str) -> bool:
