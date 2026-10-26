@@ -4945,7 +4945,9 @@ def _record_processing_outcomes(
                         "pending": not accepted,
                         "points": int(participant.get("points") or 0),
                         "average_points": (
-                            9 - int(participant.get("rank") or 0)
+                            int(participant["personal_points"])
+                            if participant.get("personal_points") is not None
+                            else 9 - int(participant.get("rank") or 0)
                             if record.get("template_type") == "weekend_overlay"
                             else int(participant.get("points") or 0)
                         ),

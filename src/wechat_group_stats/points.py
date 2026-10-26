@@ -3072,6 +3072,35 @@ def _deduplicate_single_unknown_corrections(
     )
 
 
+def _cup_multiplier(record: ScoreRecord, entry: ScoreEntry) -> int:
+    # Limit the rule to the report header, never a player's name or an @ note.
+    source = unicodedata.normalize("NFKC", strip_mentions(record.source_text))
+    header = re.split(r"(?:^|\n)\s*第\s*[一二三四五六七八1-8]\s*名", source, maxsplit=1)[0]
+    if record.template_type == "weekend_overlay":
+        header_lines: list[str] = []
+        for line in header.splitlines():
+            key = normalize_identifier(line)
+            if not line.strip().startswith("队长") and not _has_weekend_header(line) and any(
+                key.startswith(normalize_identifier(entry.input_id))
+                for entry in record.entries if entry.input_id
+            ):
+                break
+            header_lines.append(line)
+        header = "\n".join(header_lines)
+    # Some reports put the event after the captain on the same line. Remove
+    # only that identity token, retaining the event/round label that follows.
+    header = re.sub(r"队长\s*[:：]?\s*\S+", "", header)
+    if not re.search(r"熬[鹰鷹]杯", header):
+        return 1
+    battle_id = entry.member.battle_id if entry.member else ""
+    return 5 if _identity_lookup_key(battle_id) == _identity_lookup_key("pororo#51217") else 3
+
+
+def _awarded_points(record: ScoreRecord, entry: ScoreEntry) -> int:
+    # Keep parser/dedup scores unchanged; derive awards after identity matching.
+    return entry.points * _cup_multiplier(record, entry)
+
+
 def _record_payload(record: ScoreRecord, timezone: ZoneInfo) -> dict[str, Any]:
     return {
         "duplicate_of_room": record.duplicate_of_room,
@@ -3091,7 +3120,9 @@ def _record_payload(record: ScoreRecord, timezone: ZoneInfo) -> dict[str, Any]:
                 "room_nickname": entry.display_name,
                 "member_username": entry.member.username if entry.member else "",
                 "rank": entry.rank,
-                "points": entry.points,
+                "points": _awarded_points(record, entry),
+                "points_multiplier": _cup_multiplier(record, entry),
+                "personal_points": 9 - entry.rank if record.template_type == "weekend_overlay" else entry.points,
                 "pair_index": entry.pair_index,
                 "match_method": entry.match_method,
                 "match_confidence": round(entry.match_confidence, 3),
@@ -3184,7 +3215,7 @@ def _pending_match_payloads(
                     "base_suggestion": entry.base_suggestion,
                     "context_evidence": " | ".join(entry.match_evidence),
                     "rank": entry.rank,
-                    "points_if_confirmed": entry.points,
+                    "points_if_confirmed": _awarded_points(record, entry),
                     "confirmation_status": f"待确认：{record.scoring_hold_reason}" if record.scoring_hold_reason else "待确认",
                 }
             )
@@ -3262,7 +3293,7 @@ def _auto_confirmed_match_payloads(
                     "base_suggestion": entry.base_suggestion,
                     "context_evidence": " | ".join(entry.match_evidence),
                     "rank": entry.rank,
-                    "points": entry.points,
+                    "points": _awarded_points(record, entry),
                     "confirmation_status": "Trust自动确认",
                 }
             )
@@ -3543,7 +3574,7 @@ def _build_matrix(
             first_seen.setdefault(identity, (game_index, entry_index))
             game_values = values.setdefault(identity, {})
             game_column = columns[game_index]
-            value = int(getattr(entry, value_name))
+            value = _awarded_points(record, entry) if value_name == "points" else int(getattr(entry, value_name))
             if value_name == "points":
                 game_values[game_column] = game_values.get(game_column, 0) + value
             else:
