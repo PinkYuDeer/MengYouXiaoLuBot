@@ -31,6 +31,12 @@ bash tools/linux/kdocs_login.sh
 bash tools/linux/run.sh check-recipient
 ```
 
+扫码确认后，机器人会把微信主窗口固定到 X11 显示器的完整尺寸和 `(0,0)` 原点，
+并在每次发送前重新校验窗口几何与焦点。登录确认用的约 `280x380` 小窗口不会被强行放大；
+确认完成后主窗口才进入全屏布局。该默认值由 `run.sh install-services` 生成的
+`data/wechat-ai/native-config.yaml` 写入；如需诊断旧布局，可在该文件的 `rpa.window.fullscreen`
+显式设为 `false`，然后只重启 `wechat-points-bot.service`。
+
 金山登录会给出一次性授权链接，在自己的电脑或手机打开即可。首次使用先设置 Linux 密钥链密码（不是微信/WPS 密码）；Token 保存在服务账户的系统密钥链中。`check-recipient` 只核对“萌友小酒馆0群-内幕群丨关注值班表”的固定群 ID 和同名歧义，不发消息。
 
 生产服务器重建过的专用密钥链使用随机解锁密钥，保存在 `.runtime/linux/keyring-unlock.secret`（服务用户所有，权限 `600`）；密钥链服务启动后自动解锁，重启服务器不再要求手工输入密码。没有此文件的安装仍使用手工解锁流程。该文件不是金山 Token，但能解锁本机密钥链，需按凭据保管，不提交、不打包、不输出到日志；共享 root 可以读取本机凭据，文件权限无法隔离 root。

@@ -1179,6 +1179,136 @@ def native_window_manager_class(base: type) -> type:
                 tuple[str, str], tuple[int, int, bytes] | None
             ] = {}
 
+        def _fullscreen_enabled(self) -> bool:
+            """Return whether native Linux should occupy the complete display."""
+            config = getattr(self, "rpa_config", {}) or {}
+            window = config.get("window", {}) if isinstance(config, dict) else {}
+            value = window.get("fullscreen", False) if isinstance(window, dict) else False
+            if isinstance(value, str):
+                return value.strip().lower() in {"1", "true", "yes", "on"}
+            return bool(value)
+
+        def _target_window_size(self) -> tuple[int, int]:
+            """Use the complete X11 display as the fullscreen target."""
+            if not self._fullscreen_enabled():
+                return super()._target_window_size()
+            display_w, display_h = self._display_size()
+            if display_w <= 0 or display_h <= 0:
+                self.last_window_state = "display_geometry_unavailable"
+                self.logger.warning(
+                    "Cannot enter fullscreen WeChat mode without display geometry: %sx%s",
+                    display_w,
+                    display_h,
+                )
+                return 0, 0
+            self.target_window_size = (int(display_w), int(display_h))
+            self.size_config.width = int(display_w)
+            self.size_config.height = int(display_h)
+            return self.target_window_size
+
+        def _resize_wechat_window(
+            self, wid: str, target_w: int, target_h: int
+        ) -> dict[str, int] | None:
+            """Enter EWMH fullscreen and verify the resulting X11 geometry."""
+            if not self._fullscreen_enabled():
+                return super()._resize_wechat_window(wid, target_w, target_h)
+            config = getattr(self, "rpa_config", {}) or {}
+            window_config = config.get("window", {}) if isinstance(config, dict) else {}
+            tolerance = int(
+                window_config.get("size_tolerance", 8)
+                if isinstance(window_config, dict)
+                else 8
+            )
+            xfce = _native_xfce_module()
+            for attempt in range(1, 4):
+                fallback_resize = False
+                try:
+                    result = xfce._run("xdotool", "windowactivate", "--sync", wid)
+                    if result is not None and int(getattr(result, "returncode", 0)) != 0:
+                        raise RuntimeError("xdotool windowactivate failed")
+                    # Clear both states first. Re-adding fullscreen is
+                    # deterministic even when a previous login left a normal
+                    # maximized or fullscreen state behind.
+                    result = xfce._run(
+                        "wmctrl", "-ir", wid,
+                        "-b", "remove,maximized_vert,maximized_horz,fullscreen",
+                    )
+                    if result is not None and int(getattr(result, "returncode", 0)) != 0:
+                        raise RuntimeError("wmctrl fullscreen reset failed")
+                    result = xfce._run("wmctrl", "-ir", wid, "-b", "add,fullscreen")
+                    if result is not None and int(getattr(result, "returncode", 0)) != 0:
+                        raise RuntimeError("wmctrl fullscreen enable failed")
+                except (FileNotFoundError, RuntimeError) as exc:
+                    fallback_resize = True
+                    self.logger.warning(
+                        "Failed to request fullscreen WeChat window on attempt %s: %s",
+                        attempt,
+                        exc,
+                    )
+                except Exception as exc:
+                    fallback_resize = True
+                    self.logger.warning(
+                        "Unexpected fullscreen WeChat resize error on attempt %s: %s",
+                        attempt,
+                        exc,
+                    )
+
+                if fallback_resize:
+                    # xdotool remains useful when wmctrl is absent or Openbox
+                    # rejects an EWMH state request.
+                    xfce._run("xdotool", "windowmove", "--sync", wid, "0", "0")
+                    xfce._run(
+                        "xdotool", "windowsize", "--sync", wid,
+                        str(target_w), str(target_h),
+                    )
+                time.sleep(max(float(getattr(self, "action_delay", 0.3)), 0.5))
+                geometry = self._window_geometry(wid)
+                if geometry and (
+                    abs(int(geometry.get("x", 0))) <= tolerance
+                    and abs(int(geometry.get("y", 0))) <= tolerance
+                    and abs(int(geometry.get("width", 0)) - target_w) <= tolerance
+                    and abs(int(geometry.get("height", 0)) - target_h) <= tolerance
+                ):
+                    return geometry
+
+                # A successful EWMH request can still be applied late by the
+                # window manager. On the next pass use the exact-size fallback
+                # so the final verification cannot silently accept stale bounds.
+                if not fallback_resize:
+                    xfce._run("xdotool", "windowmove", "--sync", wid, "0", "0")
+                    xfce._run(
+                        "xdotool", "windowsize", "--sync", wid,
+                        str(target_w), str(target_h),
+                    )
+                self.logger.warning(
+                    "Fullscreen WeChat attempt %s did not reach display %sx%s: got %s",
+                    attempt,
+                    target_w,
+                    target_h,
+                    geometry,
+                )
+            return self._window_geometry(wid)
+
+        def _room_route_search_region(self) -> list[int]:
+            """Return the first search-result glyph region relative to layout."""
+            sidebar = int(getattr(self, "SIDE_BAR_WIDTH", 0) or 0)
+            if sidebar <= 0:
+                return list(_ROOM_ROUTE_SEARCH_REGION)
+            return [sidebar + 68, _ROOM_ROUTE_SEARCH_REGION[1], *_ROOM_ROUTE_SEARCH_REGION[2:]]
+
+        def _room_route_title_region(self) -> list[int]:
+            """Return the title proof region relative to the message pane."""
+            msg_top_x = int(getattr(self, "MSG_TOP_X", 0) or 0)
+            if msg_top_x <= 0:
+                return list(_ROOM_ROUTE_TITLE_REGION)
+            return [max(0, msg_top_x - 6), _ROOM_ROUTE_TITLE_REGION[1], *_ROOM_ROUTE_TITLE_REGION[2:]]
+
+        def _room_route_result_click(self) -> tuple[int, int]:
+            sidebar = int(getattr(self, "SIDE_BAR_WIDTH", 0) or 0)
+            if sidebar <= 0:
+                return _ROOM_ROUTE_RESULT_CLICK
+            return sidebar + 93, _ROOM_ROUTE_RESULT_CLICK[1]
+
         def _room_route_reference_path(self, target: str, area: str) -> Path:
             digest = hashlib.sha256(
                 f"v2\0{target}".encode("utf-8")
@@ -1536,15 +1666,130 @@ def native_window_manager_class(base: type) -> type:
                     self.logger.warning("Failed to consume RPA recovery request: %s", exc)
             return recovered
 
+        @staticmethod
+        def _normalized_window_id(value: Any) -> str:
+            """Compare X11 ids regardless of wmctrl/xdotool formatting."""
+            text = str(value or "").strip()
+            if not text:
+                return ""
+            try:
+                return str(int(text, 0))
+            except (TypeError, ValueError):
+                return text.lower()
+
+        def _move_window_to_origin(self, window_id: str) -> dict[str, int] | None | bool:
+            """Keep absolute screen-coordinate RPA anchored at the X11 origin.
+
+            The upstream manager treats a small X/Y drift as aligned, but this
+            adapter deliberately uses absolute screenshot and click coordinates.
+            A successful resize is therefore not enough: the origin must be
+            re-read after an explicit move before any input is sent.
+            """
+            geometry = self._window_geometry(window_id)
+            if not geometry:
+                return None
+            if "x" not in geometry or "y" not in geometry:
+                self.logger.error(
+                    "WeChat window geometry is incomplete before RPA action: window=%s geometry=%s",
+                    window_id,
+                    geometry,
+                )
+                return False
+            if int(geometry["x"]) == 0 and int(geometry["y"]) == 0:
+                return geometry
+            try:
+                result = _native_xfce_module()._run(
+                    "xdotool", "windowmove", "--sync", window_id, "0", "0"
+                )
+                if result is None or int(getattr(result, "returncode", 1)) != 0:
+                    raise RuntimeError(str(getattr(result, "stderr", "") or "").strip())
+                time.sleep(max(0.1, min(float(getattr(self, "action_delay", 0.3)), 0.3)))
+            except Exception as exc:
+                self.logger.warning(
+                    "Failed to move WeChat window to origin: window=%s geometry=%s error=%s",
+                    window_id,
+                    geometry,
+                    exc,
+                )
+                return False
+            moved = self._window_geometry(window_id)
+            if (
+                not moved
+                or "x" not in moved
+                or "y" not in moved
+                or int(moved["x"]) != 0
+                or int(moved["y"]) != 0
+            ):
+                self.logger.error(
+                    "WeChat window origin drift remains before RPA action: window=%s geometry=%s",
+                    window_id,
+                    moved,
+                )
+                return False
+            self.actual_window_geometry = moved
+            return moved
+
+        def _activate_main_window_and_verify(self, window_id: str) -> bool:
+            """Raise/activate the main window and prove X11 focus followed it."""
+            if not window_id:
+                # Lightweight test doubles and non-X11 callers do not expose an
+                # id; production XFCE always does, so there is nothing to prove
+                # in that compatibility case.
+                return True
+            xfce = _native_xfce_module()
+            try:
+                for command in (
+                    ("xdotool", "windowraise", window_id),
+                    ("xdotool", "windowactivate", "--sync", window_id),
+                ):
+                    result = xfce._run(*command)
+                    if result is None or int(getattr(result, "returncode", 1)) != 0:
+                        raise RuntimeError(
+                            f"{command[1]} failed: "
+                            f"{str(getattr(result, 'stderr', '') or '').strip()}"
+                        )
+                active = xfce._run("xdotool", "getactivewindow")
+                if active is None or int(getattr(active, "returncode", 1)) != 0:
+                    raise RuntimeError(
+                        f"getactivewindow failed: "
+                        f"{str(getattr(active, 'stderr', '') or '').strip()}"
+                    )
+                actual = self._normalized_window_id(getattr(active, "stdout", ""))
+                expected = self._normalized_window_id(window_id)
+                if not actual or actual != expected:
+                    self.logger.error(
+                        "WeChat window activation was not proven: expected=%s active=%s",
+                        expected,
+                        actual,
+                    )
+                    return False
+                return True
+            except Exception as exc:
+                self.logger.error(
+                    "Unable to activate and verify WeChat window %s: %s", window_id, exc
+                )
+                return False
+
+        def _geometry_matches_current_target(self, geometry: dict[str, int]) -> bool:
+            matcher = getattr(self, "_geometry_matches_target", None)
+            return bool(matcher(geometry)) if callable(matcher) else True
+
         def ensure_action_ready(self, action: Any = None) -> bool:
             self._recover_from_failed_delivery_if_requested()
+            window_id = str(getattr(self, "window_id", "") or "")
+            if window_id and self._move_window_to_origin(window_id) is False:
+                self._invalidate_verified_session()
+                return False
             target = str(getattr(action, "target", "") or "").strip()
             if self._can_reuse_verified_session(target):
-                window_id = str(getattr(self, "window_id", "") or "")
                 geom = self._window_geometry(window_id) if window_id else None
-                if geom and self._geometry_matches_target(geom):
-                    _native_xfce_module()._run("xdotool", "windowraise", window_id)
-                    _native_xfce_module()._run("xdotool", "windowactivate", window_id)
+                if (
+                    geom
+                    and self._geometry_matches_current_target(geom)
+                    and int(geom.get("x", 0)) == 0
+                    and int(geom.get("y", 0)) == 0
+                    and self._activate_main_window_and_verify(window_id)
+                ):
                     self.actual_window_geometry = geom
                     self.last_window_state = "ready"
                     self.window_aligned = True
@@ -1558,7 +1803,19 @@ def native_window_manager_class(base: type) -> type:
                 raise
             if not ready:
                 self._invalidate_verified_session()
-            return ready
+                return False
+            window_id = str(getattr(self, "window_id", "") or "")
+            if window_id:
+                geom = self._move_window_to_origin(window_id)
+                if not geom or geom is False or not self._geometry_matches_current_target(geom):
+                    self._invalidate_verified_session()
+                    return False
+                if not self._activate_main_window_and_verify(window_id):
+                    self._invalidate_verified_session()
+                    return False
+                self.actual_window_geometry = geom
+                self.window_aligned = True
+            return True
 
         def _clear_session_search(self) -> None:
             """Clear the left session-list search box without invoking Ctrl+F.
@@ -1594,7 +1851,7 @@ def native_window_manager_class(base: type) -> type:
                 return self.image_processor.take_screenshot(
                     # Operator-calibrated against the fixed production window:
                     # unique remark glyphs only, no avatar/badge/preview/time.
-                    region=list(_ROOM_ROUTE_SEARCH_REGION),
+                    region=self._room_route_search_region(),
                 )
             except Exception as exc:
                 self.logger.debug("截取侧栏首条搜索结果失败: %s", exc)
@@ -1679,7 +1936,7 @@ def native_window_manager_class(base: type) -> type:
                 self._forget_room_route_reference(search_target, "search")
                 self._clear_session_search()
                 return False
-            first_x, first_y = _ROOM_ROUTE_RESULT_CLICK
+            first_x, first_y = self._room_route_result_click()
             xfce_window_manager._xdotool(
                 "mousemove", "--sync", str(first_x), str(first_y), "click", "1",
             )
@@ -1741,7 +1998,7 @@ def native_window_manager_class(base: type) -> type:
         def _current_session_title_image(self, target: str) -> Any | None:
             try:
                 return self.image_processor.take_screenshot(
-                    region=list(_ROOM_ROUTE_TITLE_REGION),
+                    region=self._room_route_title_region(),
                 )
             except Exception as exc:
                 logging.getLogger(__name__).debug("截取会话标题像素区域失败: %s", exc)
