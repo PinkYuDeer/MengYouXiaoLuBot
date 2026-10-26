@@ -40,13 +40,13 @@ _ROOM_ROUTE_REFERENCE_DIR = Path(
         "/config/runtime_images/room_route_references",
     )
 )
-_ROOM_ROUTE_REFERENCE_MAGIC = b"WRP2"
+_ROOM_ROUTE_REFERENCE_MAGIC = b"WRP3"
 # Exact UI renders are normally identical.  Allow a small amount of
 # anti-aliasing/notification noise, but not enough for one room digit or name
 # to be accepted as another managed room.
 _ROOM_ROUTE_MAX_DIFFERENCE = 0.005
-_ROOM_ROUTE_SEARCH_REGION = [128, 128, 52, 15]
-_ROOM_ROUTE_TITLE_REGION = [318, 38, 48, 15]
+_ROOM_ROUTE_SEARCH_REGION = [128, 128, 64, 18]
+_ROOM_ROUTE_TITLE_REGION = [317, 38, 64, 18]
 _ROOM_ROUTE_RESULT_CLICK = (153, 135)
 _RPA_RECOVERY_REQUEST = Path(
     os.environ.get(
@@ -1018,15 +1018,91 @@ def native_send_text_handler_class(base: type) -> type:
             y = min(max(0, (top + bottom - crop_height) // 2), height - crop_height)
             return x, y, crop_width, crop_height
 
+        def _relay_submit_pixel_region(self, bbox: list[int]) -> tuple[int, int, int, int] | None:
+            # This sample was selected on the 1920x1916 editor. A different
+            # layout/button position must be calibrated through OCR instead.
+            if (
+                os.environ.get("WECHAT_RELAY_SUBMIT_PIXEL_CONFIRMED") != "1"
+                or self._window_size() != (1920, 1916)
+                or len(bbox) != 4
+                or any(abs(int(value) - expected) > 3 for value, expected in zip(
+                    bbox, (861, 1270, 923, 1291)
+                ))
+            ):
+                return None
+            return 863, 1271, 28, 15
+
+        def _capture_relay_submit_pixels(self, region: tuple[int, int, int, int]) -> Any:
+            try:
+                return self.image_processor.take_screenshot(region=list(region))
+            except Exception as exc:
+                self.logger.warning("Native relay submit pixel capture failed: %s", exc)
+                return None
+
+        def _relay_submit_has_enabled_glyphs(self, snapshot: Any) -> bool:
+            if snapshot is None or snapshot[:2] != (28, 15):
+                return False
+            pixels = snapshot[2]
+            green = light = 0
+            for index in range(0, len(pixels), 3):
+                red, green_value, blue = pixels[index:index + 3]
+                green += (red <= 100 and 100 <= green_value <= 230 and blue <= 170
+                          and green_value - red >= 40 and green_value - blue >= 25)
+                light += (
+                    min(red, green_value, blue) >= 190
+                    and max(red, green_value, blue) - min(red, green_value, blue) <= 40
+                )
+            # Reject an empty green rectangle as well as a grey/disabled crop.
+            return green >= 105 and light >= 8
+
+        def _remember_relay_submit_pixels(self, bbox: list[int]) -> None:
+            self._relay_submit_pixel_reference = None
+            region = self._relay_submit_pixel_region(bbox)
+            if region is None:
+                return
+            snapshot = _image_rgb_snapshot(self._capture_relay_submit_pixels(region))
+            if self._relay_submit_has_enabled_glyphs(snapshot):
+                self._relay_submit_pixel_reference = (
+                    self._relay_layout_key(), tuple(bbox), region, snapshot
+                )
+
+        def _relay_submit_pixels_match(self, bbox: list[int]) -> bool:
+            reference = getattr(self, "_relay_submit_pixel_reference", None)
+            region = self._relay_submit_pixel_region(bbox)
+            if reference is None or region is None or reference[:3] != (
+                self._relay_layout_key(), tuple(bbox), region
+            ):
+                return False
+            current = _image_rgb_snapshot(self._capture_relay_submit_pixels(region))
+            if not self._relay_submit_has_enabled_glyphs(current):
+                return False
+            previous = reference[3][2]
+            pixels = current[2]
+            # Keep the selected sample fixed; do not shift a partial glyph to
+            # make it fit. Only tiny rasterisation noise is tolerated.
+            changed = sum(
+                max(abs(previous[index + channel] - pixels[index + channel])
+                    for channel in range(3)) >= 12
+                for index in range(0, len(pixels), 3)
+            )
+            difference = changed / (28 * 15)
+            self.logger.info("Native relay submit pixel match: %s difference=%.2f%%",
+                             difference <= 0.005, difference * 100)
+            return difference <= 0.005
+
         def _find_relay_submit_bbox(self) -> list[int] | None:
             cached = self._cached_relay_bbox("submit")
             if cached is not None:
+                if self._relay_submit_pixels_match(cached):
+                    return cached
+                self._relay_submit_pixel_reference = None
                 buttons = self._find_text(
                     "发起接龙", self._relay_submit_region(cached), fuzzy=90
                 )
                 if len(buttons) == 1:
                     bbox = buttons[0]["pixel_bbox"]
                     self._remember_relay_bbox("submit", bbox)
+                    self._remember_relay_submit_pixels(bbox)
                     self.logger.info("Verified cached native relay submit coordinate")
                     return bbox
                 self.logger.warning("Cached native relay submit button needs recalibration")
@@ -1038,6 +1114,7 @@ def native_send_text_handler_class(base: type) -> type:
                 return None
             bbox = buttons[0]["pixel_bbox"]
             self._remember_relay_bbox("submit", bbox)
+            self._remember_relay_submit_pixels(bbox)
             return bbox
 
         def _type_relay_marker(self) -> bool:
@@ -1317,18 +1394,19 @@ def native_window_manager_class(base: type) -> type:
             return self._window_geometry(wid)
 
         def _room_route_search_region(self) -> list[int]:
-            """Return the first search-result glyph region relative to layout."""
-            sidebar = int(getattr(self, "SIDE_BAR_WIDTH", 0) or 0)
-            if sidebar <= 0:
-                return list(_ROOM_ROUTE_SEARCH_REGION)
-            return [sidebar + 68, _ROOM_ROUTE_SEARCH_REGION[1], *_ROOM_ROUTE_SEARCH_REGION[2:]]
+            """Capture all four remark glyphs, including the room number.
+
+            The search overlay has a fixed left inset. Detected sidebar edges
+            vary with chat content and must not shift this glyph crop.
+            """
+            return list(_ROOM_ROUTE_SEARCH_REGION)
 
         def _room_route_title_region(self) -> list[int]:
             """Return the title proof region relative to the message pane."""
             msg_top_x = int(getattr(self, "MSG_TOP_X", 0) or 0)
             if msg_top_x <= 0:
                 return list(_ROOM_ROUTE_TITLE_REGION)
-            return [max(0, msg_top_x - 6), _ROOM_ROUTE_TITLE_REGION[1], *_ROOM_ROUTE_TITLE_REGION[2:]]
+            return [msg_top_x + 16, _ROOM_ROUTE_TITLE_REGION[1], *_ROOM_ROUTE_TITLE_REGION[2:]]
 
         def _room_route_result_click(self) -> tuple[int, int]:
             sidebar = int(getattr(self, "SIDE_BAR_WIDTH", 0) or 0)
@@ -1337,8 +1415,10 @@ def native_window_manager_class(base: type) -> type:
             return sidebar + 93, _ROOM_ROUTE_RESULT_CLICK[1]
 
         def _room_route_reference_path(self, target: str, area: str) -> Path:
+            region = (self._room_route_title_region() if area == "title"
+                      else self._room_route_search_region())
             digest = hashlib.sha256(
-                f"v2\0{target}".encode("utf-8")
+                f"v3\0{target}\0{region}".encode("utf-8")
             ).hexdigest()[:24]
             return _ROOM_ROUTE_REFERENCE_DIR / f"{digest}.{area}.rgbz"
 
