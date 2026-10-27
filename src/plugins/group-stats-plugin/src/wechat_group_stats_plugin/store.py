@@ -8,6 +8,12 @@ from pathlib import Path
 from typing import Iterable
 
 
+# Host processes queue date-range recall checks here. Keeping this small
+# request queue in its own file leaves group_stats.db with a single writer:
+# this collector. The host copy of this name lives in recall_sync.py.
+RECALL_REQUEST_DATABASE_NAME = "recall_reconcile_requests.db"
+
+
 @dataclass(frozen=True)
 class GroupSnapshot:
     room_username: str
@@ -84,9 +90,15 @@ class CollectorStore:
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("pragma journal_mode = wal")
         self.connection.execute("pragma synchronous = normal")
+        self.request_connection = sqlite3.connect(
+            self.path.with_name(RECALL_REQUEST_DATABASE_NAME), timeout=30,
+        )
+        self.request_connection.row_factory = sqlite3.Row
+        self.request_connection.execute("pragma journal_mode = wal")
         self._create_schema()
 
     def close(self) -> None:
+        self.request_connection.close()
         self.connection.close()
 
     def _create_schema(self) -> None:
@@ -191,6 +203,15 @@ class CollectorStore:
             create index if not exists idx_recall_events_time
                 on recall_events(room_username, occurred_at);
 
+            create table if not exists collector_meta (
+                key text primary key,
+                value text not null,
+                updated_at integer not null
+            );
+            """
+        )
+        self.request_connection.executescript(
+            """
             create table if not exists recall_reconcile_requests (
                 request_id text primary key,
                 room_username text not null,
@@ -205,12 +226,6 @@ class CollectorStore:
             );
             create index if not exists idx_recall_reconcile_requests_status
                 on recall_reconcile_requests(status, requested_at);
-
-            create table if not exists collector_meta (
-                key text primary key,
-                value text not null,
-                updated_at integer not null
-            );
             """
         )
         self._ensure_column(
@@ -722,7 +737,7 @@ class CollectorStore:
         return tuple(str(row["server_id"]) for row in rows)
 
     def pending_recall_reconcile_requests(self, limit: int = 20) -> tuple[sqlite3.Row, ...]:
-        rows = self.connection.execute(
+        rows = self.request_connection.execute(
             """
             select request_id, room_username, start_at, end_at
             from recall_reconcile_requests
@@ -742,8 +757,8 @@ class CollectorStore:
         changed_count: int,
         error: str = "",
     ) -> None:
-        with self.connection:
-            self.connection.execute(
+        with self.request_connection:
+            self.request_connection.execute(
                 """
                 update recall_reconcile_requests set
                     status = ?, completed_at = ?, checked_count = ?,
@@ -876,14 +891,26 @@ class CollectorStore:
                         matched_key,
                     ),
                 )
+            # Host readers follow recall_events by rowid. An event first stored
+            # unmatched has already been passed by that cursor, so a later
+            # match must move it to a fresh, strictly greater rowid.
+            rowid = None
+            if existing is not None and matched_key:
+                rowid = int(self.connection.execute(
+                    "select coalesce(max(rowid), 0) + 1 from recall_events"
+                ).fetchone()[0])
+                self.connection.execute(
+                    "delete from recall_events where room_username = ? and event_key = ?",
+                    (recall.room_username, recall.event_key),
+                )
             self.connection.execute(
                 """
                 insert into recall_events (
-                    room_username, event_key, event_server_id, event_local_id,
+                    rowid, room_username, event_key, event_server_id, event_local_id,
                     actor_display_name, content, target_server_ids_json, raw_xml,
                     occurred_at, collected_at, matched_message_key, match_method,
                     match_confidence
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 on conflict(room_username, event_key) do update set
                     event_server_id=excluded.event_server_id,
                     event_local_id=excluded.event_local_id,
@@ -898,6 +925,7 @@ class CollectorStore:
                     match_confidence=excluded.match_confidence
                 """,
                 (
+                    rowid,
                     recall.room_username,
                     recall.event_key,
                     recall.event_server_id,

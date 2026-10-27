@@ -313,5 +313,114 @@ class PluginMemberRefreshTests(unittest.TestCase):
         self.assertEqual(getter.call_args.kwargs["start_timestamp"], 1400)
 
 
+class BatchEnrichmentCacheTests(unittest.TestCase):
+    def _plugin(self) -> GroupStatsCollectorPlugin:
+        plugin = object.__new__(GroupStatsCollectorPlugin)
+        plugin.bot = SimpleNamespace(database_service=SimpleNamespace())
+        plugin.logger = Mock()
+        plugin._database_ready = Mock(return_value=True)
+        plugin._live_room_members = Mock(
+            return_value={"wxid_new": SimpleNamespace(displayName="群里的新玩家")}
+        )
+        plugin._live_contact = Mock(
+            return_value=SimpleNamespace(nick_name="新玩家", display_name="")
+        )
+        return plugin
+
+    def test_bulk_pass_reads_each_roster_and_contact_once(self) -> None:
+        plugin = self._plugin()
+        store = Mock()
+        store.member_sender_details.return_value = None
+
+        with plugin._batch_enrichment():
+            enriched = [
+                plugin._enrich_message_sender(store, _snapshot(created_at=1000 + index))
+                for index in range(3)
+            ]
+
+        self.assertEqual(plugin._live_room_members.call_count, 1)
+        # One sender contact plus one room contact for the display name.
+        self.assertEqual(plugin._live_contact.call_count, 2)
+        self.assertEqual(
+            {item.sender_room_nickname for item in enriched}, {"群里的新玩家"},
+        )
+        self.assertIsNone(plugin._enrichment_cache)
+
+    def test_live_messages_always_read_the_current_roster(self) -> None:
+        plugin = self._plugin()
+        plugin._enrichment_cache = None
+        store = Mock()
+        store.member_sender_details.return_value = None
+
+        for index in range(2):
+            plugin._enrich_message_sender(store, _snapshot(created_at=1000 + index))
+
+        self.assertEqual(plugin._live_room_members.call_count, 2)
+
+
+class CollectorWorkerResilienceTests(unittest.TestCase):
+    def _plugin(self) -> GroupStatsCollectorPlugin:
+        plugin = object.__new__(GroupStatsCollectorPlugin)
+        plugin.plugin_config = SimpleNamespace(
+            database_path=":memory:", recall_match_window_seconds=300,
+        )
+        plugin.logger = Mock()
+        plugin._stop = plugin_module.threading.Event()
+        plugin._queue = plugin_module.queue.Queue()
+        plugin._last_heartbeat = 0.0
+        plugin._initialize_retry_at = 0.0
+        return plugin
+
+    def test_maintenance_errors_do_not_end_the_only_writer_thread(self) -> None:
+        plugin = self._plugin()
+        store = Mock()
+        maintenance_calls = 0
+
+        def failing_reconcile(_store) -> None:
+            nonlocal maintenance_calls
+            maintenance_calls += 1
+            if maintenance_calls >= 3:
+                plugin._stop.set()
+            raise RuntimeError("transient WeChat database read error")
+
+        plugin._initialize_if_ready = Mock()
+        plugin._refresh_members_if_due = Mock()
+        plugin._reconcile_recalls_if_due = Mock(side_effect=failing_reconcile)
+        plugin._process_recall_reconcile_requests = Mock()
+        plugin._reconcile_senders_if_due = Mock()
+        plugin._queue.put(_snapshot())
+        plugin._refresh_scoring_room_if_stale = Mock()
+        plugin._store_message = Mock()
+        plugin._queue_member_query_if_needed = Mock()
+
+        with patch.object(plugin_module, "CollectorStore", return_value=store):
+            plugin._worker_loop()
+
+        self.assertEqual(maintenance_calls, 3)
+        plugin._store_message.assert_called_once()
+        # Later steps in the same pass still ran after the failing one.
+        self.assertEqual(plugin._process_recall_reconcile_requests.call_count, 3)
+        self.assertEqual(plugin._reconcile_senders_if_due.call_count, 3)
+        store.close.assert_called_once_with()
+
+    def test_failed_initialization_is_retried_after_backoff(self) -> None:
+        plugin = self._plugin()
+        store = Mock()
+        plugin._initialize_if_ready = Mock(side_effect=RuntimeError("backfill failed"))
+        plugin._run_maintenance = Mock(side_effect=lambda *_args, **_kwargs: plugin._stop.set())
+
+        with patch.object(plugin_module, "CollectorStore", return_value=store), patch.object(
+            plugin_module.time, "time", return_value=1000.0,
+        ):
+            plugin._worker_loop()
+
+        plugin._initialize_if_ready.assert_called_once_with(store)
+        self.assertEqual(
+            plugin._initialize_retry_at,
+            1000.0 + plugin_module.INITIALIZE_RETRY_SECONDS,
+        )
+        store.close.assert_called_once_with()
+
+
 if __name__ == "__main__":
     unittest.main()

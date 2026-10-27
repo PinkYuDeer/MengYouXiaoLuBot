@@ -17,7 +17,9 @@ from wechat_group_stats.points import (
     ScoreRecord,
     _build_matrix,
     _captain_battle_id,
+    _context_revision_chains,
     _deduplicate_same_input_ids,
+    _parse_template_revisions,
     _template_header,
     analyze_points,
     deduplicate_records,
@@ -986,6 +988,40 @@ class PointTemplateTest(unittest.TestCase):
                 self.assertEqual(match.method, "room_id_exact")
 
 
+class ContextRevisionChainTest(unittest.TestCase):
+    def setUp(self):
+        self.index = MemberIndex(MEMBERS)
+
+    def _row(self, key: str, names: list[str], created_at: int, *, final: bool) -> dict:
+        text = "八排内战车队 队长 新无印\n" + "\n".join(
+            f"第{rank}名：{name}" for rank, name in zip("一二三四五六七八", names)
+        ) + ("\n@萌友小鹿机器人" if final else "")
+        return {**row(key, text, created_at), "is_valid": 1, "local_type": 1}
+
+    def test_previous_car_revisions_do_not_feed_the_next_car(self):
+        first_names = [item.room_nickname.split("#")[0] for item in MEMBERS]
+        second_names = first_names[:7] + ["陌生人"]
+        rows = [
+            self._row("car1-fill", first_names, 900, final=False),
+            self._row("car1-final", first_names, 1000, final=True),
+            self._row("car1-typo-resend", first_names[:7] + ["睡之魔"], 1200, final=True),
+            self._row("car2-fill", second_names, 2900, final=False),
+            self._row("car2-final", second_names, 3000, final=True),
+        ]
+        records = [
+            parse_score_message(item, self.index)
+            for item in rows if item["message_key"].endswith(("final", "resend"))
+        ]
+
+        chains = _context_revision_chains(records, _parse_template_revisions(rows))
+
+        keys = {name: [item.message_key for item in chain] for name, chain in chains.items()}
+        # A quick correction of the same car still sees that car's history.
+        self.assertIn("car1-fill", keys["car1-typo-resend"])
+        # The next car, with other participants, starts after the earlier one.
+        self.assertEqual(keys["car2-final"], ["car2-fill", "car2-final"])
+
+
 class PointAnalysisTest(unittest.TestCase):
     def setUp(self):
         self.connection = sqlite3.connect(":memory:")
@@ -1208,6 +1244,48 @@ class PointAnalysisTest(unittest.TestCase):
         self._cross_room_message("other@chatroom", "later", 1601)
         results = self._cross_room_results()
         self.assertEqual([r["car_count"] for r in results], [1, 1])
+
+    def test_trust_audit_sheets_match_battletag_scoring_rule(self):
+        self.connection.execute(
+            "insert into group_members values (?, ?, ?, ?, ?, ?, ?)",
+            (ROOM, "wxid_untagged", "无标签玩家", "global_untagged", "", "", 1),
+        )
+        names = [item.room_nickname for item in MEMBERS[:7]] + ["无标签玩家"]
+        self._cross_room_message(ROOM, "untagged", 1000, names=names)
+
+        result = analyze_points(
+            self.connection, ROOM, 0, 3000,
+            timezone=ZoneInfo("Asia/Shanghai"), trust_context=True,
+        )
+
+        self.assertEqual(result["pending_message_count"], 1)
+        self.assertEqual(
+            [row["input_id"] for row in result["pending_matches"]], ["无标签玩家"],
+        )
+        self.assertNotIn(
+            "无标签玩家",
+            {row["input_id"] for row in result["auto_confirmed_matches"]},
+        )
+        self.assertNotIn(
+            "无标签玩家", {row["群昵称"] for row in result["points_table"]["rows"]},
+        )
+
+    def test_cross_room_manually_voided_peer_does_not_suppress(self):
+        self._cross_room_message(ROOM, "a", 1000)
+        self._cross_room_message("other@chatroom", "voided", 1100)
+        with tempfile.TemporaryDirectory() as directory:
+            invalidations = Path(directory) / "invalidations.csv"
+            invalidations.write_text(
+                "群ID,消息ID,作废\nother@chatroom,msg-voided,是\n", encoding="utf-8",
+            )
+            result = analyze_points(
+                self.connection, ROOM, 0, 3000,
+                timezone=ZoneInfo("Asia/Shanghai"), trust_context=True,
+                score_invalidations_path=invalidations,
+            )
+        self.assertEqual(result["car_count"], 1)
+        self.assertEqual(result["cross_room_deduplicated_message_count"], 0)
+        self.assertEqual(result["total_points"], 36)
 
     def test_cross_room_short_name_and_battletag_match(self):
         self._cross_room_message(ROOM, "a", 1000,

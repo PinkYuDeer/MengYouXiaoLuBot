@@ -26,7 +26,7 @@ See `docs/architecture.md` for the data flow and `docs/operations/linux.md` for 
 
 ## Runtime model
 
-The collector plugin is the only writer of `data/wechat-ai/group_stats/group_stats.db`. Host analysis opens it read-only. The database is the authoritative source for message content and validity; any Hook signal is only a wake-up hint.
+The collector plugin is the only writer of `data/wechat-ai/group_stats/group_stats.db`. Host analysis opens it read-only; date-range recall re-check requests go to the separate `recall_reconcile_requests.db` queue beside it. The database is the authoritative source for message content and validity; any Hook signal is only a wake-up hint.
 
 Linux installs `lib/wechat-ai` and `src/plugins/group-stats-plugin` editable into `.venv-bot`. Docker installs the plugin during image build, so plugin changes require an image rebuild in Docker environments. The high-risk `lib/wechat-rt-hook` is disabled by default and requires explicit approval before use.
 
