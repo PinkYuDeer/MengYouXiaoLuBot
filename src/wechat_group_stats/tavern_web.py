@@ -1,5 +1,9 @@
 """Independent, cookie-authenticated eight-player tavern rooms.
 
+DEPRECATED: this website is a demo only. It is not part of production, is no
+longer maintained, and must not be deployed or exposed publicly. Identity is a
+self-declared BattleTag without real authentication.
+
 This service uses only its own SQLite database. It neither opens the WeChat
 collector database nor submits score reports; participants copy the final text.
 """
@@ -11,6 +15,7 @@ import json
 import re
 import secrets
 import sqlite3
+import sys
 import time
 import unicodedata
 import uuid
@@ -745,13 +750,14 @@ def create_app(database: str | Path = DEFAULT_DATABASE, *, static_directory: str
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Independent tavern eight-player room service")
+    parser = argparse.ArgumentParser(description="DEPRECATED demo: independent tavern eight-player room service")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE)
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("端口须为 1 至 65535")
+    print("警告：小酒馆网站是已弃用的演示，不要部署到生产或对公网开放。", file=sys.stderr, flush=True)
     import uvicorn
 
     uvicorn.run(create_app(args.database), host=args.host, port=args.port, workers=1,

@@ -20,7 +20,7 @@ dependencies = [
   "tzdata",
   # Portable Excel generation for delivery PCs; avoids a private, host-specific Node runtime.
   "openpyxl>=3.1,<4",
-  # Independent multiplayer tavern website (does not write the WeChat collector DB).
+  # DEPRECATED demo: independent tavern website (does not write the WeChat collector DB).
   "starlette>=1.6,<2",
   "uvicorn>=0.52,<1",
 ]

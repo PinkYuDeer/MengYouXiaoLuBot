@@ -9,4 +9,5 @@ if [[ ! -x .venv/bin/python ]]; then
     echo 'Run bash tools/linux/setup.sh first.' >&2
     exit 1
 fi
+echo 'WARNING: the tavern website is a deprecated demo; do not deploy it to production.' >&2
 exec .venv/bin/python -m wechat_group_stats.tavern_web "$@"

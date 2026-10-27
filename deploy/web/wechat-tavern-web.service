@@ -1,5 +1,5 @@
 [Unit]
-Description=Tavern eight-player room website
+Description=DEPRECATED demo: tavern eight-player room website
 After=network.target
 
 [Service]

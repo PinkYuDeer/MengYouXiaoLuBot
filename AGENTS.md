@@ -20,6 +20,7 @@
 - `tools/linux/`: native Linux setup and systemd operation entry points.
 - `tools/delivery/`, `tools/migration/`, `tools/legacy/`: release builder, one-off migration, and retired tooling.
 - `lib/`: pinned upstream and third-party support material. Never modify `lib/wechat-ai`.
+- `src/web/`, `src/wechat_group_stats/tavern_web.py`, `deploy/web/`: deprecated tavern website demo. It is not part of production; do not deploy or extend it.
 - `docs/operations/`: current runbooks. `docs/archive/` is historical and may contain obsolete paths.
 
 See `docs/architecture.md` for the data flow and `docs/operations/linux.md` for production operations.
