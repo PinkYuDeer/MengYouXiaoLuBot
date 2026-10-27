@@ -1454,7 +1454,7 @@ class BotResponseTests(unittest.TestCase):
         self.assertIn("查询成员", privileged)
         self.assertIn("更新公告", privileged)
         self.assertIn("查询 / 查询积分 / 查询场次 / 查询车夫", normal)
-        self.assertIn("发车接龙 [附言]", normal)
+        self.assertIn("发车 [附言]", normal)
         self.assertIn("记分板 [附言]", normal)
         self.assertIn("公告：查看当前公告", normal)
         self.assertIn("夸我", normal)

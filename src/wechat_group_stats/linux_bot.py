@@ -370,6 +370,12 @@ def _native_relay_modules() -> tuple[Any, Any]:
     return pyautogui, set_clipboard_text
 
 
+def _native_clipboard_text() -> str:
+    from wechat_ai_bot.utils.helpers import get_clipboard_text
+
+    return get_clipboard_text()
+
+
 def native_message_sender_class(base: type) -> type:
     """Select an operator-calibrated unique @ candidate without OCR."""
 
@@ -1598,18 +1604,46 @@ def native_send_text_handler_class(base: type) -> type:
             except Exception as exc:
                 self.logger.warning("Failed to close native relay editor: %s", exc)
 
+        def _wait_for_clipboard_text(self, value: str) -> bool:
+            expected = value.replace("\r\n", "\n").replace("\r", "\n")
+            for _attempt in range(20):
+                actual = _native_clipboard_text().replace("\r\n", "\n").replace("\r", "\n")
+                if actual == expected:
+                    return True
+                time.sleep(0.05)
+            return False
+
         def _fill_field(self, x: int, y: int, value: str) -> bool:
+            pyautogui, set_clipboard_text = _native_relay_modules()
+            for _attempt in range(2):
+                pyautogui.click(x, y)
+                pyautogui.hotkey("ctrl", "a")
+                pyautogui.press("delete")
+                # xclip ownership and WeChat's paste are both asynchronous.
+                # A successful clipboard write alone does not prove that the
+                # first roster row received the captain rather than the title.
+                if not set_clipboard_text(value) or not self._wait_for_clipboard_text(value):
+                    continue
+                pyautogui.hotkey("ctrl", "v")
+                time.sleep(0.3)
+                if self._relay_field_matches(x, y, value):
+                    return True
+                self.logger.warning("Native relay field readback mismatch; retrying")
+            self.logger.error("Native relay field could not be verified")
+            return False
+
+        def _relay_field_matches(self, x: int, y: int, value: str) -> bool:
             pyautogui, set_clipboard_text = _native_relay_modules()
             pyautogui.click(x, y)
             pyautogui.hotkey("ctrl", "a")
-            pyautogui.press("delete")
-            if not set_clipboard_text(value):
+            # Clear the clipboard before copying back: otherwise a failed
+            # copy would leave the expected paste text and falsely pass.
+            if not set_clipboard_text("") or not self._wait_for_clipboard_text(""):
                 return False
-            pyautogui.hotkey("ctrl", "v")
-            # WeChat fetches the X11 clipboard asynchronously. Do not replace
-            # the clipboard for the next field before this paste is served.
-            time.sleep(0.3)
-            return True
+            pyautogui.hotkey("ctrl", "c")
+            matches = self._wait_for_clipboard_text(value)
+            pyautogui.press("right")
+            return matches
 
         def _focus_and_clear_composer(self) -> bool:
             width, height = self._window_size()
@@ -1691,6 +1725,14 @@ def native_send_text_handler_class(base: type) -> type:
                 if not self._fill_field(field_x, int(height * 0.385), description):
                     return False
                 if not self._fill_field(field_x, int(height * 0.471), first_entry):
+                    return False
+                # Recheck both fields together so a missed focus/click cannot
+                # overwrite the description while appearing to fill row 1.
+                if not all(
+                    self._relay_field_matches(field_x, int(height * ratio), value)
+                    for ratio, value in ((0.385, description), (0.471, first_entry))
+                ):
+                    self.logger.error("Native relay description/first entry verification failed")
                     return False
 
                 submit_bbox = self._find_relay_submit_bbox()

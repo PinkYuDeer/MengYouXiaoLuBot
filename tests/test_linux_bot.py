@@ -487,11 +487,36 @@ class NativeRelayTests(unittest.TestCase):
             def click_element(self, bbox):
                 events.append(("click", bbox))
 
-        mouse = SimpleNamespace(
-            click=lambda x, y: events.append(("field", x, y)),
-            hotkey=lambda *keys: events.append(("hotkey", *keys)),
-            press=lambda key: events.append(("press", key)),
-        )
+        clipboard = ""
+        active_field = None
+        fields = {}
+
+        def set_clipboard(value):
+            nonlocal clipboard
+            clipboard = value
+            events.append(("clipboard", value))
+            return True
+
+        def click_field(x, y):
+            nonlocal active_field
+            active_field = (x, y)
+            events.append(("field", x, y))
+
+        def hotkey(*keys):
+            nonlocal clipboard
+            events.append(("hotkey", *keys))
+            if active_field is not None:
+                if keys == ("ctrl", "v"):
+                    fields[active_field] = clipboard
+                elif keys == ("ctrl", "c"):
+                    clipboard = fields.get(active_field, "")
+
+        def press(key):
+            events.append(("press", key))
+            if active_field is not None and key == "delete":
+                fields[active_field] = ""
+
+        mouse = SimpleNamespace(click=click_field, hotkey=hotkey, press=press)
         handler = native_send_text_handler_class(Base)()
         handler.window_manager = WindowManager()
         handler.controller = SimpleNamespace(message_sender=MessageSender())
@@ -507,7 +532,9 @@ class NativeRelayTests(unittest.TestCase):
         xfce = SimpleNamespace(_xdotool=lambda *args: events.append(("xdotool", *args)))
         with patch(
             "wechat_group_stats.linux_bot._native_relay_modules",
-            return_value=(mouse, lambda value: events.append(("clipboard", value)) or True),
+            return_value=(mouse, set_clipboard),
+        ), patch(
+            "wechat_group_stats.linux_bot._native_clipboard_text", side_effect=lambda: clipboard,
         ), patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=xfce), patch(
             "wechat_group_stats.linux_bot.time.sleep"
         ):
@@ -517,6 +544,8 @@ class NativeRelayTests(unittest.TestCase):
         self.assertNotIn("plain", [event[0] for event in events])
         self.assertIn(("clipboard", "#接龙\n八排内战\n队长 玩家#1234"), events)
         self.assertIn(("clipboard", "玩家#1234"), events)
+        self.assertEqual(fields[(520, int(1820 * 0.385))], "#接龙\n八排内战\n队长 玩家#1234")
+        self.assertEqual(fields[(520, int(1820 * 0.471))], "玩家#1234")
         self.assertEqual([event for event in events if event[0] == "find"], [
             ("find", "编辑接龙表格"),
             ("find", "发起接龙"),
@@ -536,6 +565,83 @@ class NativeRelayTests(unittest.TestCase):
         self.assertEqual(events.count(submit_click), 2)
         self.assertEqual(events.count(suggestion_click), 2)
         self.assertNotIn("click", [event[0] for event in events])
+
+    def test_relay_first_entry_readback_retries_title_paste_and_rejects_unverified_rows(self):
+        captain = "顾相夷#5722"
+        description = f"#接龙\n八排内战\n队长 {captain}"
+        for name, pasted, copy_works, expected in (
+            ("stale title on first paste", [description, captain], True, True),
+            ("title remains in first entry", [description, description], True, False),
+            ("copy does not update clipboard", [captain, captain], False, False),
+        ):
+            with self.subTest(name=name):
+                clipboard = description
+                field = ""
+                pending_clipboard = None
+                remaining_pastes = list(pasted)
+                handler = native_send_text_handler_class(type("Base", (), {}))()
+                handler.logger = logging.getLogger("test.relay")
+
+                def set_clipboard(value):
+                    nonlocal pending_clipboard
+                    pending_clipboard = value
+                    return True
+
+                def read_clipboard():
+                    nonlocal clipboard, pending_clipboard
+                    # Simulate xclip returning before the new owner is ready.
+                    previous = clipboard
+                    if pending_clipboard is not None:
+                        clipboard, pending_clipboard = pending_clipboard, None
+                    return previous
+
+                def hotkey(*keys):
+                    nonlocal clipboard, field
+                    if keys == ("ctrl", "v"):
+                        self.assertEqual(clipboard, captain)
+                        field = remaining_pastes.pop(0)
+                    elif keys == ("ctrl", "c") and copy_works:
+                        clipboard = field
+
+                def press(key):
+                    nonlocal field
+                    if key == "delete":
+                        field = ""
+
+                mouse = SimpleNamespace(click=lambda *_args: None, hotkey=hotkey, press=press)
+                with patch(
+                    "wechat_group_stats.linux_bot._native_relay_modules",
+                    return_value=(mouse, set_clipboard),
+                ), patch(
+                    "wechat_group_stats.linux_bot._native_clipboard_text", side_effect=read_clipboard,
+                ), patch("wechat_group_stats.linux_bot.time.sleep"):
+                    self.assertEqual(handler._fill_field(803, 902, captain), expected)
+                self.assertEqual(remaining_pastes, [])
+                if expected:
+                    self.assertEqual(field, captain)
+
+    def test_native_relay_cancels_before_submit_when_first_entry_cannot_be_verified(self):
+        handler = native_send_text_handler_class(type("Base", (), {}))()
+        handler.window_manager = SimpleNamespace(
+            switch_session=lambda _target: True,
+            size_config=SimpleNamespace(width=1920, height=1916),
+        )
+        handler.logger = logging.getLogger("test.relay")
+        action = SimpleNamespace(target="测试群", is_chatroom=True, at_user_name=None)
+        with patch.object(handler, "_focus_and_clear_composer", return_value=True), patch.object(
+            handler, "_type_relay_marker", return_value=True,
+        ), patch.object(handler, "_wait_for_relay_suggestion", return_value=[1, 2, 3, 4]), patch.object(
+            handler, "_click_bbox",
+        ), patch.object(handler, "_wait_for_relay_editor"), patch.object(
+            handler, "_fill_field", side_effect=[True, False],
+        ), patch.object(handler, "_find_relay_submit_bbox") as submit, patch.object(
+            handler, "_cancel_relay_editor",
+        ) as cancel:
+            self.assertFalse(handler._execute_native_relay(
+                action, "#接龙\n八排内战\n队长 顾相夷#5722", "顾相夷#5722",
+            ))
+        submit.assert_not_called()
+        cancel.assert_called_once()
 
     def test_relay_submit_cache_is_verified_and_relocated_before_clicking(self):
         handler = native_send_text_handler_class(type("Base", (), {}))()

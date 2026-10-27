@@ -473,7 +473,8 @@ def test_rules_update_handler_rejects_other_rooms(tmp_path: Path, configured_roo
 @pytest.mark.parametrize("doubles", (False, True))
 def test_help_menu_keeps_new_commands_and_aliases_hidden(privileged: bool, doubles: bool) -> None:
     menu = realtime._help_menu(privileged=privileged, doubles=doubles)
-    assert "• @萌友小鹿机器人 发车接龙 [附言]：发起接龙并登记自己为队长" in menu
+    assert "• @萌友小鹿机器人 发车 [附言]：发起接龙并登记自己为队长" in menu
+    assert "发车接龙" not in menu
     assert "• @萌友小鹿机器人 记分板 [附言]：生成报分模板" in menu
     for hidden in (*SCOREBOARD_ALIASES, "喊人", "帮忙叫人", "帮忙拉人", "规则", "更新规则"):
         if hidden == "记分板":
