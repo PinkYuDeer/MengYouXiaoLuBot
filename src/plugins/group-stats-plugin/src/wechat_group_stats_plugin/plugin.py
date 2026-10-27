@@ -8,9 +8,10 @@ import subprocess
 import threading
 import time
 import unicodedata
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from pydantic import BaseModel, Field
 
@@ -50,6 +51,8 @@ SCORING_ROSTER_REFRESH_RETRY_SECONDS = 0.25
 BACKFILL_OVERLAP_SECONDS = 3600
 NATIVE_RELAY_LOCAL_TYPE = 227633266737
 NATIVE_RELAY_BACKFILL_META_PREFIX = "native_relay_backfill_at:"
+# A failed startup backfill is retried, but not on every 0.5 s queue poll.
+INITIALIZE_RETRY_SECONDS = 30
 
 
 class GroupStatsCollectorConfig(BaseModel):
@@ -104,6 +107,8 @@ class GroupStatsCollectorPlugin(Plugin):
         self._last_scoring_reconcile = 0.0
         self._last_sender_reconcile = 0.0
         self._last_heartbeat = 0.0
+        self._initialize_retry_at = 0.0
+        self._enrichment_cache: dict[tuple[str, str], Any] | None = None
         self._worker = threading.Thread(
             target=self._worker_loop,
             daemon=True,
@@ -200,18 +205,34 @@ class GroupStatsCollectorPlugin(Plugin):
                 self.plugin_config.recall_match_window_seconds,
             )
             store.set_meta("collector_started_at", int(time.time()))
+        except Exception:
+            self.logger.error("群统计采集线程启动失败", exc_info=True)
+            if store:
+                store.close()
+            return
+        try:
             while not self._stop.is_set():
-                self._initialize_if_ready(store)
-                if time.time() - self._last_heartbeat >= 5:
-                    store.set_meta("collector_heartbeat_at", int(time.time()))
+                # This thread is the mirror's only writer. A transient source
+                # read error in one maintenance pass must never end it while
+                # the bot process (and therefore systemd) still looks healthy.
+                if time.time() >= self._initialize_retry_at:
+                    if not self._run_guarded(
+                        "群统计采集初始化失败", self._initialize_if_ready, store,
+                    ):
+                        self._initialize_retry_at = (
+                            time.time() + INITIALIZE_RETRY_SECONDS
+                        )
+                if time.time() - self._last_heartbeat >= 5 and self._run_guarded(
+                    "群统计心跳写入失败",
+                    store.set_meta,
+                    "collector_heartbeat_at",
+                    int(time.time()),
+                ):
                     self._last_heartbeat = time.time()
                 try:
                     snapshot = self._queue.get(timeout=0.5)
                 except queue.Empty:
-                    self._refresh_members_if_due(store)
-                    self._reconcile_recalls_if_due(store)
-                    self._process_recall_reconcile_requests(store)
-                    self._reconcile_senders_if_due(store)
+                    self._run_maintenance(store, refresh_members=True)
                     continue
                 try:
                     self._refresh_scoring_room_if_stale(store, snapshot)
@@ -221,14 +242,29 @@ class GroupStatsCollectorPlugin(Plugin):
                     self.logger.error("群统计消息持久化失败", exc_info=True)
                 finally:
                     self._queue.task_done()
-                self._reconcile_recalls_if_due(store)
-                self._process_recall_reconcile_requests(store)
-                self._reconcile_senders_if_due(store)
-        except Exception:
-            self.logger.error("群统计采集线程启动失败", exc_info=True)
+                self._run_maintenance(store, refresh_members=False)
         finally:
-            if store:
-                store.close()
+            store.close()
+
+    def _run_guarded(self, label: str, action: Any, *args: Any) -> bool:
+        """Run one recoverable worker step; log and report failure."""
+        try:
+            action(*args)
+        except Exception:
+            self.logger.error(label, exc_info=True)
+            return False
+        return True
+
+    def _run_maintenance(self, store: CollectorStore, *, refresh_members: bool) -> None:
+        steps = [
+            ("撤回状态重查失败", self._reconcile_recalls_if_due),
+            ("按日期撤回复核处理失败", self._process_recall_reconcile_requests),
+            ("发送者信息重查失败", self._reconcile_senders_if_due),
+        ]
+        if refresh_members:
+            steps.insert(0, ("群成员定时同步失败", self._refresh_members_if_due))
+        for label, action in steps:
+            self._run_guarded(label, action, store)
 
     def _is_member_query(self, snapshot: MessageSnapshot) -> bool:
         config = self.plugin_config
@@ -671,8 +707,38 @@ class GroupStatsCollectorPlugin(Plugin):
             return live
         return db.get_contact_by_username(username)
 
+    @contextmanager
+    def _batch_enrichment(self) -> Iterator[None]:
+        """Reuse live contact/roster reads across one bulk pass.
+
+        Backfill and sender reconciliation enrich thousands of rows. One live
+        snapshot per pass is as current as the pass itself and avoids decoding
+        the full room protobuf for every message. Live messages never use it.
+        """
+        previous = getattr(self, "_enrichment_cache", None)
+        self._enrichment_cache = {}
+        try:
+            yield
+        finally:
+            self._enrichment_cache = previous
+
+    def _cached_enrichment(self, key: tuple[str, str], load: Any) -> Any:
+        cache = getattr(self, "_enrichment_cache", None)
+        if cache is None:
+            return load()
+        if key not in cache:
+            cache[key] = load()
+        return cache[key]
+
     def _live_room_member(self, db: Any, room_username: str, username: str) -> Any:
         """Return the sender's latest ChatRoomData member entry."""
+        members = self._cached_enrichment(
+            ("room", room_username),
+            lambda: self._live_room_members(db, room_username),
+        )
+        return members.get(username) if members else None
+
+    def _live_room_members(self, db: Any, room_username: str) -> dict[str, Any] | None:
         chat_room = self._live_chat_room(db, room_username)
         if not chat_room:
             return None
@@ -686,10 +752,10 @@ class GroupStatsCollectorPlugin(Plugin):
                 exc_info=True,
             )
             return None
-        return next(
-            (member for member in parsed.members if str(member.wxID or "") == username),
-            None,
-        )
+        members: dict[str, Any] = {}
+        for member in parsed.members:
+            members.setdefault(str(member.wxID or ""), member)
+        return members
 
     def _sender_username_from_source(
         self,
@@ -731,7 +797,10 @@ class GroupStatsCollectorPlugin(Plugin):
         if not sender_username:
             return snapshot
 
-        contact = self._live_contact(db, sender_username)
+        contact = self._cached_enrichment(
+            ("contact", sender_username),
+            lambda: self._live_contact(db, sender_username),
+        )
         room_member = self._live_room_member(
             db,
             snapshot.room_username,
@@ -757,7 +826,10 @@ class GroupStatsCollectorPlugin(Plugin):
             or sender_global_nickname
             or sender_username
         )
-        room_contact = self._live_contact(db, snapshot.room_username)
+        room_contact = self._cached_enrichment(
+            ("contact", snapshot.room_username),
+            lambda: self._live_contact(db, snapshot.room_username),
+        )
         room_display_name = (
             str(getattr(room_contact, "display_name", "") or "")
             or snapshot.room_display_name
@@ -780,6 +852,16 @@ class GroupStatsCollectorPlugin(Plugin):
         if configured_limit == 0:
             return
         previous_full_backfill = bool(store.get_meta("backfill_completed_at", 0))
+        with self._batch_enrichment():
+            self._backfill_rooms(store, db, configured_limit, previous_full_backfill)
+
+    def _backfill_rooms(
+        self,
+        store: CollectorStore,
+        db: Any,
+        configured_limit: int | None,
+        previous_full_backfill: bool,
+    ) -> None:
         for room_username in self._target_room_usernames():
             latest_mirrored_at = (
                 store.latest_message_created_at(room_username)
@@ -1003,28 +1085,29 @@ class GroupStatsCollectorPlugin(Plugin):
             self.logger.error("发送者信息重查读取失败", exc_info=True)
             return
         repaired = 0
-        for snapshot in snapshots:
-            try:
-                enriched = self._enrich_message_sender(store, snapshot)
-                if not (enriched.sender_username and enriched.sender_room_nickname):
-                    enriched = self._reload_source_sender(store, snapshot) or enriched
-                if not (enriched.sender_username and enriched.sender_room_nickname):
-                    continue
-                if (
-                    enriched.sender_username == snapshot.sender_username
-                    and enriched.sender_room_nickname == snapshot.sender_room_nickname
-                    and enriched.sender_global_nickname == snapshot.sender_global_nickname
-                ):
-                    continue
-                store.upsert_message(enriched)
-                repaired += 1
-            except Exception:
-                self.logger.error(
-                    "单条发送者信息重查失败: room=%s message=%s",
-                    snapshot.room_username,
-                    snapshot.message_key,
-                    exc_info=True,
-                )
+        with self._batch_enrichment():
+            for snapshot in snapshots:
+                try:
+                    enriched = self._enrich_message_sender(store, snapshot)
+                    if not (enriched.sender_username and enriched.sender_room_nickname):
+                        enriched = self._reload_source_sender(store, snapshot) or enriched
+                    if not (enriched.sender_username and enriched.sender_room_nickname):
+                        continue
+                    if (
+                        enriched.sender_username == snapshot.sender_username
+                        and enriched.sender_room_nickname == snapshot.sender_room_nickname
+                        and enriched.sender_global_nickname == snapshot.sender_global_nickname
+                    ):
+                        continue
+                    store.upsert_message(enriched)
+                    repaired += 1
+                except Exception:
+                    self.logger.error(
+                        "单条发送者信息重查失败: room=%s message=%s",
+                        snapshot.room_username,
+                        snapshot.message_key,
+                        exc_info=True,
+                    )
         if snapshots:
             unresolved = len(snapshots) - repaired
             self.logger.info(

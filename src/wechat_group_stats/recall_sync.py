@@ -3,8 +3,14 @@ from __future__ import annotations
 import sqlite3
 import time
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+
+
+# Must match the collector plugin's store.RECALL_REQUEST_DATABASE_NAME. The
+# request queue is separate so the host never writes to group_stats.db.
+RECALL_REQUEST_DATABASE_NAME = "recall_reconcile_requests.db"
 
 
 @dataclass(frozen=True)
@@ -30,26 +36,34 @@ def request_recall_reconcile(
     """
     if not database_path.is_file():
         return RecallReconcileResult("unavailable", detail="统计数据库不存在")
+    request_path = database_path.with_name(RECALL_REQUEST_DATABASE_NAME)
+    if not request_path.is_file():
+        return RecallReconcileResult("unavailable", detail="采集服务尚未升级")
     now = int(time.time())
     connection: sqlite3.Connection | None = None
     try:
-        connection = sqlite3.connect(database_path, timeout=5, isolation_level=None)
+        # The collector database is read-only from the host side.
+        with closing(sqlite3.connect(
+            database_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5,
+        )) as collector:
+            meta = dict(collector.execute(
+                """
+                select key, value from collector_meta
+                where key in ('collector_heartbeat_at', 'collector_database_ready')
+                """
+            ).fetchall())
+        heartbeat = meta.get("collector_heartbeat_at")
+        if heartbeat is None or now - int(heartbeat or 0) > 20:
+            return RecallReconcileResult("unavailable", detail="采集线程当前不在线")
+        if str(meta.get("collector_database_ready")) != "1":
+            return RecallReconcileResult("unavailable", detail="微信数据库当前不可用")
+        connection = sqlite3.connect(request_path, timeout=5, isolation_level=None)
         connection.row_factory = sqlite3.Row
         table = connection.execute(
             "select 1 from sqlite_master where type='table' and name='recall_reconcile_requests'"
         ).fetchone()
         if not table:
             return RecallReconcileResult("unavailable", detail="采集服务尚未升级")
-        heartbeat = connection.execute(
-            "select value from collector_meta where key='collector_heartbeat_at'"
-        ).fetchone()
-        if not heartbeat or now - int(heartbeat["value"] or 0) > 20:
-            return RecallReconcileResult("unavailable", detail="采集线程当前不在线")
-        database_ready = connection.execute(
-            "select value from collector_meta where key='collector_database_ready'"
-        ).fetchone()
-        if not database_ready or str(database_ready["value"]) != "1":
-            return RecallReconcileResult("unavailable", detail="微信数据库当前不可用")
         recent = connection.execute(
             """
             select status, checked_count, changed_count, error

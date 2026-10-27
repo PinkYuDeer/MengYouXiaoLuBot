@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import json
@@ -69,6 +70,26 @@ class DeliveryTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 delivery.build(root, output)
             self.assertFalse(output.exists())
+
+    def test_delivered_modules_include_every_package_import(self) -> None:
+        delivered = {name for name in delivery.FILES if name.endswith(".py")}
+        missing: set[str] = set()
+        for name in delivered:
+            path = ROOT / name
+            package = path.parent
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(node, ast.ImportFrom) or node.level != 1:
+                    continue
+                targets = (
+                    [node.module] if node.module
+                    else [alias.name for alias in node.names]
+                )
+                for target in targets:
+                    module = package / f"{target.replace('.', '/')}.py"
+                    relative = module.relative_to(ROOT).as_posix()
+                    if module.is_file() and relative not in delivered:
+                        missing.add(f"{name} -> {relative}")
+        self.assertEqual(missing, set())
 
     def test_input_link_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

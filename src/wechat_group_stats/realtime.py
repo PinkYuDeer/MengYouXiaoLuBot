@@ -4824,6 +4824,62 @@ async def handle_manual_void(
     return event
 
 
+async def apply_manual_voids(
+    events: Sequence[RealtimeEvent],
+    state: dict[str, Any],
+    state_path: Path,
+    *,
+    database: Path,
+    send_ack: bool,
+    invalidations_path: Path = SCORE_INVALIDATIONS,
+    call: Any = mcp_call,
+) -> bool:
+    """Persist every quoted void; return ``False`` only if one was not saved.
+
+    The durable CSV row is the score correction and must be written before the
+    collector cursor advances. The receipt is best-effort feedback: an RPA or
+    MCP outage must not hold every later score, query and publish behind it.
+    """
+    persisted = True
+    for event in events:
+        try:
+            record_score_invalidation(
+                event.room_username,
+                event.message_key,
+                event.content,
+                path=invalidations_path,
+            )
+        except Exception as error:
+            persisted = False
+            print(
+                f"引用报分作废失败，将重试：{event.room_username} / "
+                f"msg-{event.message_key} / {type(error).__name__}",
+                flush=True,
+            )
+            continue
+        print(
+            f"引用报分已作废：{event.room_username} / msg-{event.message_key}",
+            flush=True,
+        )
+        try:
+            await handle_manual_void(
+                event,
+                state,
+                state_path,
+                database=database,
+                invalidations_path=invalidations_path,
+                call=call,
+                send_ack=send_ack,
+            )
+        except Exception as error:
+            print(
+                f"引用报分作废回执未发送（作废已保存）：{event.room_username} / "
+                f"msg-{event.message_key} / {type(error).__name__}",
+                flush=True,
+            )
+    return persisted
+
+
 def _recall_template_key(event: RealtimeEvent, state: Mapping[str, Any]) -> str:
     outcome = state["processed_messages"].get(
         _message_state_key(event.room_username, event.message_key), {}
@@ -6371,28 +6427,14 @@ def serve(
         finally:
             connection.close()
         manual_void_events = [event for event in events if event.kind == "manual_void"]
-        manual_void_failed = False
-        for void_event in manual_void_events:
-            try:
-                asyncio.run(handle_manual_void(
-                    void_event,
-                    state,
-                    state_path,
-                    database=database,
-                    send_ack=bool(realtime["send_ack"]),
-                ))
-                print(
-                    f"引用报分已作废：{void_event.room_username} / "
-                    f"msg-{void_event.message_key}", flush=True,
-                )
-            except Exception as error:
-                manual_void_failed = True
-                print(
-                    f"引用报分作废失败，将重试："
-                    f"{void_event.room_username} / msg-{void_event.message_key} / "
-                    f"{type(error).__name__}", flush=True,
-                )
-        if manual_void_failed:
+        manual_voids_persisted = not manual_void_events or asyncio.run(apply_manual_voids(
+            manual_void_events,
+            state,
+            state_path,
+            database=database,
+            send_ack=bool(realtime["send_ack"]),
+        ))
+        if not manual_voids_persisted:
             collector_wakeup.wait(max(1.0, float(realtime["poll_seconds"])))
             continue
         cursor_changed = (

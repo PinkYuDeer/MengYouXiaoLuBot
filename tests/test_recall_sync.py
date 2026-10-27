@@ -15,12 +15,10 @@ class RecallSyncTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.database = Path(self.temp.name) / "stats.db"
-        with closing(sqlite3.connect(self.database)) as connection:
+        self.requests = Path(self.temp.name) / "recall_reconcile_requests.db"
+        with closing(sqlite3.connect(self.requests)) as connection:
             connection.executescript(
                 """
-                create table collector_meta (
-                    key text primary key, value text not null, updated_at integer not null
-                );
                 create table recall_reconcile_requests (
                     request_id text primary key,
                     room_username text not null,
@@ -33,6 +31,14 @@ class RecallSyncTest(unittest.TestCase):
                     changed_count integer not null default 0,
                     error text not null default ''
                 );
+                """
+            )
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.execute(
+                """
+                create table collector_meta (
+                    key text primary key, value text not null, updated_at integer not null
+                )
                 """
             )
             connection.execute(
@@ -52,7 +58,7 @@ class RecallSyncTest(unittest.TestCase):
         def complete() -> None:
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
-                with closing(sqlite3.connect(self.database)) as connection:
+                with closing(sqlite3.connect(self.requests)) as connection:
                     row = connection.execute(
                         "select request_id from recall_reconcile_requests where status='pending'"
                     ).fetchone()
@@ -93,3 +99,25 @@ class RecallSyncTest(unittest.TestCase):
         )
         self.assertEqual(result.status, "unavailable")
         self.assertLess(time.monotonic() - started, 1)
+
+    def test_collector_database_is_never_written_by_the_host(self) -> None:
+        before = self.database.read_bytes()
+        request_recall_reconcile(
+            self.database, "room@chatroom", 100, 200, timeout_seconds=0.3
+        )
+        self.assertEqual(self.database.read_bytes(), before)
+        with closing(sqlite3.connect(self.requests)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "select count(*) from recall_reconcile_requests"
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_collector_without_request_queue_is_reported_as_not_upgraded(self) -> None:
+        self.requests.unlink()
+        result = request_recall_reconcile(
+            self.database, "room@chatroom", 100, 200, timeout_seconds=3
+        )
+        self.assertEqual(result.status, "unavailable")
+        self.assertIn("尚未升级", result.detail)

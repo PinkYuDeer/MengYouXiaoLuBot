@@ -1882,6 +1882,43 @@ def _partition_revision_chains(
     return chains
 
 
+def _context_revision_chains(
+    records: Iterable[ScoreRecord],
+    revisions: list[TemplateRevision],
+    *,
+    correction_window_seconds: int = 600,
+) -> dict[str, list[TemplateRevision]]:
+    """Revision history for context matching, bounded by the previous car.
+
+    Unlike :func:`_partition_revision_chains`, this runs before duplicate
+    removal. A resend or quick correction of the same car keeps the shared
+    fill-in history, while an earlier *different* car with the same header
+    (other participants, older than the correction window) must not lend its
+    revisions as identity evidence to the next one.
+    """
+    chains: dict[str, list[TemplateRevision]] = {}
+    earlier_by_header: dict[str, list[ScoreRecord]] = {}
+    for record in sorted(records, key=lambda item: (item.created_at, item.message_key)):
+        header = _template_header(record.source_text)
+        earlier = earlier_by_header.setdefault(header[0] if header else "", [])
+        lower_bound = record.created_at - 7200
+        previous_car = next(
+            (
+                item for item in reversed(earlier)
+                if item.participant_signature != record.participant_signature
+                and record.created_at - item.created_at > correction_window_seconds
+            ),
+            None,
+        )
+        if previous_car is not None:
+            lower_bound = max(lower_bound, previous_car.created_at + 1)
+        chains[record.message_key] = _related_revision_chain(
+            record, revisions, lower_bound=lower_bound,
+        )
+        earlier.append(record)
+    return chains
+
+
 def _build_relay_chains(relays: Iterable[RelaySnapshot]) -> list[list[RelaySnapshot]]:
     """Group relay snapshots into one chain per roster registration."""
     by_label: dict[str, list[RelaySnapshot]] = {}
@@ -2230,6 +2267,8 @@ def enhance_records_with_context(
     all_rows: Iterable[sqlite3.Row | dict[str, Any]],
     member_index: MemberIndex,
     progress: Callable[[int, int], None] | None = None,
+    *,
+    correction_window_seconds: int = 600,
 ) -> list[ScoreRecord]:
     rows = list(all_rows)
     revisions = _parse_template_revisions(rows)
@@ -2237,8 +2276,11 @@ def enhance_records_with_context(
     enhanced: list[ScoreRecord] = []
     record_list = list(records)
     relay_chains = _assign_relay_chains(record_list, relays)
+    revision_chains = _context_revision_chains(
+        record_list, revisions, correction_window_seconds=correction_window_seconds,
+    )
     for record_index, record in enumerate(record_list, start=1):
-        chain = _related_revision_chain(record, revisions)
+        chain = revision_chains.get(record.message_key, [])
         relay_chain = relay_chains.get(record.message_key)
         relay = _chain_roster(relay_chain) if relay_chain else None
         entries: list[ScoreEntry] = []
@@ -2362,6 +2404,7 @@ def _deduplicate_cross_room_records(
     aliases: AliasTable | dict[str, str] | None,
     confirmed_messages: set[tuple[str, str]],
     window_seconds: int,
+    invalidated_messages: set[tuple[str, str]] = frozenset(),
 ) -> tuple[list[ScoreRecord], list[ScoreRecord]]:
     """Database-wide decision, also when exporting just one room or one day.
 
@@ -2398,6 +2441,10 @@ def _deduplicate_cross_room_records(
         if bool(row["is_self_sent"]):
             continue
         room = str(row["room_username"])
+        # A manually voided peer is as invalid as a recalled one; it must not
+        # become the surviving copy that suppresses this room's record.
+        if (room, str(row["message_key"])) in invalidated_messages:
+            continue
         if not is_scoring_candidate_text(
             str(row["raw_content"] or ""), str(row["content"] or ""),
         ):
@@ -2538,7 +2585,7 @@ def analyze_points(
     notify(25, "Checking cross-room duplicate results")
     parsed, cross_room_duplicates = _deduplicate_cross_room_records(
         connection, room_username, parsed, member_index, source_aliases,
-        confirmed_messages, duplicate_window_seconds,
+        confirmed_messages, duplicate_window_seconds, invalidated_messages,
     )
     parsed, single_unknown_duplicates = _deduplicate_single_unknown_corrections(
         parsed
@@ -2555,6 +2602,7 @@ def analyze_points(
             25 + int(35 * completed / max(1, total)),
             f"Matching context {completed}/{total}",
         ),
+        correction_window_seconds=duplicate_window_seconds,
     )
     relay_snapshots = _parse_relay_snapshots(context_rows, member_index)
     revision_snapshots = _parse_template_revisions(context_rows)
@@ -2592,12 +2640,7 @@ def analyze_points(
         )
 
     def accepted(entry: ScoreEntry) -> bool:
-        return entry.is_confirmed or (
-            trust_context
-            and entry.member is not None
-            and bool(entry.member.battle_id)
-            and entry.match_confidence >= 0.75
-        )
+        return _entry_accepted(entry, trust_context)
 
     def entries_requiring_confirmation(record: ScoreRecord) -> list[ScoreEntry]:
         return [
@@ -3163,6 +3206,16 @@ def _rejected_payload(
     }
 
 
+def _entry_accepted(entry: ScoreEntry, trust_context: bool) -> bool:
+    """The one scoring rule shared by the matrices and the audit sheets."""
+    return entry.is_confirmed or (
+        trust_context
+        and entry.member is not None
+        and bool(entry.member.battle_id)
+        and entry.match_confidence >= 0.75
+    )
+
+
 def _pending_match_payloads(
     records: Iterable[ScoreRecord],
     timezone: ZoneInfo,
@@ -3174,11 +3227,7 @@ def _pending_match_payloads(
         for entry in record.entries:
             if entry.is_unknown_placeholder and not entry.pending_reason:
                 continue
-            if not record.scoring_hold_reason and (entry.is_confirmed or (
-                trust_context
-                and entry.member is not None
-                and entry.match_confidence >= 0.75
-            )):
+            if not record.scoring_hold_reason and _entry_accepted(entry, trust_context):
                 continue
             if not entry.member:
                 level = "未匹配"
@@ -3263,11 +3312,7 @@ def _auto_confirmed_match_payloads(
     rows: list[dict[str, Any]] = []
     for record in records:
         for entry in record.entries:
-            if (
-                entry.is_confirmed
-                or entry.member is None
-                or entry.match_confidence < 0.75
-            ):
+            if entry.is_confirmed or not _entry_accepted(entry, True):
                 continue
             level = "高" if entry.match_confidence >= 0.90 else "中"
             matching_rules = _match_rule_payloads(entry)

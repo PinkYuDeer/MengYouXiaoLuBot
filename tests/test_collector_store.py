@@ -483,7 +483,17 @@ class CollectorStoreTest(unittest.TestCase):
         )
 
     def test_recall_reconcile_request_lifecycle(self):
-        self.store.connection.execute(
+        # The host-written queue lives outside the collector database.
+        self.assertIsNone(self.store.connection.execute(
+            "select 1 from sqlite_master where name='recall_reconcile_requests'"
+        ).fetchone())
+        self.assertEqual(
+            Path(self.store.request_connection.execute(
+                "pragma database_list"
+            ).fetchone()["file"]).name,
+            "recall_reconcile_requests.db",
+        )
+        self.store.request_connection.execute(
             """
             insert into recall_reconcile_requests (
                 request_id, room_username, start_at, end_at, requested_at
@@ -491,7 +501,7 @@ class CollectorStoreTest(unittest.TestCase):
             """,
             (ROOM,),
         )
-        self.store.connection.commit()
+        self.store.request_connection.commit()
 
         pending = self.store.pending_recall_reconcile_requests()
         self.assertEqual(len(pending), 1)
@@ -504,7 +514,7 @@ class CollectorStoreTest(unittest.TestCase):
         )
 
         self.assertEqual(self.store.pending_recall_reconcile_requests(), ())
-        row = self.store.connection.execute(
+        row = self.store.request_connection.execute(
             """
             select status, checked_count, changed_count, error
             from recall_reconcile_requests where request_id = 'request-1'
@@ -524,6 +534,12 @@ class CollectorStoreTest(unittest.TestCase):
         )
         first = self.store.record_recall(recall)
         self.assertEqual(first["match_confidence"], "unmatched")
+        self.store.record_recall(replace(
+            recall, event_key="other-unmatched", event_server_id="other-unmatched",
+        ))
+        cursor = self.store.connection.execute(
+            "select max(rowid) from recall_events"
+        ).fetchone()[0]
         self.store.upsert_message(
             MessageSnapshot(
                 ROOM, "测试群", 7, "late-server", 1, 7000,
@@ -537,10 +553,18 @@ class CollectorStoreTest(unittest.TestCase):
         self.assertEqual(upgraded["matched_message_key"], "late-server")
         self.assertEqual(upgraded["match_method"], "in_place_rewrite")
         event = self.store.connection.execute(
-            "select matched_message_key, match_method, match_confidence from recall_events where event_key='late-server'"
+            "select rowid, matched_message_key, match_method, match_confidence from recall_events where event_key='late-server'"
         ).fetchone()
         self.assertEqual(event["matched_message_key"], "late-server")
         self.assertEqual(event["match_confidence"], "exact")
+        # A realtime reader that already passed the unmatched row sees it again.
+        self.assertGreater(event["rowid"], cursor)
+        self.assertEqual(
+            self.store.connection.execute(
+                "select count(*) from recall_events where event_key='late-server'"
+            ).fetchone()[0],
+            1,
+        )
 
 
 class RevokeParserTest(unittest.TestCase):

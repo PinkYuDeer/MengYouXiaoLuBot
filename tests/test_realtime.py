@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sqlite3
 import tempfile
@@ -47,6 +49,7 @@ from wechat_group_stats.realtime import (
 )
 from wechat_group_stats.rooms import RoomRow
 from wechat_group_stats import realtime
+from wechat_group_stats.points import load_score_invalidations
 
 
 ROOM = "123456789@chatroom"
@@ -1144,6 +1147,52 @@ class RealtimeOutputTests(unittest.IsolatedAsyncioTestCase):
             receipt,
         )
         self.assertEqual(send.await_args.kwargs["at_user_name"], "玩家#1234")
+
+    async def test_failed_void_receipt_does_not_block_the_saved_invalidation(self) -> None:
+        event = RealtimeEvent(
+            "manual_void", ROOM, "score-message", 1788883200, content="void-command",
+        )
+        state = _new_state()
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "wechat_group_stats.realtime._send_text_attempt",
+            new=mock.AsyncMock(side_effect=RuntimeError("MCP unavailable")),
+        ), contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            invalidations = root / "invalidations.csv"
+            persisted = await realtime.apply_manual_voids(
+                [event],
+                state,
+                root / "state.json",
+                database=root / "messages.db",
+                send_ack=True,
+                invalidations_path=invalidations,
+            )
+            saved = load_score_invalidations(invalidations)
+
+        self.assertTrue(persisted)
+        self.assertEqual(saved, {(ROOM, "score-message")})
+
+    async def test_unsaved_void_keeps_the_cursor_for_retry(self) -> None:
+        event = RealtimeEvent(
+            "manual_void", ROOM, "score-message", 1788883200, content="void-command",
+        )
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "wechat_group_stats.realtime.record_score_invalidation",
+            side_effect=OSError("disk full"),
+        ), mock.patch(
+            "wechat_group_stats.realtime._send_text_attempt", new=mock.AsyncMock(),
+        ) as send, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            persisted = await realtime.apply_manual_voids(
+                [event],
+                _new_state(),
+                root / "state.json",
+                database=root / "messages.db",
+                send_ack=True,
+            )
+
+        self.assertFalse(persisted)
+        send.assert_not_awaited()
 
     def test_message_config_uses_formal_delivery_after_cutover(self) -> None:
         config = load_realtime_messages(
