@@ -2,6 +2,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import logging
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +14,7 @@ from wechat_group_stats.linux_bot import (
     extract_native_quote_text,
     native_quote_message_factory_class,
     native_relay_message_factory_class,
+    native_rpa_controller_class,
     native_message_sender_class,
     native_ocr_processor_class,
     native_send_text_handler_class,
@@ -31,6 +34,7 @@ from wechat_group_stats.linux_bot import (
     single_mention_popup_from_diff,
     image_difference_ratio,
     _image_rgb_snapshot,
+    _snapshot_changed_columns,
     _snapshot_difference_ratio,
 )
 
@@ -525,7 +529,13 @@ class NativeRelayTests(unittest.TestCase):
         # complete glyph crop. An absent button must not cause a second click.
         self.assertEqual(regions[2], (355, 1198, 160, 64))
         self.assertEqual(regions[4:], [regions[2], regions[2]])
-        self.assertEqual(events.count(("click", [380, 1210, 490, 1250])), 2)
+        # Proven controls are clicked directly instead of through upstream's
+        # slow human-like pointer movement.
+        submit_click = ("xdotool", "mousemove", "--sync", "435", "1230", "click", "1")
+        suggestion_click = ("xdotool", "mousemove", "--sync", "450", "1740", "click", "1")
+        self.assertEqual(events.count(submit_click), 2)
+        self.assertEqual(events.count(suggestion_click), 2)
+        self.assertNotIn("click", [event[0] for event in events])
 
     def test_relay_submit_cache_is_verified_and_relocated_before_clicking(self):
         handler = native_send_text_handler_class(type("Base", (), {}))()
@@ -607,7 +617,10 @@ class NativeRelayTests(unittest.TestCase):
 
                 handler.image_processor = SimpleNamespace(take_screenshot=screenshot)
                 handler._find_text = find_text
-                with patch.dict('os.environ', {"WECHAT_RELAY_SUBMIT_PIXEL_CONFIRMED": gate}):
+                with patch.dict('os.environ', {"WECHAT_RELAY_SUBMIT_PIXEL_CONFIRMED": gate}), \
+                        tempfile.TemporaryDirectory() as directory, \
+                        patch("wechat_group_stats.linux_bot._ROOM_ROUTE_REFERENCE_DIR",
+                              Path(directory)):
                     self.assertEqual(handler._find_relay_submit_bbox(), bbox)
                     image[0] = current
                     self.assertEqual(handler._find_relay_submit_bbox(), bbox)
@@ -1002,7 +1015,9 @@ class NativeRoomSearchTests(unittest.TestCase):
                     path.write_bytes(magic + struct.pack(">II", 48, 15) + zlib.compress(pixels))
                     manager._room_route_references.clear()
                     self.assertIsNone(manager._load_room_route_reference("萌友2群", "title"))
-                    self.assertIsNone(manager._room_route_references[("萌友2群", "title")])
+                    self.assertIsNone(manager._room_route_references[
+                        manager._room_route_reference_key("萌友2群", "title")
+                    ])
 
     def test_failed_text_handler_invalidates_route_cache(self):
         for exception in (False, True):
@@ -1636,7 +1651,8 @@ class NativeRoomSearchTests(unittest.TestCase):
             )
 
         self.assertEqual(len(clicks), 2)
-        self.assertEqual(screenshots[0], [258, 30, 730, 28])
+        # Title OCR stays below RapidOCR's 800px fast-path limit.
+        self.assertEqual(screenshots[0], [258, 30, 600, 28])
         self.assertEqual(screenshots[1], [60, 75, 210, 704])
         self.assertEqual(manager.current_session_name, "萌友小酒馆0群-内幕群丨关注值班表")
 
@@ -2058,6 +2074,433 @@ class NativeSnapshotTests(unittest.TestCase):
             self.assertIsNot(original_connection, reader._connections[contact_path])
             reader._drop_connection(contact_path)
             writer.close()
+
+class _XFakeRun:
+    """Minimal xdotool/wmctrl double that tracks the active X11 window."""
+
+    def __init__(self, active="100", names=None, geometries=None, popouts=None):
+        self.calls = []
+        self.active = active
+        self.names = dict(names or {})
+        self.geometries = geometries if geometries is not None else {}
+        self.popouts = dict(popouts or {})
+        self.wmctrl_list = ""
+
+    def run(self, *args):
+        self.calls.append(args)
+        stdout = ""
+        if args[:2] == ("xdotool", "windowactivate"):
+            self.active = args[-1]
+        elif args == ("xdotool", "getactivewindow"):
+            stdout = self.active + "\n"
+        elif args[:2] == ("xdotool", "getwindowname"):
+            name = self.names.get(args[2], "")
+            if isinstance(name, list):
+                # A new WeChat window is renamed after it is first mapped.
+                name = name.pop(0) if len(name) > 1 else name[0]
+            stdout = name + "\n"
+        elif args[:2] == ("wmctrl", "-ir") and args[-1] == "add,fullscreen":
+            self.geometries[args[2]] = {"x": 0, "y": 0, "width": 1920, "height": 1916}
+        elif args == ("wmctrl", "-lG"):
+            stdout = self.wmctrl_list
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    def xdotool(self, *args):
+        self.calls.append(("xdotool", *args))
+        if len(args) >= 6 and args[0] == "mousemove" and args[4:6] == ("click", "1"):
+            opened = self.popouts.get((int(args[2]), int(args[3])))
+            if opened:
+                self.active = opened
+
+    def module(self):
+        return SimpleNamespace(_run=self.run, _xdotool=self.xdotool)
+
+
+def _room_window_upstream(shots=None, labels=None):
+    class Upstream:
+        logger = logging.getLogger("test.room-window")
+
+        def __init__(self):
+            self.window_id = "100"
+            self.action_delay = 0
+            self.switch_contact_delay = 0
+            self.rpa_config = {"window": {"fullscreen": True}}
+            self.size_config = SimpleNamespace(width=1920, height=1916)
+            self.SIDE_BAR_WIDTH = 73
+            self.SESSION_LIST_WIDTH = 228
+            self.TITLE_BAR_HEIGHT = 52
+            self.MSG_TOP_X = 301
+            self.MSG_TOP_Y = 52
+            self.MSG_WIDTH = 1619
+            self.MSG_HEIGHT = 1504
+            self.current_window = {"MSG_TOP_X": 301}
+            self.last_switch_session = None
+            self.last_switch_session_time = None
+            self.current_session_name = ""
+            self.calls = []
+            self.image_processor = SimpleNamespace(
+                take_screenshot=lambda **kwargs: (
+                    (shots.append(kwargs["region"]) if shots is not None else None)
+                    or _FakeImage(64, 18).with_rectangle(2, 2, 12, 14, (0, 0, 0))
+                ),
+            )
+            self.ocr_processor = SimpleNamespace(
+                process_image=lambda **kwargs: [{"label": label} for label in labels or []]
+            )
+
+        def _init_window_part_size(self):
+            return True
+
+        def _window_geometry(self, window_id):
+            return {"x": 0, "y": 0, "width": 1920, "height": 1916}
+
+        def _geometry_matches_target(self, geometry):
+            return geometry["width"] == 1920 and geometry["height"] == 1916
+
+        def ensure_action_ready(self, action=None):
+            self.calls.append(("slow-ready", getattr(action, "target", "")))
+            return True
+
+        def switch_session(self, target):
+            self.calls.append(("slow-switch", target))
+            return True
+
+    return Upstream
+
+
+class NativeRoomWindowTests(unittest.TestCase):
+    def _action(self, target, kind="SEND_TEXT_MESSAGE"):
+        return SimpleNamespace(target=target, action_type=SimpleNamespace(name=kind))
+
+    def _manager(self, **kwargs):
+        manager = native_window_manager_class(_room_window_upstream(**kwargs))()
+        self.assertTrue(manager._init_window_part_size())
+        return manager
+
+    def test_managed_room_routes_through_its_fullscreen_window(self):
+        manager = self._manager()
+        manager._room_windows = {"萌友0群": "200"}
+        regions = []
+
+        def wait(target, area, capture, **_kwargs):
+            regions.append((target, area, manager._room_route_title_region()))
+            return True, capture(), 0.0
+
+        manager._wait_for_room_route_reference = wait
+        x11 = _XFakeRun(names={"200": "萌友0群"})
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=x11.module()):
+            self.assertTrue(manager.ensure_action_ready(self._action("萌友0群")))
+            self.assertTrue(manager.switch_session("萌友0群"))
+            manager.mark_session_action_success("萌友0群")
+
+        self.assertEqual(regions, [("萌友0群", "title", [17, 38, 64, 18])])
+        self.assertEqual((manager.MSG_TOP_X, manager.MSG_WIDTH, manager.SIDE_BAR_WIDTH),
+                         (1, 1919, 0))
+        self.assertIn(("xdotool", "windowactivate", "--sync", "200"), x11.calls)
+        self.assertEqual(manager.calls, [])
+        # A room-window send says nothing about the main window's selection.
+        self.assertEqual(manager._recent_verified_target, "")
+
+        # A different chat restores the measured main layout and skips the
+        # upstream window search because the main window is already aligned.
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=x11.module()):
+            self.assertTrue(manager.ensure_action_ready(self._action("测试联系人")))
+        self.assertEqual((manager.MSG_TOP_X, manager.MSG_WIDTH, manager.SIDE_BAR_WIDTH),
+                         (301, 1619, 73))
+        self.assertEqual(x11.active, "100")
+        self.assertEqual(manager.calls, [])
+
+    def test_room_window_needs_matching_title_and_supported_action(self):
+        manager = self._manager(labels=["萌友4群(12)"])
+        manager._room_windows = {"萌友0群": "200"}
+        manager._wait_for_room_route_reference = lambda *_args, **_kwargs: (False, None, 0.3)
+        x11 = _XFakeRun(names={"200": "萌友0群"})
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=x11.module()):
+            self.assertTrue(manager.ensure_action_ready(self._action("萌友0群")))
+            self.assertIsNone(manager._room_window_route)
+            self.assertEqual(manager.MSG_TOP_X, 301)
+            self.assertEqual(x11.active, "100")
+
+            # Other actions keep the main-window route even for managed rooms.
+            x11.calls.clear()
+            self.assertTrue(manager.ensure_action_ready(self._action("萌友0群", "PAT")))
+        self.assertNotIn(("xdotool", "getwindowname", "200"), x11.calls)
+
+    def test_missing_or_renamed_room_window_is_dropped_and_refreshed_later(self):
+        manager = self._manager()
+        manager._room_windows = {"萌友0群": "200"}
+        x11 = _XFakeRun(names={"200": "萌友3群"})
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=x11.module()):
+            self.assertTrue(manager.ensure_action_ready(self._action("萌友0群")))
+        self.assertEqual(manager._room_windows, {})
+        self.assertTrue(manager._room_window_missing)
+        started = []
+        with patch("wechat_group_stats.linux_bot.threading.Thread") as thread:
+            thread.return_value.start = lambda: started.append(True)
+            manager._room_window_bootstrap_at = time.monotonic()
+            manager.schedule_room_window_refresh()
+            self.assertEqual(started, [])
+            manager._room_window_bootstrap_at = 0.0
+            manager.schedule_room_window_refresh()
+        self.assertEqual(started, [True])
+
+    def test_bootstrap_opens_only_pinned_managed_rooms(self):
+        class Window:
+            def __init__(self, title, window_id):
+                self.title = title
+                self.id = window_id
+
+        rows = [("萌友0群 你好", 40), ("萌友3群", 100), ("萌友5群", 160), ("萌友9群", 220)]
+        pinned = {"萌友0群", "萌友3群", "萌友5群"}
+
+        def process_image(image):
+            left, top, width, _height = image
+            if width == 220:
+                return [{"label": label, "pixel_bbox": [10, y, 100, y + 20]}
+                        for label, y in rows]
+            row = next(label for label, y in rows if top == 52 + y + 10 - 12)
+            menu = [{"label": "独立窗口显示", "pixel_bbox": [40, 160, 140, 180]}]
+            if row.split()[0] in pinned:
+                menu.insert(0, {"label": "取消置顶", "pixel_bbox": [40, 5, 120, 25]})
+            return menu
+
+        manager = self._manager()
+        sidebar_scans = []
+        manager.image_processor = SimpleNamespace(take_screenshot=lambda **kwargs: kwargs["region"])
+        manager.ocr_processor = SimpleNamespace(process_image=lambda **kwargs: (
+            sidebar_scans.append(True) if kwargs["image"][2] == 220 else None
+        ) or process_image(kwargs["image"]))
+        manager._all_managed_windows = lambda: [Window("微信", "100"), Window("萌友3群", "300")]
+        geometries = {
+            "100": {"x": 0, "y": 0, "width": 1920, "height": 1916},
+            "300": {"x": 0, "y": 0, "width": 1920, "height": 1916},
+            "400": {"x": 300, "y": 200, "width": 900, "height": 700},
+            "500": {"x": 300, "y": 200, "width": 900, "height": 700},
+        }
+        manager._window_geometry = lambda window_id: geometries.get(window_id)
+        menu_click = lambda y: (180 - 30 + 90, 52 + y + 10 - 12 + 170)
+        x11 = _XFakeRun(
+            names={"100": "微信", "300": "萌友3群", "400": ["微信", "微信", "萌友0群"],
+                   "500": "文件传输助手"},
+            geometries=geometries,
+            popouts={menu_click(40): "400", menu_click(160): "500"},
+        )
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=x11.module()), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertEqual(manager._bootstrap_room_windows(), 2)
+
+        self.assertEqual(manager._room_windows, {"萌友3群": "300", "萌友0群": "400"})
+        # Rows stay listed after their window opens, so one OCR pass suffices.
+        self.assertEqual(len(sidebar_scans), 1)
+        self.assertIn(("wmctrl", "-ir", "400", "-b", "add,fullscreen"), x11.calls)
+        # A pinned chat outside the managed rooms is returned to the main window.
+        self.assertIn(("wmctrl", "-ic", "500"), x11.calls)
+        # The unpinned room's menu is dismissed without clicking any item.
+        self.assertIn(("xdotool", "key", "Escape"), x11.calls)
+        self.assertNotIn(menu_click(220), [
+            (int(call[3]), int(call[4])) for call in x11.calls
+            if call[:3] == ("xdotool", "mousemove", "--sync") and call[-2:] == ("click", "1")
+        ])
+        self.assertEqual(x11.active, "100")
+        self.assertEqual(manager.MSG_TOP_X, 301)
+
+    def test_close_all_windows_uses_one_listing_and_keeps_room_windows(self):
+        manager = self._manager()
+        x11 = _XFakeRun()
+        x11.wmctrl_list = "\n".join([
+            "0x00000064  0 0 0 1920 1916 host 微信",
+            "0x000000c8  0 0 0 1920 1916 host 萌友0群",
+            "0x0000012c  0 300 200 922 892 host 微信",
+            "0x00000190  0 300 200 600 500 host 群公告",
+            "0x000001f4  0 0 0 100 80 host 微信",
+        ])
+        with patch("wechat_group_stats.linux_bot._native_xfce_module", return_value=x11.module()), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(manager.close_all_windows())
+        closed = [call[2] for call in x11.calls if call[:2] == ("xdotool", "windowclose")]
+        self.assertEqual(closed, ["300", "400"])
+
+    def test_controller_serialises_actions_with_room_window_bootstrap(self):
+        observed = []
+        scheduled = []
+        manager = self._manager()
+        manager.schedule_room_window_refresh = lambda: scheduled.append(True)
+
+        class Base:
+            def __init__(self):
+                self.window_manager = manager
+
+            def execute_action(self, action):
+                result = []
+                probe = threading.Thread(
+                    target=lambda: result.append(manager._rpa_ui_lock.acquire(blocking=False))
+                )
+                probe.start()
+                probe.join()
+                observed.append(result[0])
+                return True
+
+        controller = native_rpa_controller_class(Base)()
+        self.assertTrue(controller.execute_action(SimpleNamespace()))
+        self.assertEqual(observed, [False])
+        self.assertEqual(scheduled, [True])
+
+
+class NativeFastSendTests(unittest.TestCase):
+    def _sender(self, state):
+        class Upstream:
+            logger = logging.getLogger("test.fast-send")
+
+            def __init__(self):
+                self.window_manager = SimpleNamespace(
+                    MSG_TOP_X=1,
+                    activate_input_box=lambda: state["events"].append("focus") or True,
+                    get_icon_position=lambda _name: [1804, 1866, 1902, 1902],
+                    image_processor=SimpleNamespace(take_screenshot=capture),
+                )
+
+            def send_message(self, message, clear_input_box=True, activate_input_box=True):
+                state["events"].append(("upstream", message))
+                return True
+
+        def capture(region):
+            if region[2:] == [1, 1]:
+                state["button_reads"] += 1
+                green = state["text"] and not state["sent"]
+                return _FakeImage(1, 1, [(0, 195, 117) if green else (237, 237, 237)])
+            state["composer_reads"] += 1
+            if state["pasted"] is not None and state["composer_reads"] >= state["pasted"]:
+                state["text"] = state["paste_visible"]
+            image = _FakeImage(region[2], region[3])
+            return image.with_rectangle(4, 4, 30, 20, (0, 0, 0)) if state["text"] else image
+
+        return native_message_sender_class(Upstream)()
+
+    def _state(self, paste_visible=True):
+        return {"events": [], "text": False, "sent": False, "pasted": None,
+                "paste_visible": paste_visible, "composer_reads": 0, "button_reads": 0}
+
+    def _run(self, state, sender):
+        def hotkey(*keys):
+            state["events"].append(("hotkey", *keys))
+            if keys == ("ctrl", "v"):
+                # The paste becomes visible two composer frames later.
+                state["pasted"] = state["composer_reads"] + 2
+
+        def xdotool(*args):
+            state["events"].append(("xdotool", *args))
+            if args[-2:] == ("click", "1"):
+                state["sent"] = True
+
+        mouse = SimpleNamespace(hotkey=hotkey, press=lambda key: state["events"].append(("press", key)))
+        with patch("wechat_group_stats.linux_bot._native_relay_modules",
+                   return_value=(mouse, lambda value: state["events"].append(("clipboard", value)) or True)), \
+                patch("wechat_group_stats.linux_bot._native_xfce_module",
+                      return_value=SimpleNamespace(_xdotool=xdotool)), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            return sender.send_message("你好")
+
+    def test_clicks_send_only_after_paste_is_visible_and_stable(self):
+        state = self._state()
+        self.assertTrue(self._run(state, self._sender(state)))
+        events = state["events"]
+        click = ("xdotool", "mousemove", "--sync", "1853", "1884", "click", "1")
+        self.assertEqual(events.count(click), 1)
+        self.assertLess(events.index(("hotkey", "ctrl", "v")), events.index(click))
+        self.assertGreaterEqual(state["composer_reads"], state["pasted"] + 1)
+        self.assertNotIn(("upstream", "你好"), events)
+
+    def test_invisible_paste_is_never_sent(self):
+        state = self._state(paste_visible=False)
+        with patch("wechat_group_stats.linux_bot.time.perf_counter",
+                   side_effect=[float(value) for value in range(1000)]):
+            self.assertFalse(self._run(state, self._sender(state)))
+        self.assertFalse(any(event[-2:] == ("click", "1") for event in state["events"]
+                             if isinstance(event, tuple)))
+
+    def test_caret_blink_is_not_a_pasted_message(self):
+        blank = _image_rgb_snapshot(_FakeImage(40, 20))
+        caret = _image_rgb_snapshot(_FakeImage(40, 20).with_rectangle(10, 2, 11, 17, (0, 0, 0)))
+        text = _image_rgb_snapshot(_FakeImage(40, 20).with_rectangle(4, 4, 30, 16, (0, 0, 0)))
+        self.assertEqual(_snapshot_changed_columns(blank, caret), 2)
+        self.assertEqual(_snapshot_changed_columns(blank, text), 27)
+
+    def test_mention_waits_for_two_moved_unique_candidate_frames(self):
+        sender = native_message_sender_class(type("Upstream", (), {
+            "logger": logging.getLogger("test.mention-wait"),
+        }))()
+        sender._capture_mention_caret_probe = lambda: ("frame",)
+        frames = iter([
+            (False, (100, 10), None, None),  # caret after the bare @
+            (True, (100, 5), None, None),    # paste not rendered yet
+            (True, (150, 5), None, None),
+            (True, (150, 5), None, None),
+        ])
+        with patch("wechat_group_stats.linux_bot.mention_unique_candidate_from_caret",
+                   side_effect=lambda *_args: next(frames)), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertTrue(sender._wait_for_unique_mention_candidate(("base",), ("at",)))
+
+        single = iter([(False, (100, 10), None, None), (True, (150, 5), None, None)])
+        with patch("wechat_group_stats.linux_bot.mention_unique_candidate_from_caret",
+                   side_effect=lambda *_args: next(single, (False, None, None, None))), \
+                patch("wechat_group_stats.linux_bot.time.sleep"):
+            self.assertFalse(sender._wait_for_unique_mention_candidate(
+                ("base",), ("at",), timeout=0.05
+            ))
+
+
+class NativeRelayReferenceTests(unittest.TestCase):
+    def _handler(self, image):
+        handler = native_send_text_handler_class(type("Base", (), {}))()
+        handler.window_manager = SimpleNamespace(
+            size_config=SimpleNamespace(width=1920, height=1916),
+            MSG_TOP_X=1, MSG_TOP_Y=52, MSG_WIDTH=1919, MSG_HEIGHT=1504,
+        )
+        handler.logger = logging.getLogger("test.relay-reference")
+        handler.image_processor = SimpleNamespace(take_screenshot=lambda **_kwargs: image[0])
+        return handler
+
+    def test_relay_suggestion_reference_survives_restart_and_rejects_changes(self):
+        glyphs = _FakeImage(108, 30).with_rectangle(10, 8, 40, 20, (0, 0, 0))
+        image = [glyphs]
+        bbox = [67, 1844, 167, 1866]
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("wechat_group_stats.linux_bot._ROOM_ROUTE_REFERENCE_DIR", Path(directory)):
+            self._handler(image)._remember_relay_suggestion(bbox)
+            restarted = self._handler(image)
+            self.assertEqual(restarted._wait_for_relay_suggestion(timeout=0.01), bbox)
+            image[0] = _FakeImage(108, 30).with_rectangle(60, 8, 100, 20, (0, 0, 0))
+            self.assertIsNone(self._handler(image)._wait_for_relay_suggestion(timeout=0.01))
+            # The main window has a different composer, so it calibrates anew.
+            main = self._handler([glyphs])
+            main.window_manager.MSG_TOP_X = 301
+            self.assertIsNone(main._wait_for_relay_suggestion(timeout=0.01))
+
+    def test_submit_reference_is_shared_by_main_and_room_windows(self):
+        green = _FakeImage(28, 15, [(7, 193, 96)] * (28 * 15)).with_rectangle(
+            13, 1, 18, 13, (255, 255, 255)
+        )
+        bbox = [861, 1270, 923, 1291]
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("wechat_group_stats.linux_bot._ROOM_ROUTE_REFERENCE_DIR", Path(directory)), \
+                patch.dict("os.environ", {"WECHAT_RELAY_SUBMIT_PIXEL_CONFIRMED": "1"}):
+            room = self._handler([green])
+            room._find_text = lambda *_args, **_kwargs: [{"pixel_bbox": list(bbox)}]
+            self.assertEqual(room._find_relay_submit_bbox(), bbox)
+            main = self._handler([green])
+            main.window_manager.MSG_TOP_X = 301
+            main._find_text = lambda *_args, **_kwargs: self.fail("restored proof must skip OCR")
+            self.assertEqual(main._find_relay_submit_bbox(), bbox)
+
+    def test_room_window_relay_fields_are_centred_on_the_editor(self):
+        handler = self._handler([None])
+        self.assertEqual(handler._relay_field_x(), 803)
+        handler.window_manager.size_config.width = 1008
+        handler.window_manager.MSG_TOP_X = 301
+        handler.window_manager.MSG_WIDTH = 707
+        self.assertEqual(handler._relay_field_x(), 520)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,8 +1,10 @@
 """Native compatibility adapters; the upstream library remains untouched."""
 from __future__ import annotations
 
+import base64
 import os
 import hashlib
+import json
 import logging
 import re
 import struct
@@ -63,6 +65,29 @@ _MENTION_PROBE_TOP_FROM_SEND = 150
 _MENTION_PROBE_BOTTOM_FROM_SEND = 70
 _MENTION_INPUT_SCAN_TOP_FROM_SEND = 105
 _MENTION_UNIQUE_PIXEL_MIN_DARKENING = 20
+# Only the typed mention near the left of the composer can move the caret.
+# Bounding the before/after scan keeps the pixel proof cheap on wide windows.
+_MENTION_CARET_SCAN_MAX_WIDTH = 900
+# RapidOCR keeps its fast small-crop path only up to 800px on the long edge.
+_TITLE_OCR_MAX_WIDTH = 600
+_COMPOSER_OCR_MAX_WIDTH = 760
+# Every pinned managed room is opened once as an independent WeChat window
+# and made fullscreen. The X11 title is exactly the unique UI remark, so a
+# send activates that window directly instead of searching the main window.
+_ROOM_WINDOW_NAME_RE = re.compile(r"萌友\d+群")
+_ROOM_WINDOW_ACTIONS = frozenset({"SEND_TEXT_MESSAGE", "SEND_FILE"})
+_ROOM_WINDOW_RETRY_SECONDS = 1800.0
+_ROOM_WINDOW_MESSAGE_LEFT = 1
+_ROOM_WINDOW_UNPIN_LABEL = "取消置顶"
+_ROOM_WINDOW_POPOUT_LABEL = "独立窗口"
+_SIDEBAR_ROW_HEIGHT = 65
+_SIDEBAR_OCR_ROWS = 12
+_SIDEBAR_CONTEXT_CLICK_X = 107
+_SIDEBAR_CONTEXT_MENU_HEIGHT = 330
+# The composer send button is grey while empty and green once it has text.
+# Sample a point inside the button but left of its glyphs.
+_SEND_BUTTON_PROBE_FROM_RIGHT = 44
+_SEND_BUTTON_PROBE_FROM_BOTTOM = 26
 
 
 class _UnknownMessageNoiseFilter(logging.Filter):
@@ -451,29 +476,198 @@ def native_message_sender_class(base: type) -> type:
             if not mention_name or not self._focus_mention_composer():
                 return False
             pyautogui, set_clipboard_text = _native_relay_modules()
-            # The upstream pre-clear can have run before focus reached the
-            # composer.  This message path never preserves caller text, so
-            # clear once more at the now-proven focus point.
+            # This message path never preserves caller text, so clear at the
+            # now-proven focus point instead of in a separate upstream pass.
             pyautogui.hotkey("ctrl", "a")
             pyautogui.press("backspace")
             baseline = self._capture_mention_caret_probe()
             pyautogui.press("at")
-            time.sleep(0.3)
+            time.sleep(0.2)
+            after_at = self._capture_mention_caret_probe()
             if not set_clipboard_text(mention_name):
                 self.logger.error("设置剪贴板文本时出错")
                 return False
             pyautogui.hotkey("ctrl", "v")
-            time.sleep(0.5)
-            if not self._select_mention_candidate_with_enter(
-                mention_name,
-                baseline=baseline,
-            ):
+            if self._wait_for_unique_mention_candidate(baseline, after_at):
+                self.logger.info(
+                    "Selecting pixel-proven single @ candidate %r with Enter",
+                    mention_name,
+                )
+                pyautogui.press("enter")
+                time.sleep(0.3)
+                return True
+            if not self._select_mention_candidate_with_enter(mention_name):
                 self.logger.warning(
                     "未能确认原生 @ 候选，降级为可见昵称前缀: %s", mention_name
                 )
                 return self._set_plain_mention_prefix(mention_name)
-            time.sleep(0.3)
             return True
+
+        def _wait_for_unique_mention_candidate(
+            self,
+            baseline: tuple[Any, list[int], int] | None,
+            after_at: tuple[Any, list[int], int] | None,
+            *,
+            timeout: float = 1.2,
+        ) -> bool:
+            """Poll the caret-relative proof instead of sleeping a fixed 0.5s.
+
+            Accept only after the pasted name moved the caret beyond the bare
+            ``@`` and the same selected-row proof is seen in two consecutive
+            frames, so a popup that is still filtering cannot be selected.
+            """
+            if baseline is None:
+                return False
+            started = time.perf_counter()
+            at_point = mention_unique_candidate_from_caret(baseline, after_at)[1]
+            previous = None
+            accepted = False
+            result: tuple[Any, ...] = (False, None, None, None)
+            while True:
+                result = mention_unique_candidate_from_caret(
+                    baseline, self._capture_mention_caret_probe()
+                )
+                matched, point = result[0], result[1]
+                moved = point is not None and (at_point is None or point[0] > at_point[0])
+                if matched and moved:
+                    if previous == point:
+                        accepted = True
+                        break
+                    previous = point
+                else:
+                    previous = None
+                if time.perf_counter() - started >= timeout:
+                    break
+                time.sleep(0.04)
+            self.logger.info(
+                "@ candidate caret-relative pixel proof completed in %.3fs matched=%s "
+                "point=%s before=%s after=%s",
+                time.perf_counter() - started,
+                accepted,
+                result[1],
+                result[2],
+                result[3],
+            )
+            return accepted
+
+        def _send_button_is_enabled(self) -> bool | None:
+            send_button = self.window_manager.get_icon_position("send_button")
+            image_processor = getattr(self.window_manager, "image_processor", None)
+            if image_processor is None or not send_button or len(send_button) < 4:
+                return None
+            x = int(send_button[2]) - _SEND_BUTTON_PROBE_FROM_RIGHT
+            y = int(send_button[3]) - _SEND_BUTTON_PROBE_FROM_BOTTOM
+            if x <= int(send_button[0]) or y <= int(send_button[1]):
+                return None
+            try:
+                image = image_processor.take_screenshot(region=[x, y, 1, 1])
+                if image is None:
+                    return None
+                red, green, blue = tuple(image.convert("RGB").load()[0, 0])[:3]
+            except Exception as exc:
+                self.logger.debug("截取发送按钮像素失败: %s", exc)
+                return None
+            return green >= 150 and green - red >= 80 and green - blue >= 30
+
+        def _composer_snapshot(self) -> tuple[int, int, bytes] | None:
+            send_button = self.window_manager.get_icon_position("send_button")
+            image_processor = getattr(self.window_manager, "image_processor", None)
+            left = int(getattr(self.window_manager, "MSG_TOP_X", 0) or 0)
+            if image_processor is None or not send_button or len(send_button) < 4 or left <= 0:
+                return None
+            send_y = (int(send_button[1]) + int(send_button[3])) // 2
+            width = min(900, int(send_button[0]) - left - 16)
+            if width < 120:
+                return None
+            try:
+                return _image_rgb_snapshot(image_processor.take_screenshot(
+                    region=[left + 8, send_y - 105, width, 75]
+                ))
+            except Exception as exc:
+                self.logger.debug("截取输入框文字区域失败: %s", exc)
+                return None
+
+        def _stable_composer_snapshot(self, timeout: float = 0.5) -> tuple[int, int, bytes] | None:
+            started = time.perf_counter()
+            previous = self._composer_snapshot()
+            while previous is not None and time.perf_counter() - started < timeout:
+                time.sleep(0.04)
+                current = self._composer_snapshot()
+                if current == previous:
+                    return current
+                previous = current
+            return previous
+
+        def send_message(
+            self,
+            message: str,
+            clear_input_box: bool = True,
+            activate_input_box: bool = True,
+        ) -> bool:
+            """Paste, then click as soon as the composer proves the text arrived.
+
+            Upstream sleeps 1.2 seconds around every paste and click. Poll the
+            composer text and the send button instead. The click happens only
+            after the pasted text is visible and stable, so a lagging paste
+            can never send an empty or mention-only message.
+            """
+            try:
+                if activate_input_box and not self.window_manager.activate_input_box():
+                    return False
+                pyautogui, set_clipboard_text = _native_relay_modules()
+                if clear_input_box:
+                    pyautogui.hotkey("ctrl", "a")
+                    pyautogui.press("backspace")
+                before = self._stable_composer_snapshot()
+                if before is None or self._send_button_is_enabled() is None:
+                    return super().send_message(
+                        message, clear_input_box=False, activate_input_box=False
+                    )
+                if not set_clipboard_text(message):
+                    return False
+                started = time.perf_counter()
+                pyautogui.hotkey("ctrl", "v")
+                previous = None
+                ready = False
+                while time.perf_counter() - started < 1.5:
+                    current = self._composer_snapshot()
+                    if (
+                        current is not None
+                        and _snapshot_changed_columns(before, current) >= 5
+                        and self._send_button_is_enabled()
+                    ):
+                        if current == previous:
+                            ready = True
+                            break
+                        previous = current
+                    else:
+                        previous = None
+                    time.sleep(0.04)
+                if not ready:
+                    self.logger.error("粘贴后的消息未出现在输入框，未点击发送")
+                    return False
+                send_button = self.window_manager.get_icon_position("send_button")
+                x = (int(send_button[0]) + int(send_button[2])) // 2
+                y = (int(send_button[1]) + int(send_button[3])) // 2
+                pasted = time.perf_counter() - started
+                _native_xfce_module()._xdotool(
+                    "mousemove", "--sync", str(x), str(y), "click", "1"
+                )
+                clicked = time.perf_counter()
+                while time.perf_counter() - clicked < 1.5:
+                    if self._send_button_is_enabled() is False:
+                        self.logger.info(
+                            "Send button confirmed in %.3fs after paste %.3fs",
+                            time.perf_counter() - clicked,
+                            pasted,
+                        )
+                        return True
+                    time.sleep(0.04)
+                self.logger.warning("Send button stayed enabled after click")
+                return True
+            except Exception as exc:
+                self.logger.error(f"发送消息时出错: {exc}")
+                return False
 
         def _select_mention_candidate_with_enter(
             self,
@@ -608,7 +802,7 @@ def mention_unique_candidate_from_caret(
         # Exclude the far-right send-button column. The input name starts at
         # the left and any changed cluster here is the typed mention/caret.
         for y in range(scan_top, scan_bottom):
-            for x in range(8, max(8, width - 100)):
+            for x in range(8, max(8, min(width - 100, _MENTION_CARET_SCAN_MAX_WIDTH))):
                 old = before_pixels[x, y]
                 new = after_pixels[x, y]
                 if max(
@@ -750,6 +944,32 @@ def _image_rgb_snapshot(image: Any) -> tuple[int, int, bytes] | None:
         return None
 
 
+def _snapshot_changed_columns(
+    before: tuple[int, int, bytes] | None,
+    after: tuple[int, int, bytes] | None,
+    *,
+    threshold: int = 40,
+) -> int:
+    """Count columns with a material change between two equal-size crops.
+
+    A blinking text caret changes at most two columns; pasted text changes
+    many. This keeps the caret from passing as a completed paste.
+    """
+    if before is None or after is None or before[:2] != after[:2]:
+        return 0
+    width, height = before[:2]
+    first, second = before[2], after[2]
+    columns = set()
+    for index in range(0, width * height * 3, 3):
+        column = (index // 3) % width
+        if column in columns:
+            continue
+        if max(abs(first[index + channel] - second[index + channel])
+               for channel in range(3)) >= threshold:
+            columns.add(column)
+    return len(columns)
+
+
 def _room_route_has_glyphs(snapshot: tuple[int, int, bytes] | None) -> bool:
     """Blank crops must never become reusable room identity proofs."""
     if snapshot is None:
@@ -864,23 +1084,47 @@ def _snapshot_difference_ratio(
         return -1.0
     if threshold > 0 and reference[2] == current[2]:
         return 0.0
-    first = reference[2]
-    second = current[2]
     width, height = reference[:2]
+    try:
+        import numpy
+    except ImportError:  # pragma: no cover - production bot ships numpy
+        numpy = None
+    if numpy is not None:
+        first_array = numpy.frombuffer(reference[2], dtype=numpy.uint8).reshape(
+            height, width, 3
+        ).astype(numpy.int16)
+        second_array = numpy.frombuffer(current[2], dtype=numpy.uint8).reshape(
+            height, width, 3
+        ).astype(numpy.int16)
     best = 1.0
     # Window-manager boundary detection and font rasterisation can move the
     # same label by one or two pixels after a bot restart. Compare every small
     # translation, but keep the threshold strict enough that a changed room
-    # digit cannot pass either of the two independent proofs.
-    for shift_y in range(-3, 4):
-        for shift_x in range(-3, 4):
-            left = max(0, -shift_x)
-            right = min(width, width - shift_x)
-            top = max(0, -shift_y)
-            bottom = min(height, height - shift_y)
-            total = max(0, right - left) * max(0, bottom - top)
-            if total <= 0:
-                continue
+    # digit cannot pass either of the two independent proofs. The unshifted
+    # comparison runs first so an identical frame returns immediately.
+    shifts = [(0, 0)] + [
+        (shift_x, shift_y)
+        for shift_y in range(-3, 4)
+        for shift_x in range(-3, 4)
+        if shift_x or shift_y
+    ]
+    for shift_x, shift_y in shifts:
+        left = max(0, -shift_x)
+        right = min(width, width - shift_x)
+        top = max(0, -shift_y)
+        bottom = min(height, height - shift_y)
+        total = max(0, right - left) * max(0, bottom - top)
+        if total <= 0:
+            continue
+        if numpy is not None:
+            delta = numpy.abs(
+                second_array[top + shift_y:bottom + shift_y, left + shift_x:right + shift_x]
+                - first_array[top:bottom, left:right]
+            ).max(axis=2)
+            changed = int(numpy.count_nonzero(delta >= threshold))
+        else:
+            first = reference[2]
+            second = current[2]
             changed = 0
             for y in range(top, bottom):
                 first_row = (y * width + left) * 3
@@ -896,7 +1140,9 @@ def _snapshot_difference_ratio(
                         for channel in range(3)
                     ) >= threshold:
                         changed += 1
-            best = min(best, changed / total)
+        best = min(best, changed / total)
+        if best == 0.0:
+            break
     return best
 
 
@@ -966,7 +1212,14 @@ def native_send_text_handler_class(base: type) -> type:
             top = int(getattr(self.window_manager, "MSG_TOP_Y", 0) or 0) + int(
                 getattr(self.window_manager, "MSG_HEIGHT", 0) or 0
             )
-            return left, top, max(1, width - left), max(1, height - top)
+            # The relay suggestion opens beside the caret at the composer's
+            # left edge. Stay under RapidOCR's fast small-crop limit.
+            return (
+                left,
+                top,
+                max(1, min(width - left, _COMPOSER_OCR_MAX_WIDTH)),
+                max(1, height - top),
+            )
 
         def _find_text(self, text: str, region: tuple[int, int, int, int], *, fuzzy: int) -> list:
             return self.ui_helper.find_text_elements(
@@ -976,8 +1229,12 @@ def native_send_text_handler_class(base: type) -> type:
                 save_path="/config/runtime_images/native_relay_ocr.png",
             )
 
-        def _relay_layout_key(self) -> tuple[int, ...]:
+        def _relay_layout_key(self, name: str = "") -> tuple[int, ...]:
             width, height = self._window_size()
+            if name == "submit":
+                # The relay editor is centred on the WeChat window, so the
+                # main window and a fullscreen room window share its layout.
+                return (width, height)
             return (
                 width,
                 height,
@@ -989,9 +1246,10 @@ def native_send_text_handler_class(base: type) -> type:
 
         def _cached_relay_bbox(self, name: str) -> list[int] | None:
             cache = getattr(self, "_relay_bbox_cache", None)
-            if not isinstance(cache, dict) or cache.get("layout") != self._relay_layout_key():
+            entry = cache.get(name) if isinstance(cache, dict) else None
+            if not entry or entry[0] != self._relay_layout_key(name):
                 return None
-            value = cache.get(name)
+            value = entry[1]
             if not isinstance(value, (list, tuple)) or len(value) != 4:
                 return None
             return [int(item) for item in value]
@@ -999,12 +1257,98 @@ def native_send_text_handler_class(base: type) -> type:
         def _remember_relay_bbox(self, name: str, bbox: Any) -> None:
             if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
                 return
-            layout = self._relay_layout_key()
             cache = getattr(self, "_relay_bbox_cache", None)
-            if not isinstance(cache, dict) or cache.get("layout") != layout:
-                cache = {"layout": layout}
+            if not isinstance(cache, dict):
+                cache = {}
                 self._relay_bbox_cache = cache
-            cache[name] = [int(item) for item in bbox]
+            cache[name] = (self._relay_layout_key(name), [int(item) for item in bbox])
+
+        def _relay_reference_path(self, name: str) -> Path:
+            digest = hashlib.sha256(
+                f"relay-v1\0{name}\0{self._relay_layout_key(name)}".encode("utf-8")
+            ).hexdigest()[:24]
+            return _ROOM_ROUTE_REFERENCE_DIR / f"{digest}.relay-{name}.json"
+
+        def _load_relay_reference(
+            self, name: str,
+        ) -> tuple[list[int], tuple[int, int, int, int], tuple[int, int, bytes]] | None:
+            """Load an OCR-proven relay control and its pixel proof from disk."""
+            references = getattr(self, "_relay_references", None)
+            if not isinstance(references, dict):
+                references = {}
+                self._relay_references = references
+            key = (name, self._relay_layout_key(name))
+            if key in references:
+                return references[key]
+            value = None
+            try:
+                data = json.loads(self._relay_reference_path(name).read_text(encoding="utf-8"))
+                bbox = [int(item) for item in data["bbox"]]
+                region = tuple(int(item) for item in data["region"])
+                width, height = int(data["width"]), int(data["height"])
+                pixels = zlib.decompress(base64.b64decode(data["pixels"]))
+                if (
+                    len(bbox) != 4
+                    or len(region) != 4
+                    or (width, height) != region[2:]
+                    or len(pixels) != width * height * 3
+                ):
+                    raise ValueError("invalid relay reference payload")
+                snapshot = (width, height, pixels)
+                if not _room_route_has_glyphs(snapshot):
+                    raise ValueError("relay reference contains no glyphs")
+                value = (bbox, region, snapshot)
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                self.logger.warning("Ignoring invalid relay %s reference: %s", name, exc)
+            references[key] = value
+            return value
+
+        def _save_relay_reference(
+            self,
+            name: str,
+            bbox: list[int],
+            region: tuple[int, int, int, int],
+            snapshot: tuple[int, int, bytes],
+        ) -> None:
+            references = getattr(self, "_relay_references", None)
+            if not isinstance(references, dict):
+                references = {}
+                self._relay_references = references
+            value = ([int(item) for item in bbox], tuple(int(item) for item in region), snapshot)
+            references[(name, self._relay_layout_key(name))] = value
+            try:
+                path = self._relay_reference_path(name)
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                temporary = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+                temporary.write_text(json.dumps({
+                    "bbox": value[0],
+                    "region": list(value[1]),
+                    "width": snapshot[0],
+                    "height": snapshot[1],
+                    "pixels": base64.b64encode(zlib.compress(snapshot[2], 6)).decode("ascii"),
+                }), encoding="utf-8")
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, path)
+            except Exception as exc:
+                self.logger.warning("Unable to persist relay %s reference: %s", name, exc)
+
+        def _forget_relay_reference(self, name: str) -> None:
+            references = getattr(self, "_relay_references", None)
+            if isinstance(references, dict):
+                references[(name, self._relay_layout_key(name))] = None
+            try:
+                self._relay_reference_path(name).unlink(missing_ok=True)
+            except OSError as exc:
+                self.logger.warning("Unable to remove relay %s reference: %s", name, exc)
+
+        def _click_bbox(self, bbox: list[int]) -> None:
+            """Click a proven control directly; upstream adds a slow human-like move."""
+            x = (int(bbox[0]) + int(bbox[2])) // 2
+            y = (int(bbox[1]) + int(bbox[3])) // 2
+            _native_xfce_module()._xdotool("mousemove", "--sync", str(x), str(y), "click", "1")
+            time.sleep(0.05)
 
         def _relay_submit_region(self, bbox: list[int]) -> tuple[int, int, int, int]:
             """Keep submit checks around the live button, rather than the whole modal."""
@@ -1039,9 +1383,10 @@ def native_send_text_handler_class(base: type) -> type:
                 self.logger.warning("Native relay submit pixel capture failed: %s", exc)
                 return None
 
-        def _relay_submit_has_enabled_glyphs(self, snapshot: Any) -> bool:
+        @staticmethod
+        def _relay_submit_pixel_counts(snapshot: Any) -> tuple[int, int]:
             if snapshot is None or snapshot[:2] != (28, 15):
-                return False
+                return 0, 0
             pixels = snapshot[2]
             green = light = 0
             for index in range(0, len(pixels), 3):
@@ -1052,6 +1397,10 @@ def native_send_text_handler_class(base: type) -> type:
                     min(red, green_value, blue) >= 190
                     and max(red, green_value, blue) - min(red, green_value, blue) <= 40
                 )
+            return green, light
+
+        def _relay_submit_has_enabled_glyphs(self, snapshot: Any) -> bool:
+            green, light = self._relay_submit_pixel_counts(snapshot)
             # Reject an empty green rectangle as well as a grey/disabled crop.
             return green >= 105 and light >= 8
 
@@ -1063,14 +1412,29 @@ def native_send_text_handler_class(base: type) -> type:
             snapshot = _image_rgb_snapshot(self._capture_relay_submit_pixels(region))
             if self._relay_submit_has_enabled_glyphs(snapshot):
                 self._relay_submit_pixel_reference = (
-                    self._relay_layout_key(), tuple(bbox), region, snapshot
+                    self._relay_layout_key("submit"), tuple(bbox), region, snapshot
                 )
+                self._save_relay_reference("submit", list(bbox), region, snapshot)
+
+        def _restore_relay_submit_reference(self) -> list[int] | None:
+            """Reuse a submit button proven before the last bot restart."""
+            reference = self._load_relay_reference("submit")
+            if reference is None:
+                return None
+            bbox, region, snapshot = reference
+            if self._relay_submit_pixel_region(bbox) != tuple(region):
+                return None
+            self._remember_relay_bbox("submit", bbox)
+            self._relay_submit_pixel_reference = (
+                self._relay_layout_key("submit"), tuple(bbox), tuple(region), snapshot
+            )
+            return list(bbox)
 
         def _relay_submit_pixels_match(self, bbox: list[int]) -> bool:
             reference = getattr(self, "_relay_submit_pixel_reference", None)
             region = self._relay_submit_pixel_region(bbox)
             if reference is None or region is None or reference[:3] != (
-                self._relay_layout_key(), tuple(bbox), region
+                self._relay_layout_key("submit"), tuple(bbox), region
             ):
                 return False
             current = _image_rgb_snapshot(self._capture_relay_submit_pixels(region))
@@ -1092,6 +1456,8 @@ def native_send_text_handler_class(base: type) -> type:
 
         def _find_relay_submit_bbox(self) -> list[int] | None:
             cached = self._cached_relay_bbox("submit")
+            if cached is None:
+                cached = self._restore_relay_submit_reference()
             if cached is not None:
                 if self._relay_submit_pixels_match(cached):
                     return cached
@@ -1117,6 +1483,99 @@ def native_send_text_handler_class(base: type) -> type:
             self._remember_relay_submit_pixels(bbox)
             return bbox
 
+        def _wait_for_relay_editor(self) -> None:
+            """Wait until the editor's submit button is painted, not a fixed 0.8s."""
+            bbox = self._cached_relay_bbox("submit") or [861, 1270, 923, 1291]
+            region = self._relay_submit_pixel_region(bbox)
+            if region is None:
+                time.sleep(max(0.8, float(self.window_manager.action_delay)))
+                return
+            started = time.perf_counter()
+            while time.perf_counter() - started < 2.5:
+                snapshot = _image_rgb_snapshot(self._capture_relay_submit_pixels(region))
+                if self._relay_submit_has_enabled_glyphs(snapshot):
+                    # Let the prefilled fields settle before the first click.
+                    time.sleep(0.1)
+                    self.logger.info(
+                        "Native relay editor visible after %.3fs",
+                        time.perf_counter() - started,
+                    )
+                    return
+                time.sleep(0.05)
+            self.logger.warning("Native relay editor submit button was not seen")
+
+        def _wait_for_relay_submit_closed(self, bbox: list[int]) -> bool | None:
+            """Return True once no submit-button green remains at its location."""
+            region = self._relay_submit_pixel_region(bbox)
+            if region is None:
+                return None
+            started = time.perf_counter()
+            absent = 0
+            while time.perf_counter() - started < 1.5:
+                green, _light = self._relay_submit_pixel_counts(
+                    _image_rgb_snapshot(self._capture_relay_submit_pixels(region))
+                )
+                # Hover/pressed states are still green; only a vanished button
+                # in two consecutive frames proves the editor closed.
+                absent = absent + 1 if green < 20 else 0
+                if absent >= 2:
+                    self.logger.info(
+                        "Native relay editor closed after %.3fs",
+                        time.perf_counter() - started,
+                    )
+                    return True
+                time.sleep(0.05)
+            return False
+
+        def _relay_suggestion_region(self, bbox: list[int]) -> tuple[int, int, int, int]:
+            return (
+                max(0, int(bbox[0]) - 4),
+                max(0, int(bbox[1]) - 4),
+                int(bbox[2]) - int(bbox[0]) + 8,
+                int(bbox[3]) - int(bbox[1]) + 8,
+            )
+
+        def _remember_relay_suggestion(self, bbox: list[int]) -> None:
+            image_processor = getattr(self, "image_processor", None)
+            if image_processor is None:
+                return
+            region = self._relay_suggestion_region(bbox)
+            try:
+                snapshot = _image_rgb_snapshot(image_processor.take_screenshot(region=list(region)))
+            except Exception as exc:
+                self.logger.debug("Native relay suggestion capture failed: %s", exc)
+                return
+            if _room_route_has_glyphs(snapshot):
+                self._save_relay_reference("suggest", list(bbox), region, snapshot)
+
+        def _wait_for_relay_suggestion(self, timeout: float = 2.0) -> list[int] | None:
+            """Poll the calibrated suggestion glyphs instead of sleeping 1.5s."""
+            image_processor = getattr(self, "image_processor", None)
+            reference = self._load_relay_reference("suggest")
+            if image_processor is None or reference is None:
+                return None
+            bbox, region, snapshot = reference
+            started = time.perf_counter()
+            difference = -1.0
+            while time.perf_counter() - started < timeout:
+                try:
+                    image = image_processor.take_screenshot(region=list(region))
+                except Exception:
+                    image = None
+                difference = _snapshot_difference_ratio(snapshot, image)
+                if 0 <= difference <= _ROOM_ROUTE_MAX_DIFFERENCE:
+                    self.logger.info(
+                        "Native relay suggestion pixel match after %.3fs",
+                        time.perf_counter() - started,
+                    )
+                    return list(bbox)
+                time.sleep(0.05)
+            self.logger.warning(
+                "Native relay suggestion pixels did not appear: difference=%.2f%%",
+                difference * 100 if difference >= 0 else -1.0,
+            )
+            return None
+
         def _type_relay_marker(self) -> bool:
             pyautogui, set_clipboard_text = _native_relay_modules()
             # A full paste is only ordinary text in WeChat 4.1.13. Generate
@@ -1128,14 +1587,13 @@ def native_send_text_handler_class(base: type) -> type:
             pyautogui.hotkey("ctrl", "v")
             pyautogui.press("space")
             pyautogui.press("backspace")
-            time.sleep(max(1.5, float(self.window_manager.action_delay)))
             return True
 
         def _cancel_relay_editor(self) -> None:
             try:
                 matches = self._find_text("取消", self._relay_editor_region(), fuzzy=90)
                 if matches:
-                    self.ui_helper.click_element(matches[-1]["pixel_bbox"])
+                    self._click_bbox(matches[-1]["pixel_bbox"])
                     time.sleep(max(0.4, float(self.window_manager.action_delay)))
             except Exception as exc:
                 self.logger.warning("Failed to close native relay editor: %s", exc)
@@ -1148,7 +1606,9 @@ def native_send_text_handler_class(base: type) -> type:
             if not set_clipboard_text(value):
                 return False
             pyautogui.hotkey("ctrl", "v")
-            time.sleep(max(0.3, float(self.window_manager.action_delay)))
+            # WeChat fetches the X11 clipboard asynchronously. Do not replace
+            # the clipboard for the next field before this paste is served.
+            time.sleep(0.3)
             return True
 
         def _focus_and_clear_composer(self) -> bool:
@@ -1171,8 +1631,18 @@ def native_send_text_handler_class(base: type) -> type:
             pyautogui, _set_clipboard_text = _native_relay_modules()
             pyautogui.hotkey("ctrl", "a")
             pyautogui.press("backspace")
-            time.sleep(max(0.3, float(self.window_manager.action_delay)))
+            time.sleep(0.12)
             return True
+
+        def _relay_field_x(self) -> int:
+            width, _height = self._window_size()
+            if width >= 1200:
+                # The editor is centred on the window; its text fields start
+                # 157px left of centre in both the main and room windows.
+                return width // 2 - 157
+            return int(getattr(self.window_manager, "MSG_TOP_X", 0) or 0) + int(
+                int(getattr(self.window_manager, "MSG_WIDTH", 0) or 0) * 0.31
+            )
 
         def _execute_native_relay(self, action: Any, description: str, first_entry: str) -> bool:
             if not action.target or not action.is_chatroom or action.at_user_name:
@@ -1183,32 +1653,41 @@ def native_send_text_handler_class(base: type) -> type:
 
             editor_open = False
             try:
-                pyautogui, set_clipboard_text = _native_relay_modules()
                 if not self._focus_and_clear_composer():
                     return False
+                typed = time.perf_counter()
                 if not self._type_relay_marker():
                     self._focus_and_clear_composer()
                     return False
-                suggestions = self._find_text(
-                    "编辑接龙表格", self._composer_region(), fuzzy=78
-                )
-                if len(suggestions) != 1:
-                    self.logger.error(
-                        "Native relay editor suggestion not unique: count=%s", len(suggestions)
+                suggestion = self._wait_for_relay_suggestion()
+                if suggestion is None:
+                    remaining = max(1.5, float(self.window_manager.action_delay)) - (
+                        time.perf_counter() - typed
                     )
-                    self._focus_and_clear_composer()
-                    return False
-                self.ui_helper.click_element(suggestions[0]["pixel_bbox"])
+                    if remaining > 0:
+                        time.sleep(remaining)
+                    suggestions = self._find_text(
+                        "编辑接龙表格", self._composer_region(), fuzzy=78
+                    )
+                    if len(suggestions) != 1:
+                        self.logger.error(
+                            "Native relay editor suggestion not unique: count=%s",
+                            len(suggestions),
+                        )
+                        self._forget_relay_reference("suggest")
+                        self._focus_and_clear_composer()
+                        return False
+                    suggestion = [int(value) for value in suggestions[0]["pixel_bbox"]]
+                    self._remember_relay_suggestion(suggestion)
+                self._click_bbox(suggestion)
                 editor_open = True
-                time.sleep(max(0.8, float(self.window_manager.action_delay)))
+                self._wait_for_relay_editor()
 
                 width, height = self._window_size()
                 if width < 700 or height < 900:
                     self.logger.error("Native relay editor window is too small: %sx%s", width, height)
                     return False
-                field_x = int(getattr(self.window_manager, "MSG_TOP_X", 0) or 0) + int(
-                    int(getattr(self.window_manager, "MSG_WIDTH", 0) or 0) * 0.31
-                )
+                field_x = self._relay_field_x()
                 if not self._fill_field(field_x, int(height * 0.385), description):
                     return False
                 if not self._fill_field(field_x, int(height * 0.471), first_entry):
@@ -1217,27 +1696,28 @@ def native_send_text_handler_class(base: type) -> type:
                 submit_bbox = self._find_relay_submit_bbox()
                 if submit_bbox is None:
                     return False
-                self.ui_helper.click_element(submit_bbox)
-                time.sleep(max(0.6, float(self.window_manager.action_delay)))
-                remaining = self._find_text(
-                    "发起接龙", self._relay_submit_region(submit_bbox), fuzzy=90
-                )
-                if remaining:
-                    # Retry only the unique button still visible at its live,
-                    # verified location. Once that button has been clicked,
-                    # do not OCR the modal yet again: WeChat
-                    # 4.1.13 can keep the editor painted briefly even though
-                    # the native relay row is already committed, which used to
-                    # turn a successful send into a 7-second false failure.
-                    if len(remaining) == 1:
-                        bbox = remaining[0]["pixel_bbox"]
-                        self._remember_relay_bbox("submit", bbox)
-                        self.ui_helper.click_element(bbox)
-                        time.sleep(max(0.6, float(self.window_manager.action_delay)))
-                        remaining = []
-                    else:
-                        self.logger.error("Native relay editor remained open after submit")
-                        return False
+                self._click_bbox(submit_bbox)
+                closed = self._wait_for_relay_submit_closed(submit_bbox)
+                if closed is None:
+                    time.sleep(max(0.6, float(self.window_manager.action_delay)))
+                if not closed:
+                    remaining = self._find_text(
+                        "发起接龙", self._relay_submit_region(submit_bbox), fuzzy=90
+                    )
+                    if remaining:
+                        # Retry only the unique button still visible at its
+                        # live, verified location. Once that button has been
+                        # clicked, do not OCR the modal yet again: WeChat
+                        # 4.1.13 can keep the editor painted briefly even
+                        # though the native relay row is already committed.
+                        if len(remaining) == 1:
+                            bbox = remaining[0]["pixel_bbox"]
+                            self._remember_relay_bbox("submit", bbox)
+                            self._click_bbox(bbox)
+                            time.sleep(max(0.6, float(self.window_manager.action_delay)))
+                        else:
+                            self.logger.error("Native relay editor remained open after submit")
+                            return False
                 editor_open = False
                 self.logger.info("Native WeChat relay submitted to %s", action.target)
                 return True
@@ -1245,13 +1725,37 @@ def native_send_text_handler_class(base: type) -> type:
                 if editor_open:
                     self._cancel_relay_editor()
 
+        def _execute_mention_text(self, action: Any) -> bool:
+            """Upstream clears twice and sleeps around the mention; do it once."""
+            try:
+                if not action.target:
+                    self.logger.error("SendTextMessageAction target is empty")
+                    return False
+                if not self.window_manager.switch_session(action.target):
+                    return False
+                sender = self.controller.message_sender
+                if not sender.mention_user(action.at_user_name):
+                    self.logger.error(
+                        "Failed to mention user before sending text: %s",
+                        action.at_user_name,
+                    )
+                    return False
+                return sender.send_message(
+                    action.content, clear_input_box=False, activate_input_box=False
+                )
+            finally:
+                self._cleanup()
+
         def execute(self, action: Any) -> bool:
             success = False
             manager = getattr(self, "window_manager", None)
             try:
                 parsed = parse_native_relay_template(action.content)
                 if parsed is None:
-                    success = super().execute(action)
+                    if getattr(action, "at_user_name", None):
+                        success = self._execute_mention_text(action)
+                    else:
+                        success = super().execute(action)
                 else:
                     try:
                         success = self._execute_native_relay(action, *parsed)
@@ -1280,8 +1784,18 @@ def native_window_manager_class(base: type) -> type:
             self._recent_verified_window_id = ""
             self._recent_verified_title = None
             self._room_route_references: dict[
-                tuple[str, str], tuple[int, int, bytes] | None
+                tuple[str, str, tuple[int, ...]], tuple[int, int, bytes] | None
             ] = {}
+            # Serialises RPA actions with the startup room-window bootstrap,
+            # which runs in upstream's WindowInitLoop thread.
+            self._rpa_ui_lock = threading.RLock()
+            self._main_layout: dict[str, int] | None = None
+            self._room_layout_active = False
+            self._room_windows: dict[str, str] = {}
+            self._room_window_route: tuple[str, str] | None = None
+            self._room_window_missing = False
+            self._room_window_bootstrap_at = 0.0
+            self._room_window_refresh_running = False
 
         def _fullscreen_enabled(self) -> bool:
             """Return whether native Linux should occupy the complete display."""
@@ -1422,12 +1936,19 @@ def native_window_manager_class(base: type) -> type:
             ).hexdigest()[:24]
             return _ROOM_ROUTE_REFERENCE_DIR / f"{digest}.{area}.rgbz"
 
+        def _room_route_reference_key(
+            self, target: str, area: str,
+        ) -> tuple[str, str, tuple[int, ...]]:
+            region = (self._room_route_title_region() if area == "title"
+                      else self._room_route_search_region())
+            return target, area, tuple(int(value) for value in region)
+
         def _load_room_route_reference(
             self,
             target: str,
             area: str,
         ) -> tuple[int, int, bytes] | None:
-            key = (target, area)
+            key = self._room_route_reference_key(target, area)
             if key in self._room_route_references:
                 return self._room_route_references[key]
             reference = None
@@ -1466,7 +1987,7 @@ def native_window_manager_class(base: type) -> type:
             reference = _image_rgb_snapshot(image)
             if not _room_route_has_glyphs(reference):
                 return
-            key = (target, area)
+            key = self._room_route_reference_key(target, area)
             self._room_route_references[key] = reference
             try:
                 path = self._room_route_reference_path(target, area)
@@ -1492,7 +2013,7 @@ def native_window_manager_class(base: type) -> type:
 
         def _forget_room_route_reference(self, target: str, area: str) -> None:
             """Discard a stale pixel calibration so the next route can relearn it."""
-            self._room_route_references[(target, area)] = None
+            self._room_route_references[self._room_route_reference_key(target, area)] = None
             try:
                 self._room_route_reference_path(target, area).unlink(missing_ok=True)
             except OSError as exc:
@@ -1539,6 +2060,12 @@ def native_window_manager_class(base: type) -> type:
         def mark_session_action_success(self, target: str) -> None:
             target = str(target or "").strip()
             if not target:
+                return
+            if self._room_window_route is not None:
+                # A room-window send proves nothing about the main window's
+                # selected chat, so never let it seed the main-window cache.
+                self._recent_verified_target = ""
+                self._recent_verified_at = 0.0
                 return
             self._recent_verified_target = target
             self._recent_verified_at = time.monotonic()
@@ -1752,7 +2279,9 @@ def native_window_manager_class(base: type) -> type:
                 xfce = _native_xfce_module()
                 xfce._xdotool("mousemove", "--sync", str(x), str(y))
                 xfce._xdotool("click", "1")
-                time.sleep(max(0.1, min(float(getattr(self, "action_delay", 0.3)), 0.3)))
+                # X delivers the click before any later key event, so only a
+                # short settle is needed before clearing or pasting.
+                time.sleep(0.05)
                 return True
             except Exception as exc:
                 self.logger.warning("Failed to focus safe WeChat composer point: %s", exc)
@@ -1877,12 +2406,461 @@ def native_window_manager_class(base: type) -> type:
                 )
                 return False
 
+        _LAYOUT_FIELDS = (
+            "SIDE_BAR_WIDTH",
+            "SESSION_LIST_WIDTH",
+            "TITLE_BAR_HEIGHT",
+            "MSG_TOP_X",
+            "MSG_TOP_Y",
+            "MSG_WIDTH",
+            "MSG_HEIGHT",
+        )
+
+        def _init_window_part_size(self) -> bool:
+            ready = super()._init_window_part_size()
+            if ready:
+                self._room_layout_active = False
+                self._main_layout = {
+                    field: int(getattr(self, field, 0) or 0)
+                    for field in self._LAYOUT_FIELDS
+                }
+            return ready
+
+        def _use_main_layout(self) -> None:
+            if self._room_layout_active and self._main_layout:
+                for field, value in self._main_layout.items():
+                    setattr(self, field, value)
+            self._room_layout_active = False
+
+        def _use_room_layout(self) -> bool:
+            """Describe a fullscreen independent room window.
+
+            It is the main window without the navigation sidebar and session
+            list: the title, message pane, composer, and send button keep
+            their absolute Y coordinates and only the pane's left edge moves.
+            """
+            layout = self._main_layout
+            width = int(getattr(getattr(self, "size_config", None), "width", 0) or 0)
+            if not layout or width <= _ROOM_WINDOW_MESSAGE_LEFT:
+                return False
+            for field, value in layout.items():
+                setattr(self, field, value)
+            self.SIDE_BAR_WIDTH = 0
+            self.SESSION_LIST_WIDTH = 0
+            self.MSG_TOP_X = _ROOM_WINDOW_MESSAGE_LEFT
+            self.MSG_WIDTH = width - _ROOM_WINDOW_MESSAGE_LEFT
+            self._room_layout_active = True
+            return True
+
+        def _room_windows_enabled(self) -> bool:
+            return (
+                os.environ.get("WECHAT_ROOM_WINDOWS", "1").strip() != "0"
+                and self._fullscreen_enabled()
+            )
+
+        def _room_window_remark(self, action: Any) -> str:
+            if not self._room_windows_enabled():
+                return ""
+            action_name = getattr(getattr(action, "action_type", None), "name", "")
+            target = str(getattr(action, "target", "") or "").strip()
+            if action_name not in _ROOM_WINDOW_ACTIONS or not native_session_uses_ui_remark(target):
+                return ""
+            return native_session_search_target(target)
+
+        def _window_is_fullscreen(self, geometry: dict[str, int] | None) -> bool:
+            size = getattr(self, "size_config", None)
+            return bool(geometry) and (
+                int(geometry.get("x", -1)) == 0
+                and int(geometry.get("y", -1)) == 0
+                and int(geometry.get("width", 0)) == int(getattr(size, "width", -1))
+                and int(geometry.get("height", 0)) == int(getattr(size, "height", -1))
+            )
+
+        def _ensure_room_window_fullscreen(self, window_id: str) -> dict[str, int] | None:
+            geometry = self._window_geometry(window_id)
+            if self._window_is_fullscreen(geometry):
+                return geometry
+            try:
+                _native_xfce_module()._run("wmctrl", "-ir", window_id, "-b", "add,fullscreen")
+            except Exception as exc:
+                self.logger.warning("Failed to fullscreen room window %s: %s", window_id, exc)
+                return None
+            started = time.perf_counter()
+            while time.perf_counter() - started < 2.0:
+                time.sleep(0.05)
+                geometry = self._window_geometry(window_id)
+                if self._window_is_fullscreen(geometry):
+                    return geometry
+            self.logger.warning(
+                "Room window %s did not become fullscreen: %s", window_id, geometry
+            )
+            return None
+
+        def _activate_room_window(self, remark: str, target: str) -> bool:
+            """Activate the room's fullscreen window and prove its title."""
+            window_id = self._room_windows.get(remark)
+            if not window_id:
+                self._room_window_missing = True
+                return False
+            started = time.perf_counter()
+            try:
+                result = _native_xfce_module()._run("xdotool", "getwindowname", window_id)
+                name = str(getattr(result, "stdout", "") or "").strip()
+                if result is None or int(getattr(result, "returncode", 1)) != 0 or name != remark:
+                    raise RuntimeError(f"window title is {name!r}")
+            except Exception as exc:
+                self.logger.warning(
+                    "Room window for %s is no longer usable: window=%s error=%s",
+                    remark, window_id, exc,
+                )
+                self._room_windows.pop(remark, None)
+                self._room_window_missing = True
+                return False
+            geometry = self._ensure_room_window_fullscreen(window_id)
+            if geometry is None or not self._activate_main_window_and_verify(window_id):
+                return False
+            if not self._use_room_layout():
+                return False
+            matched, _image, difference = self._wait_for_room_route_reference(
+                remark,
+                "title",
+                lambda: self._current_session_title_image(remark),
+                attempts=6,
+                interval=0.05,
+            )
+            proof = "pixels"
+            if not matched:
+                labels = self._current_session_title_labels()
+                if not native_session_title_matches(remark, labels):
+                    self.logger.warning(
+                        "Room window title did not match: target=%s window=%s "
+                        "difference=%.2f%% labels=%s",
+                        remark,
+                        window_id,
+                        difference * 100 if difference >= 0 else -1.0,
+                        labels,
+                    )
+                    self._use_main_layout()
+                    return False
+                self._remember_room_route_reference(
+                    remark, "title", self._current_session_title_image(remark)
+                )
+                proof = "ocr-calibration"
+            self._room_window_route = (target, window_id)
+            self.actual_window_geometry = geometry
+            self.last_window_state = "ready"
+            self.window_aligned = True
+            self.logger.info(
+                "Routed %s through fullscreen room window %s in %.3fs proof=%s",
+                remark,
+                window_id,
+                time.perf_counter() - started,
+                proof,
+            )
+            return True
+
+        def _fast_main_preflight(self, window_id: str) -> bool:
+            """Skip upstream's window search and 1.5s settle for a known layout."""
+            if (
+                not window_id
+                or self._main_layout is None
+                or not getattr(self, "current_window", None)
+            ):
+                return False
+            geometry = self._window_geometry(window_id)
+            if (
+                not geometry
+                or not self._geometry_matches_current_target(geometry)
+                or int(geometry.get("x", -1)) != 0
+                or int(geometry.get("y", -1)) != 0
+                or not self._activate_main_window_and_verify(window_id)
+            ):
+                return False
+            self.actual_window_geometry = geometry
+            self.last_window_state = "ready"
+            self.window_aligned = True
+            return True
+
+        def init_chat_window(self) -> bool:
+            with self._rpa_ui_lock:
+                self._room_window_route = None
+                self._use_main_layout()
+                ready = super().init_chat_window()
+                if ready and self._room_windows_enabled():
+                    try:
+                        self._bootstrap_room_windows()
+                    except Exception as exc:
+                        self.logger.warning("Room window bootstrap failed: %s", exc)
+                return ready
+
+        def _bootstrap_room_windows(self) -> int:
+            """Open every pinned managed room as a fullscreen room window."""
+            with self._rpa_ui_lock:
+                self._room_window_bootstrap_at = time.monotonic()
+                self._room_window_missing = False
+                self._room_window_route = None
+                started = time.perf_counter()
+                try:
+                    count = self._bootstrap_room_windows_locked()
+                finally:
+                    self._use_main_layout()
+                    self._invalidate_verified_session()
+                    window_id = str(getattr(self, "window_id", "") or "")
+                    if window_id:
+                        self._activate_main_window_and_verify(window_id)
+                self.logger.info(
+                    "Fullscreen room windows ready in %.1fs: %s",
+                    time.perf_counter() - started,
+                    sorted(self._room_windows),
+                )
+                return count
+
+        def _bootstrap_room_windows_locked(self) -> int:
+            main_id = str(getattr(self, "window_id", "") or "")
+            layout = self._main_layout
+            height = int(getattr(getattr(self, "size_config", None), "height", 0) or 0)
+            if not main_id or not layout or height <= 0:
+                return 0
+            self._use_main_layout()
+            known: dict[str, str] = {}
+            existing: set[str] = set()
+            for window in self._all_managed_windows():
+                window_id = str(getattr(window, "id", "") or "")
+                existing.add(self._normalized_window_id(window_id))
+                title = str(getattr(window, "title", "") or "").strip()
+                if _ROOM_WINDOW_NAME_RE.fullmatch(title) and title not in known:
+                    if self._ensure_room_window_fullscreen(window_id):
+                        known[title] = window_id
+            self._room_windows = dict(known)
+            sidebar = int(layout.get("SIDE_BAR_WIDTH", 0))
+            title_height = int(layout.get("TITLE_BAR_HEIGHT", 0))
+            if sidebar <= 0 or title_height <= 0:
+                return len(known)
+            if not self._activate_main_window_and_verify(main_id):
+                return len(known)
+            xfce = _native_xfce_module()
+            x = sidebar + _SIDEBAR_CONTEXT_CLICK_X
+            # Pinned rooms are at the top of the session list.
+            xfce._xdotool(
+                "mousemove", "--sync", str(x), str(title_height + 200),
+                "click", "--repeat", "10", "4",
+            )
+            time.sleep(0.3)
+            attempted: set[str] = set()
+            rows: list[tuple[str, int]] | None = None
+            for _attempt in range(2 * _SIDEBAR_OCR_ROWS):
+                # Docked rows stay listed after their window opens. Re-OCR
+                # only when a click proved that pinned rows were reordered.
+                if rows is None:
+                    rows = self._sidebar_room_rows(sidebar, title_height, height)
+                pending = [
+                    (name, y) for name, y in rows
+                    if name not in known and name not in attempted
+                ]
+                if not pending:
+                    break
+                name, y = pending[0]
+                attempted.add(name)
+                opened = self._open_room_window_from_row(x, y, main_id, existing)
+                if opened is not None:
+                    known[opened[0]] = opened[1]
+                    self._room_windows = dict(known)
+                if opened is not None and opened[0] != name:
+                    rows = None
+                if not self._activate_main_window_and_verify(main_id):
+                    time.sleep(0.3)
+                    if not self._activate_main_window_and_verify(main_id):
+                        break
+                time.sleep(0.15)
+            return len(known)
+
+        def _sidebar_room_rows(
+            self, sidebar: int, title_height: int, height: int,
+        ) -> list[tuple[str, int]]:
+            rows: list[tuple[str, int]] = []
+            chunk_height = _SIDEBAR_OCR_ROWS * _SIDEBAR_ROW_HEIGHT
+            for chunk in range(2):
+                top = title_height + chunk * chunk_height
+                if top + chunk_height > height - _SIDEBAR_CONTEXT_MENU_HEIGHT:
+                    break
+                try:
+                    image = self.image_processor.take_screenshot(
+                        region=[sidebar, top, 220, chunk_height]
+                    )
+                    results = self.ocr_processor.process_image(image=image) if image else []
+                except Exception as exc:
+                    self.logger.warning("Failed to OCR pinned room rows: %s", exc)
+                    break
+                found = 0
+                for item in results or []:
+                    if not isinstance(item, dict):
+                        continue
+                    label = str(item.get("label") or "")
+                    leading = label.split(maxsplit=1)[:1]
+                    match = re.match(r"萌友\d+群", _native_session_text(leading[0])) if leading else None
+                    bbox = item.get("pixel_bbox") or []
+                    if not match or not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+                        continue
+                    found += 1
+                    name = match.group(0)
+                    if all(name != existing for existing, _y in rows):
+                        rows.append((name, top + int((float(bbox[1]) + float(bbox[3])) / 2)))
+                if found < _SIDEBAR_OCR_ROWS:
+                    break
+            return rows
+
+        def _open_room_window_from_row(
+            self, x: int, y: int, main_id: str, existing: set[str],
+        ) -> tuple[str, str] | None:
+            """Use one row's context menu; the opened window's title names it."""
+            xfce = _native_xfce_module()
+            xfce._xdotool("mousemove", "--sync", str(x), str(y), "click", "3")
+            time.sleep(0.35)
+            region = [max(0, x - 30), max(0, y - 12), 260, _SIDEBAR_CONTEXT_MENU_HEIGHT]
+            try:
+                image = self.image_processor.take_screenshot(region=region)
+                results = self.ocr_processor.process_image(image=image) if image else []
+            except Exception as exc:
+                self.logger.warning("Failed to OCR room context menu: %s", exc)
+                results = []
+            items = [
+                (_native_session_text(item.get("label")), item.get("pixel_bbox") or [])
+                for item in results or []
+                if isinstance(item, dict)
+            ]
+            popout = [
+                bbox for label, bbox in items
+                if _ROOM_WINDOW_POPOUT_LABEL in label
+                and isinstance(bbox, (list, tuple)) and len(bbox) >= 4
+            ]
+            if not any(_ROOM_WINDOW_UNPIN_LABEL in label for label, _bbox in items) or len(popout) != 1:
+                xfce._xdotool("key", "Escape")
+                time.sleep(0.15)
+                self.logger.info(
+                    "Skipping session row without a pinned room-window menu: y=%s labels=%s",
+                    y, [label for label, _bbox in items],
+                )
+                return None
+            bbox = popout[0]
+            click_x = region[0] + int((float(bbox[0]) + float(bbox[2])) / 2)
+            click_y = region[1] + int((float(bbox[1]) + float(bbox[3])) / 2)
+            xfce._xdotool("mousemove", "--sync", str(click_x), str(click_y), "click", "1")
+            main = self._normalized_window_id(main_id)
+            window_id = ""
+            title = ""
+            started = time.perf_counter()
+            # WeChat maps the new window as "微信" and renames it to the room
+            # remark shortly afterwards, so wait for the final title.
+            while time.perf_counter() - started < 3.0:
+                time.sleep(0.05)
+                active = xfce._run("xdotool", "getactivewindow")
+                candidate = self._normalized_window_id(getattr(active, "stdout", ""))
+                if candidate and candidate != main:
+                    name = xfce._run("xdotool", "getwindowname", candidate)
+                    window_id = candidate
+                    title = str(getattr(name, "stdout", "") or "").strip()
+                    if _ROOM_WINDOW_NAME_RE.fullmatch(title):
+                        break
+            if not window_id:
+                self.logger.warning("No room window appeared for session row y=%s", y)
+                return None
+            if not _ROOM_WINDOW_NAME_RE.fullmatch(title):
+                if window_id not in existing:
+                    # A pinned chat outside the managed rooms; leave it docked.
+                    xfce._run("wmctrl", "-ic", window_id)
+                self.logger.warning("Ignored non-managed room window %r", title)
+                return None
+            if self._ensure_room_window_fullscreen(window_id) is None:
+                return None
+            self.logger.info("Opened fullscreen room window %s: %s", window_id, title)
+            return title, window_id
+
+        def schedule_room_window_refresh(self) -> None:
+            """Reopen missing room windows in the background, at most twice an hour."""
+            if (
+                not self._room_window_missing
+                or self._room_window_refresh_running
+                or self._main_layout is None
+                or not self._room_windows_enabled()
+                or time.monotonic() - self._room_window_bootstrap_at < _ROOM_WINDOW_RETRY_SECONDS
+            ):
+                return
+            self._room_window_refresh_running = True
+
+            def refresh() -> None:
+                try:
+                    self._bootstrap_room_windows()
+                except Exception as exc:
+                    self.logger.warning("Room window refresh failed: %s", exc)
+                finally:
+                    self._room_window_refresh_running = False
+
+            threading.Thread(target=refresh, daemon=True, name="RoomWindowRefresh").start()
+
+        def close_all_windows(self):
+            """Close stray WeChat popups using one wmctrl listing.
+
+            Upstream inspects every WeChat X11 window with several xdotool
+            calls each; with a dozen room windows that cost most of a second
+            after every send. The closing rule is unchanged.
+            """
+            try:
+                result = _native_xfce_module()._run("wmctrl", "-lG")
+                if result is None or int(getattr(result, "returncode", 1)) != 0:
+                    raise RuntimeError(str(getattr(result, "stderr", "") or "").strip())
+            except Exception:
+                return super().close_all_windows()
+            size = getattr(self, "size_config", None)
+            width = int(getattr(size, "width", 0) or 0)
+            height = int(getattr(size, "height", 0) or 0)
+            main = self._normalized_window_id(getattr(self, "window_id", ""))
+            dialogs = ("群公告", "添加群成员", "邀请", "移出群成员", "删除成员")
+            for line in str(getattr(result, "stdout", "") or "").splitlines():
+                parts = line.split(None, 7)
+                if len(parts) < 8:
+                    continue
+                window_id = self._normalized_window_id(parts[0])
+                title = parts[7].strip()
+                try:
+                    window_width, window_height = int(parts[4]), int(parts[5])
+                except ValueError:
+                    continue
+                if not window_id or window_id == main:
+                    continue
+                popup = (
+                    title.lower() in {"wechat", "weixin", "微信"}
+                    and window_width < width
+                    and window_height < height
+                    and window_width >= 220
+                    and window_height >= 120
+                )
+                if not popup and not any(text in title for text in dialogs):
+                    continue
+                try:
+                    _native_xfce_module()._run("xdotool", "windowclose", window_id)
+                    time.sleep(0.1)
+                except Exception:
+                    continue
+            return True
+
         def _geometry_matches_current_target(self, geometry: dict[str, int]) -> bool:
             matcher = getattr(self, "_geometry_matches_target", None)
             return bool(matcher(geometry)) if callable(matcher) else True
 
         def ensure_action_ready(self, action: Any = None) -> bool:
+            with self._rpa_ui_lock:
+                return self._ensure_action_ready_locked(action)
+
+        def _ensure_action_ready_locked(self, action: Any = None) -> bool:
+            self._room_window_route = None
+            self._use_main_layout()
             self._recover_from_failed_delivery_if_requested()
+            remark = self._room_window_remark(action)
+            if remark and self._activate_room_window(
+                remark, str(getattr(action, "target", "") or "").strip()
+            ):
+                return True
+            self._use_main_layout()
             window_id = str(getattr(self, "window_id", "") or "")
             if window_id and self._move_window_to_origin(window_id) is False:
                 self._invalidate_verified_session()
@@ -1903,6 +2881,8 @@ def native_window_manager_class(base: type) -> type:
                     self.logger.info("Reusing recently verified WeChat session: %s", target)
                     return True
                 self._invalidate_verified_session()
+            if self._fast_main_preflight(window_id):
+                return True
             try:
                 ready = super().ensure_action_ready(action)
             except Exception:
@@ -2143,6 +3123,7 @@ def native_window_manager_class(base: type) -> type:
             # line only, including a margin left of the detected pane boundary;
             # OCR must not borrow a group number from a duty suffix or message.
             x = max(0, x - 12)
+            width = min(width, _TITLE_OCR_MAX_WIDTH)
             height = 28
             try:
                 started = time.perf_counter()
@@ -2375,6 +3356,22 @@ def native_window_manager_class(base: type) -> type:
             return False
 
         def switch_session(self, target: str) -> bool:
+            route = self._room_window_route
+            if route is not None and route[0] == str(target or "").strip():
+                self.logger.info("Using fullscreen room window for %s", target)
+                self.last_switch_session = target
+                self.last_switch_session_time = time.time()
+                self.current_session_name = target
+                return True
+            if self._room_layout_active:
+                # The prepared room window belongs to another target. Return
+                # to the main window before any sidebar coordinate is used.
+                self._room_window_route = None
+                self._use_main_layout()
+                window_id = str(getattr(self, "window_id", "") or "")
+                if window_id and not self._activate_main_window_and_verify(window_id):
+                    self._invalidate_verified_session()
+                    return False
             if self._can_reuse_verified_session(target):
                 self.logger.info("Skipping repeated room search for verified session: %s", target)
                 return True
@@ -2437,6 +3434,30 @@ def native_window_manager_class(base: type) -> type:
                 self.switch_contact_delay = original_switch_delay
 
     return NativeStableRoomWindowManager
+
+
+def native_rpa_controller_class(base: type) -> type:
+    """Serialise RPA actions with the room-window bootstrap.
+
+    Upstream initialises the chat window from its WindowInitLoop thread while
+    the RPA worker may already be consuming queued sends. Both drive the same
+    mouse and keyboard, so they share the window manager's UI lock.
+    """
+
+    class NativeSerializedRPAController(base):
+        def execute_action(self, action: Any) -> bool:
+            manager = self.window_manager
+            lock = getattr(manager, "_rpa_ui_lock", None)
+            if lock is None:
+                return super().execute_action(action)
+            with lock:
+                result = super().execute_action(action)
+            refresh = getattr(manager, "schedule_room_window_refresh", None)
+            if callable(refresh):
+                refresh()
+            return result
+
+    return NativeSerializedRPAController
 
 
 def active_wechat_account_dir(
@@ -3085,6 +4106,9 @@ def main() -> Any:
             return 0.0
 
     rpa_controller.random = _ImmediatePreSendJitter()
+    rpa_controller.RPAController = native_rpa_controller_class(
+        rpa_controller.RPAController
+    )
     native_message_sender = native_message_sender_class(message_sender.MessageSender)
     message_sender.MessageSender = native_message_sender
     rpa_controller.MessageSender = native_message_sender
