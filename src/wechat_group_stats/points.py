@@ -134,7 +134,9 @@ def strip_mentions(value: str) -> str:
 
 
 def normalize_identifier(value: str) -> str:
-    value = normalize(value).replace("丶", "")
+    # Group nicknames use both ASCII | and the lookalike Chinese stroke 丨
+    # as decoration. Neither may split a player's history after a room move.
+    value = normalize(value).replace("丶", "").replace("丨", "")
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value)
 
 

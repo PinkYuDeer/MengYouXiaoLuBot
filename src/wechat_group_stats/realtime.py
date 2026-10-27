@@ -60,6 +60,7 @@ from .points import (
     AliasRow,
     AliasTable,
     MemberIndex,
+    _identity_lookup_key,
     _source_text,
     extract_battle_id,
     is_scoring_candidate_text,
@@ -2682,6 +2683,28 @@ def _is_top_five_percent(
     return _competition_rank(value, values) <= max(1, math.ceil(len(values) * 0.05))
 
 
+def _coalesce_leaderboard(
+    leaderboard: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Combine old nickname spellings before queries, ranks and receipts."""
+    result: dict[str, dict[str, Any]] = {}
+    identities: dict[str, str] = {}
+    for battle_id, row in leaderboard.items():
+        identity = identities.setdefault(_identity_lookup_key(battle_id), battle_id)
+        if identity in result:
+            for field in _FEEDBACK_TOTAL_FIELDS:
+                result[identity][field] = (
+                    int(result[identity].get(field) or 0) + int(row.get(field) or 0)
+                )
+            # Old snapshots can contain several spellings of one player.
+            # Streaks cannot be reconstructed without chronological game cells;
+            # the next publication rebuilds performance from those cells.
+            result[identity].pop("performance", None)
+            continue
+        result[identity] = dict(row)
+    return result
+
+
 def _validated_leaderboard(
     state: Mapping[str, Any], season_name: str,
 ) -> dict[str, dict[str, Any]] | None:
@@ -2691,17 +2714,12 @@ def _validated_leaderboard(
     raw = snapshots.get(season_name)
     if not isinstance(raw, Mapping):
         return None
-    result: dict[str, dict[str, Any]] = {}
-    required = ("points", "games", "average_points", "average_games")
     for battle_id, row in raw.items():
         if not isinstance(battle_id, str) or not isinstance(row, Mapping):
             return None
-        if any(type(row.get(field)) is not int for field in required):
+        if any(type(row.get(field)) is not int for field in _FEEDBACK_TOTAL_FIELDS):
             return None
-        result[battle_id] = {field: int(row[field]) for field in required}
-        if isinstance(row.get("performance"), Mapping):
-            result[battle_id]["performance"] = row["performance"]
-    return result
+    return _coalesce_leaderboard(raw)
 
 
 def _query_performance_lines(totals: Mapping[str, Any]) -> list[str]:
@@ -2779,7 +2797,7 @@ def _query_battle_id(
             other_index = MemberIndex.from_database(connection, room_username, aliases)
             other_member = other_index.member_for_username(event.sender_username)
             if other_member and other_member.battle_id:
-                candidates[normalize_identifier(other_member.battle_id)] = other_member.battle_id
+                candidates[_identity_lookup_key(other_member.battle_id)] = other_member.battle_id
         if len(candidates) == 1:
             return next(iter(candidates.values())), ""
         if len(candidates) > 1:
@@ -3385,7 +3403,7 @@ def _matching_captain_record(
         (
             (candidate, count)
             for candidate, count in board.items()
-            if normalize_identifier(candidate) == normalized_battle_id
+            if _identity_lookup_key(candidate) == normalized_battle_id
         ),
         None,
     )
@@ -3698,7 +3716,7 @@ def build_bot_response(
         )
     if not battle_id:
         return identity_error
-    normalized = normalize_identifier(battle_id)
+    normalized = _identity_lookup_key(battle_id)
     doubles = _room_mode(event.room_username) == "doubles"
 
     if event.kind == "bot_captain":
@@ -3751,7 +3769,7 @@ def build_bot_response(
         (
             (candidate, totals)
             for candidate, totals in leaderboard.items()
-            if normalize_identifier(candidate) == normalized
+            if _identity_lookup_key(candidate) == normalized
         ),
         None,
     )
@@ -4981,14 +4999,12 @@ def _record_processing_outcomes(
 def _totals_for_battle_id(
     leaderboard: Mapping[str, Mapping[str, Any]], battle_id: str
 ) -> Mapping[str, Any]:
-    exact = leaderboard.get(battle_id)
-    if exact is not None:
-        return exact
-    normalized = normalize_identifier(battle_id)
-    return next(
-        (value for key, value in leaderboard.items() if normalize_identifier(key) == normalized),
-        {},
-    )
+    normalized = _identity_lookup_key(battle_id)
+    matches = _coalesce_leaderboard({
+        key: value for key, value in leaderboard.items()
+        if _identity_lookup_key(key) == normalized
+    })
+    return next(iter(matches.values()), {})
 
 
 def _signed_number(value: float | int, *, decimals: int = 0) -> str:
@@ -5023,7 +5039,7 @@ def _feedback_delta(
     result: dict[str, dict[str, Any]] = {}
     for participant in outcome.get("participants") or []:
         battle_id = str(participant.get("battle_id") or "")
-        identity = normalize_identifier(battle_id)
+        identity = _identity_lookup_key(battle_id)
         if not identity:
             continue
         row = result.setdefault(
@@ -5065,10 +5081,10 @@ def _leaderboards_before_feedback_deltas(
     """Rewind later events from the final snapshot for one sequential receipt."""
     if not later_deltas:
         return current_leaderboards
-    current_season = current_leaderboards.get(season, {})
+    current_season = _coalesce_leaderboard(current_leaderboards.get(season, {}))
     adjusted_season = dict(current_season)
     keys = {
-        normalize_identifier(battle_id): battle_id
+        _identity_lookup_key(battle_id): battle_id
         for battle_id in current_season
     }
     for identity, delta in later_deltas.items():

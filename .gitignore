@@ -5,6 +5,7 @@ __pycache__/
 *.py[cod]
 build/
 *.egg-info/
+*.7z
 .pytest_cache/
 .ruff_cache/
 

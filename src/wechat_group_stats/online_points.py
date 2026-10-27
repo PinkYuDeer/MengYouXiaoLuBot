@@ -36,6 +36,7 @@ from .points import (
     AliasRow,
     AliasTable,
     MemberIndex,
+    _identity_lookup_key,
     analyze_points,
     extract_battle_id,
     load_aliases,
@@ -384,12 +385,12 @@ def apply_game_adjustments(
     """Apply to raw season totals, never to daily data or average counters."""
     result = dict(totals)
     identities = {
-        (extract_battle_id(identity) or identity).casefold(): identity for identity in totals
+        _identity_lookup_key(identity): identity for identity in totals
     }
     for battle_id, delta in adjustments.items():
         if not delta:
             continue
-        key = (extract_battle_id(battle_id) or battle_id).casefold()
+        key = _identity_lookup_key(battle_id)
         identity = identities.setdefault(key, battle_id)
         original = result.get(identity, PointTotals())
         result[identity] = PointTotals(
@@ -861,12 +862,17 @@ def _points_totals(
 
 def _merge_totals(*sources: Mapping[str, PointTotals]) -> dict[str, PointTotals]:
     aggregate: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+    identities: dict[str, str] = {}
     for source in sources:
         for battle_id, totals in source.items():
-            aggregate[battle_id][0] += totals.points
-            aggregate[battle_id][1] += totals.games
-            aggregate[battle_id][2] += totals.average_points
-            aggregate[battle_id][3] += totals.average_games
+            # Retain the full #suffix boundary and one display spelling, while
+            # combining equivalent tags from every room and historical day.
+            key = _identity_lookup_key(battle_id)
+            identity = identities.setdefault(key, battle_id)
+            aggregate[identity][0] += totals.points
+            aggregate[identity][1] += totals.games
+            aggregate[identity][2] += totals.average_points
+            aggregate[identity][3] += totals.average_games
     return {battle_id: PointTotals(*value) for battle_id, value in aggregate.items()}
 
 
@@ -1584,7 +1590,7 @@ def _daily_sheet_totals(sheet: Worksheet) -> dict[str, PointTotals]:
             in str(sheet.cell(header_row, index + 2).comment.text or "")
         )
     )
-    result: dict[str, PointTotals] = {}
+    sources: list[dict[str, PointTotals]] = []
     for row in range(header_row + 1, sheet.max_row + 1):
         raw_id = str(sheet.cell(row, 1).value or "").strip()
         battle_id = extract_battle_id(raw_id)
@@ -1616,13 +1622,13 @@ def _daily_sheet_totals(sheet: Worksheet) -> dict[str, PointTotals]:
             is not None
         ]
         if games or points:
-            result[battle_id] = PointTotals(
+            sources.append({battle_id: PointTotals(
                 points,
                 games,
                 int(round(sum(average_values))),
                 len(average_values),
-            )
-    return result
+            )})
+    return _merge_totals(*sources)
 
 
 def _refresh_detail_average_column(
@@ -1825,7 +1831,7 @@ def _detail_sheets_performance(
     suppress full-season ratios/counts, but a verified automatic-period streak
     is still a genuine achievement. Non-participation never interrupts a streak.
     """
-    identities = {normalize_identifier(key): key for key in totals}
+    identities = {_identity_lookup_key(key): key for key in totals}
     events: dict[str, list[tuple[tuple, int | None]]] = defaultdict(list)
     for name, day in sheet_days:
         sheet = workbook[name]
@@ -1869,7 +1875,7 @@ def _detail_sheets_performance(
         ]
         for row in rows:
             battle_id = extract_battle_id(str(row[0] or "")) if row else ""
-            canonical = identities.get(normalize_identifier(battle_id)) if battle_id else None
+            canonical = identities.get(_identity_lookup_key(battle_id)) if battle_id else None
             if canonical is None:
                 continue
             for index, value in enumerate(row[1:]):

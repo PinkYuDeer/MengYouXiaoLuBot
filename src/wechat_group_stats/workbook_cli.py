@@ -19,7 +19,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
-from .points import ANALYSIS_SCHEMA_VERSION
+from .points import ANALYSIS_SCHEMA_VERSION, _identity_lookup_key, extract_battle_id
 
 
 COLORS = {
@@ -870,6 +870,7 @@ def combine_results(results: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any
     rank_values: dict[str, dict[str, Any]] = {}
     points_values: dict[str, dict[str, Any]] = {}
     order: list[str] = []
+    display_names: dict[str, str] = {}
 
     for result in result_list:
         shorthand = result["room_short_name"] or result["room_username"]
@@ -888,18 +889,30 @@ def combine_results(results: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any
             (result["points_table"], points_values, point_games, room_point_columns),
         ):
             for row in source["rows"]:
-                identity = row["群昵称"]
+                display_name = row["群昵称"]
+                battle_id = extract_battle_id(display_name)
+                identity = (
+                    f"battle:{_identity_lookup_key(battle_id)}"
+                    if battle_id else f"name:{display_name}"
+                )
+                display_names.setdefault(identity, display_name)
                 if identity not in order:
                     order.append(identity)
                 aggregate = target.setdefault(
                     identity,
-                    {"群昵称": identity, "member_usernames": set(), "values": {}},
+                    {"member_usernames": set(), "values": {}},
                 )
                 aggregate["member_usernames"].update(
                     item.strip() for item in row["member_username"].split("|") if item.strip()
                 )
                 for original, combined in zip(original_columns, combined_columns, strict=True):
-                    aggregate["values"][combined] = row[original]
+                    value = row[original]
+                    if value is None:
+                        continue
+                    previous = aggregate["values"].get(combined)
+                    if previous is not None and previous != value:
+                        raise ContractError(f"同一战网ID在同一车次存在冲突：{display_name} / {combined}")
+                    aggregate["values"][combined] = value
 
     def matrix(
         values: Mapping[str, Mapping[str, Any]],
@@ -915,7 +928,7 @@ def combine_results(results: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any
             present = [aggregate["values"].get(column) for column in columns]
             present = [value for value in present if value is not None]
             row: dict[str, Any] = {
-                "群昵称": identity,
+                "群昵称": display_names[identity],
                 "member_username": " | ".join(sorted(aggregate["member_usernames"])),
                 **{column: aggregate["values"].get(column) for column in columns},
                 "局数": len(present),
