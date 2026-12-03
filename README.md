@@ -2,6 +2,12 @@
 
 本仓库是我们的业务项目；上游 [ChisBread/wechat-ai](https://github.com/ChisBread/wechat-ai) 固定在 `lib/wechat-ai` submodule 中。根项目只负责本地编排、验收客户端，以及后续的群消息采集与统计逻辑，不直接修改上游代码。
 
+## 开源协议
+
+本项目自有代码采用 [GNU Lesser General Public License v3.0（LGPL-3.0-only）](LICENSE)。LGPL v3.0 的补充条款应与 [GNU GPL v3.0 全文](COPYING) 一并阅读。
+
+`lib/` 中的上游项目及其他第三方组件保留各自的许可证。
+
 ## 当前里程碑：第一次收、发消息
 
 前置条件：Docker Desktop 使用 Linux containers，微信扫码登录由本人完成。
